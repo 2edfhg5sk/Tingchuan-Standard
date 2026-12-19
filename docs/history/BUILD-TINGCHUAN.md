@@ -1,6 +1,6 @@
 # 听川 1.4.32 / 1020095 · Standard
 
-这是修改版的 Android 客户端工程。README 和 NOTICE 中的历史版本名、原项目介绍及署名予以保留，不代表当前发行内容。标准版以本地 Aura 1.0.2 和原安装包行为为对照，另见 STANDARD.md；同步版为包含穿戴通信的手机端，不是手表端安装包。两者仅选装一个。
+这是修改版的 Android 客户端工程。README 和 NOTICE 中的历史版本名、原项目介绍及署名予以保留，不代表当前发行内容。标准版以本地 Aura 1.0.2 和原安装包行为为对照，另见 STANDARD.md。
 
 1. 使用 JDK 17 或项目兼容版本，配置 Android SDK、NDK 和 CMake，具体版本参考 app/build.gradle.kts 及 Gradle Wrapper。按本机路径创建 local.properties，或设置 ANDROID_HOME。
 2. 在根目录运行 gradlew.bat :app:testStandardDebugUnitTest :app:assembleStandardDebug。项目根目录 test-*.cjs 可使用 Node 逐个执行。标准版的版本对照检查需另外准备原包和两个快照，见 STANDARD.md。

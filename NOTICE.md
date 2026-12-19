@@ -8,13 +8,13 @@
 
 ---
 
-# Choravia 1.4.2 · 手表同步版 · 2026-12-16
+# Choravia 1.4.2 · 2026-12-16
 
 本轮在原工程内进行推荐、公开歌单分页、封面、独立本机推荐和音源适配。业务字段对照 MakcRe/KuGouMusicApi、June6699/PyBodian、MoeclubM/PyBodian、Mintcolour/bodian-music-api、taotaomusic/core、feeluown/feeluown-kuwo 与 guohuiyuan/music-lib。第三方原生组件来源与限制见下文，历史署名保留。三份对照客户端、其 UI 资源及账号数据均不作为新增分发内容。
 
 Sovelynthra 1.2.7 · 2026-12-15 · 独立修改版 / Modified build
 原作者：btm_m / ColdP · Aura Player 1.0.2 · https://github.com/ColdP/AuraPlayer
-修改维护：酷安 UID 26802284。主工程沿用 AGPL-3.0-or-later，源码随该版本分发。改动包括多平台目录、登录导航、聚合搜索、脚本隔离、组合首页与云端、文件校验、播放进度、媒体会话收藏、音源健康检查与播放反馈、队列拖动保护、下载列表筛选、手表通信与设置。酷狗接入参考 AliveSmusic，汽水交互参考气泡水 PRO，脚本协议参考洛雪和澄音。外部扩展、音源、服务和媒体的权利属于各自权利人；不因本软件开源而获得使用或传播许可。下列原始署名和第三方许可保留。
+修改维护：酷安 UID 26802284。主工程沿用 AGPL-3.0-or-later，源码随该版本分发。改动包括多平台目录、登录导航、聚合搜索、脚本隔离、组合首页与云端、文件校验、播放进度、媒体会话收藏、音源健康检查与播放反馈、队列拖动保护、下载列表筛选。酷狗接入参考 AliveSmusic，汽水交互参考气泡水 PRO，脚本协议参考洛雪和澄音。外部扩展、音源、服务和媒体的权利属于各自权利人；不因本软件开源而获得使用或传播许可。下列原始署名和第三方许可保留。
 
 # Source acknowledgements
 
@@ -104,7 +104,7 @@ Player appearance additions (2026-11-12): PlayerLyricView adds visual-center foc
 
 ## Independent integration 1.0.4 (2026-12-14)
 
-This modified build uses the display name AuraPlayer and is not an official upstream or platform release. Changes include native catalog settings, search and playback routing, restricted script compatibility, cache and device settings, and optional phone-side watch support. See README-集成版.md and LICENSE-Chengyin-Apache-2.0.txt. No third-party APK or user source script is embedded.
+This modified build uses the display name AuraPlayer and is not an official upstream or platform release. Changes include native catalog settings, search and playback routing, restricted script compatibility, and cache and device settings. See LICENSE-Chengyin-Apache-2.0.txt. No third-party APK or user source script is embedded.
 
 
 AuraPlayer 1.0.5 · 2026-12-14
