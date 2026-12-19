@@ -176,9 +176,9 @@ class PlatformScrobbleTrackerTest {
         assertTrue(vm.contains("private suspend fun syncCatalogLike(song: Song, source: String, liked: Boolean)"))
         assertTrue(vm.contains("restoreCatalogLike(source, key, snapshot)"))
         assertTrue(vm.contains("noteCloudWriteFailure(catalogWriteFailure(source, e))"))
-        // 酷我没有收藏回传分支
-        val syncBody = vm.substringAfter("private suspend fun syncCatalogLike(").substringBefore("private fun kugouIdentity(")
-        assertFalse("酷我无收藏回传，不应出现在 syncCatalogLike", syncBody.contains("KUWO"))
+        val syncBody = vm.substringAfter("private suspend fun syncCatalogLike(").substringBefore("private fun sodaDeviceId(")
+        assertTrue(vm.contains("KW -> s.kuwoCloudWriteEnabled && catalogAccount(KW).saved"))
+        assertTrue(syncBody.contains("KuwoClient.setFavorite(app, cookie, id, liked)"))
     }
 
     @Test fun homeAutoRefreshTriggersOnceAndOnPlayback() {

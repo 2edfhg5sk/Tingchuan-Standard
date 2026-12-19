@@ -48,10 +48,18 @@ class CloudWriteSettingsTest {
         // 网易云收藏写入必须在门控内
         assertTrue(Regex("""if\s*\(neteaseCloudWriteAllowed\s*&&\s*song\.netease""").containsMatchIn(vm))
         // QQ 新建云端歌单不允许绕过开关
-        assertTrue(vm.contains("if (trimmed.isEmpty() || !qqCloudWriteAllowed)"))
-        // 歌单编辑的云端写分支
-        assertTrue(vm.contains("if (qqCloudWriteAllowed && !likes) writeQqPlaylistTracks(ref, tracks, add)"))
-        assertTrue(vm.contains("if (neteaseCloudWriteAllowed && !likes) writeNeteasePlaylistTracks(ref, tracks, add)"))
+        assertTrue(vm.contains("if (trimmed.isEmpty() || !qqCloudWriteAllowed || app.qqEndpoint.isNotBlank())"))
+        val edit = vm.substringAfter("internal fun editPlaylist(").substringBefore("private fun catalogPlaylistRow(")
+        assertTrue(edit.contains("if (canWriteCloudPlaylist(ref)) tracks.playlistWriteGroups()[ref.platform].orEmpty() else emptyList()"))
+        assertTrue(edit.contains("if (pending.isNotEmpty()) when (ref.platform)"))
+        for (name in listOf("Qq", "Netease", "Catalog")) {
+            assertTrue(edit.contains("write${name}PlaylistTracks(ref, pending, add)"))
+        }
+        val guard = vm.substringAfter("internal fun canWriteCloudPlaylist(").substringBefore("fun createNeteaseCloudPlaylist(")
+        assertTrue(guard.contains("playlistRef(ref.platform, ref.remote) == ref && !isLikes(ref)"))
+        assertTrue(guard.contains("qqCloudWriteAllowed && qqPlaylistForRef(ref) != null"))
+        assertTrue(guard.contains("neteaseCloudWriteAllowed && neteasePlaylistForRef(ref) != null"))
+        assertTrue(guard.contains("catalogExplicitPlaylistAllowed(ref.platform) && catalogPlaylistRow(ref) != null"))
     }
 
     @Test fun cloudWriteUsesPlatformApiOnlyWhenCalled() {

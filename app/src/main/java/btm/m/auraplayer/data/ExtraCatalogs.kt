@@ -451,6 +451,7 @@ internal object BodianClient {
                     else -> it.toLong()
                 }
             },
+            artists = nativeArtists(row.optJSONArray("artists")),
             uri = "aura://catalog/bodian/$id",
             albumRemoteId = row.optString("albumId").ifBlank { row.optString("albumid") },
             artwork = cover,

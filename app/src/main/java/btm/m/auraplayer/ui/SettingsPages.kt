@@ -1529,7 +1529,7 @@ private fun LazyListScope.qqCloudItems(
                 field("qq_cloud_write", tr("qq_cloud_write", "QQ 音乐云端自动写入")) { rowTitle ->
                     SwitchPreference(
                         title = rowTitle,
-                        summary = tr("qq_cloud_write_summary", "关闭时收藏与歌单操作仅修改本机，不改 QQ 音乐云端；开启后在歌单增删、新建/改名/删除歌单时同步写入 QQ 音乐（「我喜欢」不支持写入，可选）"),
+                        summary = tr("qq_cloud_write_summary", "开启后，官方连接会尝试同步红心和自建歌单操作。平台可能拒绝红心同步。关闭后仅修改本机。"),
                         checked = model.settings.value.qqCloudWriteEnabled && model.cloudEnabled,
                         enabled = model.cloudEnabled,
                         onCheckedChange = { enabled -> model.updateSettings { it.copy(qqCloudWriteEnabled = enabled) } },

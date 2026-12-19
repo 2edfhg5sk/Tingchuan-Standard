@@ -25,7 +25,7 @@ internal fun cloudPlaylistCreateTitle(platform: String): String = when (platform
 
 internal fun cloudPlaylistCreateHint(platform: String): String = when (platform) {
     "netease" -> tr("netease_cloud_playlist_new_hint", "写入网易云音乐账号的自建歌单")
-    PROVIDER_QQ -> tr("qq_cloud_playlist_hint", "写入账号自建歌单；「我喜欢」不支持从本应用写入")
+    PROVIDER_QQ -> tr("qq_cloud_playlist_hint", "写入 QQ 音乐自建歌单。要同步喜欢的歌曲，请使用红心。")
     KG -> "写入酷狗概念版账号的自建歌单（支持新建/改名/删除/加删歌）"
     QS -> "写入汽水音乐账号的自建歌单（PC 通道，支持新建/改名/删除/加删歌）"
     BD -> "写入波点音乐账号的自建歌单（支持新建/改名/删除/加删歌）"

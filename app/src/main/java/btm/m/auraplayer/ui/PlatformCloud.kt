@@ -5,6 +5,8 @@ import kotlinx.coroutines.ensureActive
 import androidx.activity.compose.BackHandler
 import kotlinx.coroutines.sync.withPermit
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import top.yukonga.miuix.kmp.basic.Text
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -233,12 +235,41 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 HomeSectionHeader("收藏的专辑与歌单")
                 StudioCarousel("collections",sodaCollections,{it.type+":"+it.id},{it.title}) { row ->
-                    CloudFeatureCard(row.title + (row.count?.let { " · $it 首" } ?: ""), row.cover, Modifier.width(142.dp)) {
-                        cloudScope.launch {
-                            val songs = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                if (row.type == "album") account.sodaAlbumTracks(row.id) else account.sodaPlaylistSongs(row.id)
+                    val epoch = account.loginEpoch
+                    val owner = me?.id.orEmpty()
+                    var removed by remember(row, owner, epoch) { mutableStateOf(false) }
+                    var confirm by remember(row, owner, epoch) { mutableStateOf(false) }
+                    var writing by remember(row, owner, epoch) { mutableStateOf(false) }
+                    Column(Modifier.width(142.dp)) {
+                        CloudFeatureCard(row.title + (row.count?.let { " · $it 首" } ?: ""), row.cover, Modifier.width(142.dp)) {
+                            cloudScope.launch {
+                                val songs = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                    if (row.type == "album") account.sodaAlbumTracks(row.id) else account.sodaPlaylistSongs(row.id)
+                                }
+                                if (account.loginEpoch == epoch && account.profile?.id == owner && songs.isNotEmpty()) model.openPlatformSongs(QS, row.title, songs)
                             }
-                            if (songs.isNotEmpty()) model.openPlatformSongs(QS, row.title, songs)
+                        }
+                        if (model.canEditSodaCollection(row)) {
+                            val action = if (removed) "重新收藏" else "取消收藏"
+                            Box(
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(
+                                    enabled = !writing, role = androidx.compose.ui.semantics.Role.Button
+                                ) { confirm = true },
+                                contentAlignment = androidx.compose.ui.Alignment.Center
+                            ) { Text(if (writing) "同步中…" else action) }
+                            if (confirm) AuraConfirmationDialog(
+                                show = true, title = "$action「${row.title}」？",
+                                summary = "将修改汽水音乐账号中的收藏状态，不会删除原作品。",
+                                confirmLabel = action, destructive = !removed, onDismissRequest = { confirm = false }
+                            ) {
+                                confirm = false
+                                writing = true
+                                val desired = removed
+                                model.editSodaCollection(row, owner, epoch, desired) { ok ->
+                                    writing = false
+                                    if (ok) removed = !desired
+                                }
+                            }
                         }
                     }
                 }

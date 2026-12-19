@@ -54,11 +54,14 @@ internal fun SongActionsSheet(model: AuraViewModel, request: SongActionRequest, 
     var playlistOpen by remember(song.key) { mutableStateOf(false) }
     var playlistMounted by remember(song.key) { mutableStateOf(false) }
     var audioInfoOpen by remember(song.key) { mutableStateOf(false) }
+    val collectionTargets = model.songCollectionTargets(song)
+    var collectionChoice by remember(song.key, collectionTargets) { mutableStateOf<Pair<SongCollectionTarget, Boolean>?>(null) }
     var blockConfirmOpen by remember(song.key) { mutableStateOf(false) }
     LaunchedEffect(show) {
         if (!show) {
             audioInfoOpen = false
             blockConfirmOpen = false
+            collectionChoice = null
         }
     }
     LaunchedEffect(song.key) { artists = model.resolveSongArtists(song) }
@@ -121,6 +124,18 @@ internal fun SongActionsSheet(model: AuraViewModel, request: SongActionRequest, 
                         onClick = { model.openSongArtist(song, artist); dismiss() }) }), expressive = expressive)
                 else SheetActionRow(MiuixIcons.Symbol.ContactsCircle.toImageVector(), tr("artist", "艺术家"), song.artist, song.canBrowseRelease(true),
                     expressive = expressive) { model.openSongArtist(song); dismiss() }
+                if (collectionTargets.isNotEmpty()) {
+                    val verb = if (song.provider == KG) "关注" else "收藏"
+                    SheetDropdown(MiuixIcons.Symbol.UploadCloud.toImageVector(), "${cloudPlaylistPlatformName(song.provider)}云端$verb",
+                        if (song.provider == KG) "艺人" else "专辑或艺人",
+                        DropdownEntry(collectionTargets.flatMap { target ->
+                            val kind = if (target.kind == CollectionKind.ALBUM) "专辑" else "艺人"
+                            listOf(true, false).map { on ->
+                                val action = if (on) verb else "取消$verb"
+                                DropdownItem("$action$kind · ${target.label}", onClick = { collectionChoice = target to on })
+                            }
+                        }), expressive = expressive)
+                }
                 if (song.cloud) {
                     if (!song.isCatalog) SheetActionRow(
                         MiuixIcons.Symbol.Merge.toImageVector(),
@@ -182,6 +197,19 @@ internal fun SongActionsSheet(model: AuraViewModel, request: SongActionRequest, 
             }
         }
     }
+    collectionChoice?.let { (target, on) ->
+        val verb = if (target.provider == KG) "关注" else "收藏"
+        val action = if (on) verb else "取消$verb"
+        val kind = if (target.kind == CollectionKind.ALBUM) "专辑" else "艺人"
+        AuraConfirmationDialog(
+            show = show, title = "$action$kind「${target.label}」？",
+            summary = "将修改${cloudPlaylistPlatformName(target.provider)}账号中的${verb}状态。",
+            confirmLabel = action, destructive = !on, onDismissRequest = { collectionChoice = null }
+        ) {
+            collectionChoice = null
+            model.collectSongItem(song, target, on)
+        }
+    }
     if (playlistMounted) SongPlaylistPicker(model, song, playlistOpen,
         dismiss = { playlistOpen = false }, onDismissFinished = { playlistMounted = false })
     if (!song.cloud) {
@@ -220,8 +248,7 @@ internal fun SongPlaylistPicker(model: AuraViewModel, song: Song, show: Boolean,
     var createOpen by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
-    val neteaseWrite = model.neteaseCloudWriteAllowed
-    val qqWrite = model.qqCloudWriteAllowed
+    val writePlatform = remember(song) { song.playlistWritePlatform() }
     var cloudCreatePlatform by remember { mutableStateOf<String?>(null) }
     var cloudName by remember { mutableStateOf("") }
     AuraActionSheet(
@@ -240,7 +267,7 @@ internal fun SongPlaylistPicker(model: AuraViewModel, song: Song, show: Boolean,
         SheetActionCard() {
             MochiSheetListRow(title = tr("new_playlist", "新建歌单"), subtitle = "仅保存在本机",
                 chevron = true, enabled = !busy, onClick = { createOpen = true })
-            for (platform in model.cloudPlaylistCreatePlatforms()) {
+            for (platform in model.cloudPlaylistCreatePlatforms().filter { it == writePlatform }) {
                 MochiSheetListRow(title = cloudPlaylistCreateTitle(platform),
                     subtitle = cloudPlaylistCreateHint(platform),
                     chevron = true, enabled = !busy, onClick = { cloudName = ""; cloudCreatePlatform = platform })
@@ -264,8 +291,7 @@ internal fun SongPlaylistPicker(model: AuraViewModel, song: Song, show: Boolean,
         val targets = model.playlistTargets().groupBy { it.ref.platform }
         if (targets.isNotEmpty()) {
             val hint = when {
-                (neteaseWrite && targets.containsKey("netease")) || (qqWrite && targets.containsKey(PROVIDER_QQ)) ||
-                    targets.keys.any { model.catalogPlaylistWriteAllowed(it) } ->
+                targets[writePlatform]?.any { model.canWriteCloudPlaylist(it.ref) } == true ->
                     tr("playlist_cloud_write_hint_on", "云端自动写入已开启 · 对可写自建歌单的添加/移除会同时写入平台云端（「我喜欢」除外）")
                 else -> tr("playlist_cloud_write_hint", "本地与云端合并 · 添加或移除仅对本机生效，不修改平台歌单")
             }
@@ -279,8 +305,9 @@ internal fun SongPlaylistPicker(model: AuraViewModel, song: Song, show: Boolean,
                         for (row in lists) {
                             key(row.ref) {
                             val added = model.localMember(row.ref, song)
+                            val scope = if (writePlatform == provider && model.canWriteCloudPlaylist(row.ref)) "本机与云端" else "仅本机"
                             MochiSheetListRow(title = row.name,
-                                subtitle = if (added) "已在本机添加 · 点按移除" else model.playlistSummary(row.ref, row.count),
+                                subtitle = if (added) "$scope · 点按移除" else "$scope · ${model.playlistSummary(row.ref, row.count)}",
                                 checked = added, enabled = !busy,
                                 leading = {
                                     val account = if (provider in catalogSources) model.catalogAccount(provider) else null

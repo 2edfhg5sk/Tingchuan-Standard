@@ -48,7 +48,6 @@ import btm.m.auraplayer.data.CloudPlaylistContent
 import btm.m.auraplayer.data.Song
 import btm.m.auraplayer.data.*
 import btm.m.auraplayer.data.SongSort
-import btm.m.auraplayer.data.PROVIDER_QQ
 import btm.m.auraplayer.data.isQq
 import btm.m.auraplayer.data.qqMid
 import btm.m.auraplayer.data.netease
@@ -434,8 +433,7 @@ internal fun BatchPlaylistPickerSheet(
     var newPlaylistName by remember { mutableStateOf("") }
     var cloudCreatePlatform by remember { mutableStateOf<String?>(null) }
     val localSongs = songs.distinctBy(Song::key)
-    val neteaseWrite = model.neteaseCloudWriteAllowed
-    val qqWrite = model.qqCloudWriteAllowed
+    val groups = remember(localSongs) { localSongs.playlistWriteGroups() }
     val expressive = if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
         LocalAuraExpressiveScheme.current?.toPlayerExpressiveColors()
     } else null
@@ -444,7 +442,7 @@ internal fun BatchPlaylistPickerSheet(
         initiallyExpanded = true,
         contentPadding = PaddingValues(top = 20.dp, bottom = 12.dp),
         spaceShortContent = true,
-        title = if (neteaseWrite || qqWrite) "添加到歌单 · 仅本机（云端写已开启）" else "添加到歌单 · 仅本机",
+        title = "添加到歌单 · ${localSongs.size} 首",
         onDismissRequest = { if (!busy) dismiss() },
         onDismissFinished = onDismissFinished,
         dismissEnabled = !busy && !createOpen && cloudCreatePlatform == null,
@@ -458,17 +456,20 @@ internal fun BatchPlaylistPickerSheet(
             Column {
                 for ((provider, group) in model.playlistTargets().groupBy { it.ref.platform }) {
                     var expanded by remember(provider) { mutableStateOf(false) }
-                    val writeOn = (provider == "netease" && neteaseWrite) || (provider == PROVIDER_QQ && qqWrite)
+                    val eligible = groups[provider].orEmpty().size
+                    val writeOn = eligible > 0 && group.any { model.canWriteCloudPlaylist(it.ref) }
                     SheetActionCard(expressive) {
                         MochiSheetListRow(title = sourceLabel(provider),
-                            subtitle = if (writeOn) "云端歌单 · 本机合并 + 写入平台云端 · ${group.size} 个" else "云端歌单 · 仅修改本机 · ${group.size} 个",
+                            subtitle = if (writeOn) "${group.size} 个歌单 · 可同步 $eligible 首同平台歌曲" else "${group.size} 个歌单 · 仅修改本机",
                             chevron = true, onClick = { expanded = !expanded })
                         if (expanded) group.forEach { row ->
-                            MochiSheetListRow(title = row.name, subtitle = model.playlistSummary(row.ref, row.count),
+                            val sync = writeOn && model.canWriteCloudPlaylist(row.ref)
+                            MochiSheetListRow(title = row.name,
+                                subtitle = if (sync) "本机添加 ${localSongs.size} 首 · 云端同步 $eligible 首" else "仅本机 · ${model.playlistSummary(row.ref, row.count)}",
                                 leading = { Artwork(model.shelf(row.ref,row.count,row.artwork).art, Modifier.size(36.dp), cornerRadius = ListArtworkCornerRadius) },
                                 leadingSize = 36.dp, onClick = {
                                     if (model.editPlaylist(row.ref, localSongs, true)) {
-                                        Toast.makeText(context, if (writeOn) "已更新本机歌单并写入云端" else "已更新本机歌单", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, if (sync) "已更新本机歌单，正在同步 $eligible 首" else "已更新本机歌单", Toast.LENGTH_SHORT).show()
                                         onCompleted()
                                         dismiss()
                                     } else failed = true
@@ -521,9 +522,9 @@ internal fun BatchPlaylistPickerSheet(
                             createOpen = true
                         },
                     )
-                    for (platform in model.cloudPlaylistCreatePlatforms()) MochiSheetListRow(
+                    for (platform in model.cloudPlaylistCreatePlatforms().filter { it in groups }) MochiSheetListRow(
                         title = cloudPlaylistCreateTitle(platform),
-                        subtitle = cloudPlaylistCreateHint(platform),
+                        subtitle = "仅写入同平台的 ${groups[platform].orEmpty().size} 首歌曲",
                         leading = {
                             Image(
                                 MiuixIcons.Symbol.Add.toImageVector(),
@@ -566,7 +567,7 @@ internal fun BatchPlaylistPickerSheet(
         AuraInputSheet(
             show = true,
             title = cloudPlaylistCreateTitle(platform),
-            summary = cloudPlaylistCreateHint(platform),
+            summary = "仅写入同平台的 ${groups[platform].orEmpty().size} 首歌曲",
             onDismissRequest = { if (!busy) cloudCreatePlatform = null },
             onConfirm = {
                 val target = newPlaylistName.trim()
@@ -579,7 +580,7 @@ internal fun BatchPlaylistPickerSheet(
                             cloudCreatePlatform = null
                             Toast.makeText(
                                 context,
-                                tr("added_to_playlist_count", "已添加到歌单（%d 首）").format(localSongs.size),
+                                tr("cloud_playlist_created", "已创建云端歌单"),
                                 Toast.LENGTH_SHORT,
                             ).show()
                             onCompleted()
@@ -652,6 +653,25 @@ internal fun PlaylistToolbarMenu(
             }
         }
     }
+    val page = cloud?.platformPage
+    val target = model.bodianCollectionTarget(page)
+    var collect by remember(page, target) { mutableStateOf<Boolean?>(null) }
+    if (target != null && collect != null) {
+        val desired = collect == true
+        val action = if (desired) "收藏" else "取消收藏"
+        AuraConfirmationDialog(
+            show = true, title = "在波点${action}此歌单？",
+            summary = "将修改波点音乐账号中「${cloud?.playlist?.name.orEmpty()}」的收藏状态。",
+            confirmLabel = action, destructive = !desired, onDismissRequest = { collect = null }
+        ) {
+            collect = null
+            model.collectBodianPlaylist(page, target, desired)
+        }
+    }
+    val collectionActions = if (target == null) emptyList() else listOf(
+        ToolbarMenuItem("在波点收藏歌单", MiuixIcons.Symbol.Add.toImageVector()) { collect = true },
+        ToolbarMenuItem("在波点取消收藏", MiuixIcons.Symbol.Hide.toImageVector()) { collect = false }
+    )
     SongSortToolbarMenu(
         actions = listOf(
             firstAction,
@@ -659,7 +679,7 @@ internal fun PlaylistToolbarMenu(
                 if (tracks.isNotEmpty()) model.playCollection(tracks, shuffle = true, content = cloud)
             },
             ToolbarMenuItem(tr("multi_select", "多选"), MiuixIcons.Symbol.SelectAll.toImageVector(), onClick = onEnterMultiSelect),
-        ),
+        ) + collectionActions,
         sortOrder = sortOrder,
         onSelectSort = onSelectSort,
         companion = companion,

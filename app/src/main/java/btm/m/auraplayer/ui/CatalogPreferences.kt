@@ -171,10 +171,9 @@ internal fun LazyListScope.catalogSettings(model:AuraViewModel, id:String, open:
             }
             run {
                 SwitchPreference(
-                    title = "红心同步至${scrobbleKey}",
-                    summary = if (id == QS) "关闭时收藏仅修改本机；开启后在听川点红心/取消红心时尽力同步汽水音乐云端「我的喜欢」（可选）"
-                    else if (id == KG || id == QS || id == BD || id == KW) "关闭时收藏/歌单仅修改本机；开启后点红心/取消红心以及自建歌单新建/改名/删除/加删歌会尽力同步${scrobbleKey}云端（可选）"
-                    else "关闭时收藏仅修改本机；开启后在听川点红心/取消红心时尽力同步${scrobbleKey}云端「我喜欢」（可选）",
+                    title = "红心与歌单同步至${scrobbleKey}",
+                    summary = "开启后，点红心及编辑自建歌单会尝试同步至${scrobbleKey}。加删歌曲只同步同平台曲目。关闭后仅修改本机。" +
+                        if (id == BD) "也可在公开歌单菜单中确认收藏或取消收藏。" else "",
                     checked = cloudWrite,
                     enabled = model.cloudEnabled,
                 ) { enabled ->

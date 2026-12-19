@@ -1,5 +1,7 @@
 package btm.m.auraplayer.ui
 
+import btm.m.auraplayer.data.playlistWriteGroups
+
 import btm.m.auraplayer.data.isQq
 
 import android.Manifest
@@ -125,6 +127,13 @@ fun AuraRoot(model: AuraViewModel) {
     ) {
         AuraAdaptiveLayout {
             val context = LocalContext.current
+            LaunchedEffect(model.cloudWriteMessage) {
+                val message = model.cloudWriteMessage
+                if (message.isNotBlank()) {
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                    model.dismissCloudWriteMessage()
+                }
+            }
             val oobePreferences = remember(context) { context.getSharedPreferences("oobe", android.content.Context.MODE_PRIVATE) }
             var showOobe by rememberSaveable {
                 mutableStateOf(!oobePreferences.getBoolean("completed", false))
@@ -1870,11 +1879,16 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
         overlay = {
             if (playlistPage && effectiveCollection != null) {
                 val backdrop = LocalDialogBackdrop.current
+                val remoteRemovalCount = if (playlistConfirmDelete && editableRef != null && model.canWriteCloudPlaylist(editableRef)) {
+                    selectedPlaylistSongs.playlistWriteGroups()[editableRef.platform].orEmpty().size
+                } else 0
                 BatchDeleteConfirmDialog(
                     show = playlistConfirmDelete && selectedPlaylistSongs.isNotEmpty(),
                     title = tr("batch_remove_from_playlist_title", "从歌单移除选中的 %d 首歌曲？").format(selectedPlaylistSongs.size),
                     summary = if (isLocalUserPlaylist) {
                         tr("batch_remove_local_playlist_summary", "只会从当前歌单移除，不会删除本地音频文件。")
+                    } else if (remoteRemovalCount > 0) {
+                        "其中 $remoteRemovalCount 首还将从平台云端歌单移除。不会删除本地音频文件。"
                     } else {
                         "仅从本机与合并视图移除，不改动平台歌单或音频文件。可从仅云端恢复。"
                     },

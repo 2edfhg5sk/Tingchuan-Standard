@@ -445,7 +445,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     /** 最近一次云端写失败提示（供 UI 反馈，不改变原有错误对话框）。 */
     var cloudWriteMessage by mutableStateOf(""); private set
     fun dismissCloudWriteMessage() { cloudWriteMessage = "" }
-    private val writeByKey = mutableSetOf<String>()
+    private val playlistWrites = mutableSetOf<Pair<PlaylistRef, String>>()
     internal val showLocalCloudUpload get() = cloudEnabled && settings.value.neteaseShowCloudUpload
     internal var neteaseCloudUploadProgress by mutableStateOf<Pair<Int, Int>?>(null); private set
     private var neteaseCloudUploadJob: Job? = null
@@ -5136,29 +5136,136 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 该目录平台是否支持在开关开启时回写自建歌单（酷狗概念版、汽水、波点、酷我）。 */
-    internal fun catalogPlaylistWriteAllowed(provider: String): Boolean =
-        provider in setOf(KG, QS, BD, KW) && catalogCloudWriteAllowed(provider)
-
     /**
      * 目录平台云端歌单操作（新建/改名/删除/加删歌）统一受该平台“云端回写”开关与登录态约束；
      * 开关关闭时入口隐藏且内部入口同样拒绝执行，避免开关关闭仍写入云端。
      */
     private fun catalogExplicitPlaylistAllowed(provider: String): Boolean =
-        provider in setOf(KG, QS, BD, KW) && catalogCloudWriteAllowed(provider)
+        provider in setOf(KG, QS, BD, KW) && catalogCloudWriteAllowed(provider) &&
+            catalogAccount(provider).profile?.id?.isNotBlank() == true && provider in settings.value.activePlatforms
+
+    internal fun songCollectionTargets(song: Song): List<SongCollectionTarget> {
+        if (song.provider !in setOf(QS, BD, KG) || !catalogCloudWriteAllowed(song.provider)) return emptyList()
+        val account = catalogAccount(song.provider)
+        return song.collectionTargets(account.profile?.id.orEmpty(), account.loginEpoch)
+    }
+
+    private val collectingSongs = mutableSetOf<SongCollectionTarget>()
+
+    internal fun collectSongItem(song: Song, target: SongCollectionTarget, collect: Boolean) {
+        if (target !in songCollectionTargets(song)) {
+            noteCloudWriteFailure("账号或歌曲信息已变化，请重新打开歌曲菜单")
+            return
+        }
+        if (!collectingSongs.add(target)) return
+        viewModelScope.launch {
+            try {
+                val accepted = withContext(Dispatchers.IO) {
+                    val session = catalogVault(app, target.provider).read()
+                    if (session.isBlank() || catalogAccount(target.provider).loginEpoch != target.epoch) return@withContext false
+                    val album = target.kind == CollectionKind.ALBUM
+                    when (target.provider) {
+                        QS -> if (album) SodaClient.collectAlbums(session, sodaDeviceId(), listOf(target.id), collect)
+                            else SodaClient.collectArtists(session, sodaDeviceId(), listOf(target.id), collect)
+                        BD -> session.substringBefore(':') == target.owner &&
+                            BodianClient.setCollect(app, session, if (album) 6 else 7, target.id, collect)
+                        KG -> !album && app.concept.followArtist(session, target.id.toLong(), collect).ok
+                        else -> false
+                    }
+                }
+                if (target in songCollectionTargets(song)) {
+                    if (accepted) cloudWriteMessage = "平台已确认对「${target.label}」的操作"
+                    else noteCloudWriteFailure("平台未确认操作，请检查账号和网络")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (target in songCollectionTargets(song)) noteCloudWriteFailure("云端操作失败，请检查账号和网络")
+            } finally {
+                collectingSongs.remove(target)
+            }
+        }
+    }
+
+    internal fun canEditSodaCollection(row: SodaCollection) =
+        catalogExplicitPlaylistAllowed(QS) && row.canEditCollection(sodaAccount.profile)
+
+    internal fun editSodaCollection(row: SodaCollection, owner: String, epoch: Int, collect: Boolean, done: (Boolean) -> Unit) {
+        fun current() = sodaAccount.loginEpoch == epoch && sodaAccount.profile?.id == owner && canEditSodaCollection(row)
+        if (!current()) { done(false); return }
+        viewModelScope.launch {
+            val accepted = try {
+                withContext(Dispatchers.IO) {
+                    val session = catalogVault(app, QS).read()
+                    if (session.isBlank() || sodaAccount.loginEpoch != epoch) return@withContext false
+                    if (row.type == "album") SodaClient.collectAlbums(session, sodaDeviceId(), listOf(row.id), collect)
+                    else SodaClient.collectPlaylists(session, sodaDeviceId(), listOf(row.id), collect)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            if (!current()) { done(false); return@launch }
+            if (accepted) cloudWriteMessage = if (collect) "已在汽水音乐重新收藏" else "已在汽水音乐取消收藏"
+            else noteCloudWriteFailure("汽水音乐未确认操作，请检查账号和网络")
+            done(accepted)
+        }
+    }
+
+    internal fun bodianCollectionTarget(page: PlatformPage?): BodianCollectionTarget? {
+        if (page !is PlatformPage.Discover || page.provider != BD || !catalogCloudWriteAllowed(BD)) return null
+        val account = catalogAccount(BD)
+        return page.bodianCollectionTarget(account.profile, account.loginEpoch)
+    }
+
+    private val collectingPlaylists = mutableSetOf<BodianCollectionTarget>()
+
+    internal fun collectBodianPlaylist(page: PlatformPage?, target: BodianCollectionTarget, collect: Boolean) {
+        if (bodianCollectionTarget(page) != target) {
+            noteCloudWriteFailure("账号或歌单已变化，请重新打开歌单")
+            return
+        }
+        if (!collectingPlaylists.add(target)) return
+        viewModelScope.launch {
+            try {
+                val accepted = withContext(Dispatchers.IO) {
+                    val session = catalogVault(app, BD).read()
+                    session.substringBefore(':') == target.owner &&
+                        BodianClient.setCollect(app, session, 4, target.id, collect)
+                }
+                if (bodianCollectionTarget(page) == target) {
+                    if (accepted) cloudWriteMessage = if (collect) "已在波点收藏歌单" else "已在波点取消收藏歌单"
+                    else noteCloudWriteFailure("波点未确认歌单收藏操作，请刷新账号后重试")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (bodianCollectionTarget(page) == target) noteCloudWriteFailure("波点歌单收藏操作失败，请检查登录状态和网络")
+            } finally {
+                collectingPlaylists.remove(target)
+            }
+        }
+    }
 
     /** 可新建云端歌单的平台（网易云 / QQ / 已登录的目录平台）。 */
     internal fun cloudPlaylistCreatePlatforms(): List<String> = buildList {
         if (neteaseCloudWriteAllowed) add("netease")
-        if (qqCloudWriteAllowed) add(PROVIDER_QQ)
+        if (qqCloudWriteAllowed && app.qqEndpoint.isBlank()) add(PROVIDER_QQ)
         for (p in listOf(KG, QS, BD, KW)) if (catalogExplicitPlaylistAllowed(p)) add(p)
     }
 
     internal fun createCloudPlaylistForPlatform(platform: String, name: String, tracks: List<Song> = emptyList(), complete: (Boolean) -> Unit = {}) {
+        val compatible = tracks.playlistWriteGroups()[platform].orEmpty()
+        if (tracks.isNotEmpty() && compatible.isEmpty()) {
+            noteCloudWriteFailure("所选歌曲中没有可写入该平台的歌曲")
+            complete(false)
+            return
+        }
         when (platform) {
-            "netease" -> createNeteaseCloudPlaylist(name, tracks, complete)
-            PROVIDER_QQ -> createQqCloudPlaylist(name, tracks, complete)
-            else -> createCatalogCloudPlaylist(platform, name, tracks, complete)
+            "netease" -> createNeteaseCloudPlaylist(name, compatible, complete)
+            PROVIDER_QQ -> createQqCloudPlaylist(name, compatible, complete)
+            else -> createCatalogCloudPlaylist(platform, name, compatible, complete)
         }
     }
 
@@ -5219,6 +5326,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 while (true) {
                     val want = catalogLikeDesired[key] ?: break
+                    if (!catalogCloudWriteAllowed(source)) break
                     val snapshot = catalogLikeSnapshot(source, key)
                     applyCatalogLike(source, key, want)
                     val ok = try {
@@ -5260,7 +5368,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     if (meta.first > 0L) mix = meta.first
                     if (albumId <= 0L && meta.second > 0L) albumId = meta.second
                 }
-                if (mix <= 0L && hash.isBlank()) return
+                if (mix <= 0L && hash.isBlank()) throw java.io.IOException("INVALID_TRACK")
                 val result = app.concept.setFavorite(cookie, liked, hash, mix, albumId,
                     song.title, song.artist, song.duration)
                 if (!result.ok) {
@@ -5270,50 +5378,36 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
             QS -> {
                 val cookie = catalogVault(app, QS).read()
-                if (cookie.isBlank()) return
+                if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val id = catalogRawId(song, "aura://catalog/qishui/")
-                if (!Regex("[0-9]{10,22}").matches(id) || id.all { it == '0' }) return
+                if (!Regex("[0-9]{10,22}").matches(id) || id.all { it == '0' }) throw java.io.IOException("INVALID_TRACK")
                 SodaClient.setFavorite(cookie, sodaDeviceId(), id, liked)
             }
             BD -> {
                 val cookie = catalogVault(app, BD).read()
-                if (cookie.isBlank()) return
+                if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val id = catalogRawId(song, "aura://catalog/bodian/")
-                if (!bodianPattern.matches(id) || id.all { it == '0' }) return
+                if (!bodianPattern.matches(id) || id.all { it == '0' }) throw java.io.IOException("INVALID_TRACK")
                 if (!BodianClient.setFavorite(app, cookie, id, liked)) throw java.io.IOException("BODIAN_LIST_UNRESOLVED")
             }
             KW -> {
                 val cookie = catalogVault(app, KW).read()
-                if (cookie.isBlank()) return
+                if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val id = catalogRawId(song, "aura://catalog/kuwo/")
-                if (!kuwoPattern.matches(id) || id.all { it == '0' }) return
-                KuwoClient.setFavorite(app, cookie, id, liked)
+                if (!kuwoPattern.matches(id) || id.all { it == '0' }) throw java.io.IOException("INVALID_TRACK")
+                if (!KuwoClient.setFavorite(app, cookie, id, liked)) throw java.io.IOException("KUWO_LIKE_FAILED")
             }
             PROVIDER_QQ -> {
                 val api = qqApiSnapshot()
                 if (api.usingCustomEndpoint) throw CloudApiException(501, "QQ_CUSTOM_ENDPOINT_UNSUPPORTED")
                 if (app.qqCookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val mid = song.qqMid().ifBlank { song.key.removePrefix("cloud:qq:") }.trim()
-                if (mid.isEmpty()) return
+                if (mid.isEmpty()) throw java.io.IOException("INVALID_TRACK")
                 val songId = api.qqNumericSongId(mid)
                 if (songId <= 0L) throw java.io.IOException("QQ_SONG_ID_UNRESOLVED")
                 if (!api.qqSetLiked(songId, liked)) throw java.io.IOException("QQ_LIKE_FAILED")
             }
         }
-    }
-
-    private fun kugouIdentity(song: Song): Pair<Long, String> {
-        val rest = song.uri.substringBefore('?').removePrefix("aura://catalog/kugou/")
-        val parts = rest.split('/')
-        val mix = parts.getOrNull(0)?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
-        val uriHash = parts.getOrNull(1).orEmpty().takeIf { Regex("[0-9a-fA-F]{32}").matches(it) }
-        val keyHash = song.key.removePrefix("cloud:kugou:").takeIf { Regex("[0-9a-fA-F]{32}").matches(it) }
-        return mix to (uriHash ?: keyHash).orEmpty().lowercase()
-    }
-
-    private fun catalogRawId(song: Song, prefix: String): String {
-        val raw = song.uri.substringBefore('?').removePrefix(prefix).trim('/').substringBefore('/')
-        return raw.takeIf { it.isNotBlank() && !it.contains(':') } ?: song.key.substringAfterLast(':')
     }
 
     private fun sodaDeviceId(): String {
@@ -5532,7 +5626,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     fun createQqCloudPlaylist(name: String, tracks: List<Song> = emptyList(), complete: (Boolean) -> Unit = {}) {
         AppJournal.activity("CLOUD_WRITE", "create_playlist | qq | name=${name.trim().take(60)} | tracks=${tracks.size}")
         val trimmed = name.trim()
-        if (trimmed.isEmpty() || !qqCloudWriteAllowed) { complete(false); return }
+        if (trimmed.isEmpty() || !qqCloudWriteAllowed || app.qqEndpoint.isNotBlank()) { complete(false); return }
         val api = qqApiSnapshot()
         val generation = qqGeneration
         viewModelScope.launch {
@@ -5541,7 +5635,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 ensureActive()
                 if (generation != qqGeneration) { complete(false); return@launch }
                 qqPlaylists = listOf(created) + qqPlaylists.filterNot { it.id == created.id }
-                if (tracks.isNotEmpty()) addSongsToQqPlaylist(created, tracks) { complete(true) }
+                if (tracks.isNotEmpty() && !qqCloudWriteAllowed) {
+                    noteCloudWriteFailure("歌单已创建，回写已关闭，已停止加歌")
+                    complete(true)
+                } else if (tracks.isNotEmpty()) addSongsToQqPlaylist(created, tracks) { ok ->
+                    if (!ok) noteCloudWriteFailure("歌单已创建，歌曲未能全部写入，请在原歌单中重试")
+                    complete(true)
+                }
                 else complete(true)
             } catch (e: CancellationException) {
                 throw e
@@ -5573,6 +5673,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     val ref = refs[song.qqMid()] ?: continue
                     pending[song.key] = ref
                 }
+                if (pending.size != qqSongs.size) { complete(false); return@launch }
                 if (pending.isNotEmpty()) {
                     added = withContext(Dispatchers.IO) {
                         api.qqAddSongsToPlaylist(dirId, pending.values.toList())
@@ -5863,6 +5964,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         AppJournal.activity("PLAYLIST_EDIT", "${if (add) "add" else "remove"} | ${ref.platform} | remote=${ref.remote.take(40)} | tracks=${tracks.size}")
         if (tracks.isEmpty() || (add && tracks.any { it.cloud && !it.isCatalog && !it.canRestoreNativeFavorite() && it.workshopPluginId == null })) return false
         val likes = isLikes(ref)
+        val pending = if (canWriteCloudPlaylist(ref)) tracks.playlistWriteGroups()[ref.platform].orEmpty() else emptyList()
+        if (pending.any { (ref to it.key) in playlistWrites }) {
+            noteCloudWriteFailure("该歌单中的所选歌曲正在同步，请稍后重试")
+            return false
+        }
         val keys = tracks.mapTo(linkedSetOf(), Song::key)
         val extras = history.additions(ref) - keys
         val hidden = history.excluded(ref)
@@ -5875,13 +5981,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             history.setSaved(tracks.filter { MixRank.source(it) == ref.platform }, add)
             refreshSystemHeart()
         }
-        // 可选云端写：默认关闭，关闭时行为与原来完全一致（仅本机 overlay）。
-        if (ref.platform == PROVIDER_QQ) {
-            if (qqCloudWriteAllowed && !likes) writeQqPlaylistTracks(ref, tracks, add)
-        } else if (ref.platform == "netease") {
-            if (neteaseCloudWriteAllowed && !likes) writeNeteasePlaylistTracks(ref, tracks, add)
-        } else if (ref.platform == KG || ref.platform == QS || ref.platform == BD || ref.platform == KW) {
-            if (catalogCloudWriteAllowed(ref.platform) && !likes) writeCatalogPlaylistTracks(ref, tracks, add)
+        if (pending.isNotEmpty()) when (ref.platform) {
+            PROVIDER_QQ -> writeQqPlaylistTracks(ref, pending, add)
+            "netease" -> writeNeteasePlaylistTracks(ref, pending, add)
+            else -> writeCatalogPlaylistTracks(ref, pending, add)
         }
         return true
     }
@@ -5895,7 +5998,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** 可选云端写：目录平台自建歌单加删歌（KG 复用 add_song/delete_songs；QS PC playlist media；BD playlist/music）。 */
-    private fun writeCatalogPlaylistTracks(ref: PlaylistRef, tracks: List<Song>, add: Boolean) {
+    private fun writeCatalogPlaylistTracks(ref: PlaylistRef, pending: List<Song>, add: Boolean) {
         if (!catalogCloudWriteAllowed(ref.platform)) {
             AppJournal.activity("CLOUD_WRITE_SKIP", "${ref.platform}_playlist | switch-off-or-not-logged-in | remote=${ref.remote.take(40)}")
             return
@@ -5905,9 +6008,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 AppJournal.activity("CLOUD_WRITE_SKIP", "${ref.platform}_playlist | row-not-own-or-missing | remote=${ref.remote.take(40)}")
                 return
             }
-        val pending = tracks.filter { MixRank.source(it) == ref.platform && it.isCatalog && it.key !in writeByKey }
-        if (pending.isEmpty()) return
-        pending.forEach { writeByKey += it.key }
+        pending.forEach { playlistWrites.add(ref to it.key) }
         AppJournal.activity("CLOUD_WRITE", "${ref.platform}_playlist | ${if (add) "add" else "remove"} | list=${row.id} | tracks=${pending.size}")
         val name = when (ref.platform) { KG -> "酷狗"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
         val failure = "${name}歌单写入失败，请检查网络或稍后重试"
@@ -5980,7 +6081,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 noteCloudWriteFailure(failure)
             } finally {
-                pending.forEach { writeByKey -= it.key }
+                pending.forEach { playlistWrites.remove(ref to it.key) }
             }
         }
     }
@@ -5989,6 +6090,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private fun qqPlaylistForRef(ref: PlaylistRef): CloudPlaylist? {
         if (ref.platform != PROVIDER_QQ) return null
         val row = qqPlaylists.firstOrNull { it.id.toString() == ref.remote } ?: return null
+        if (app.qqEndpoint.isNotBlank() || (row.creatorId > 0 && row.creatorId.toString() != ref.owner)) return null
         val dirId = resolveQqDirId(row)
         if (dirId <= 0L || dirId in 201L..206L || row.specialType == 5 || row.specialType in 201..206) return null
         return row
@@ -6004,31 +6106,27 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         return row
     }
 
-    private fun writeQqPlaylistTracks(ref: PlaylistRef, tracks: List<Song>, add: Boolean) {
+    private fun writeQqPlaylistTracks(ref: PlaylistRef, pending: List<Song>, add: Boolean) {
         val playlist = qqPlaylistForRef(ref) ?: return
-        AppJournal.activity("CLOUD_WRITE", "qq_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${tracks.size}")
-        val pending = tracks.filter { it.isQq && it.qqMid().isNotBlank() && it.key !in writeByKey }
-        if (pending.isEmpty()) return
-        pending.forEach { writeByKey += it.key }
+        AppJournal.activity("CLOUD_WRITE", "qq_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${pending.size}")
+        pending.forEach { playlistWrites.add(ref to it.key) }
         val done: (Boolean) -> Unit = { ok ->
-            pending.forEach { writeByKey -= it.key }
+            pending.forEach { playlistWrites.remove(ref to it.key) }
             if (!ok) noteCloudWriteFailure("QQ 音乐歌单写入失败，请检查网络或稍后重试")
         }
         if (add) addSongsToQqPlaylist(playlist, pending, done)
         else removeSongsFromQqPlaylist(playlist, pending, done)
     }
 
-    private fun writeNeteasePlaylistTracks(ref: PlaylistRef, tracks: List<Song>, add: Boolean) {
+    private fun writeNeteasePlaylistTracks(ref: PlaylistRef, pending: List<Song>, add: Boolean) {
         val playlist = neteasePlaylistForRef(ref) ?: return
-        AppJournal.activity("CLOUD_WRITE", "netease_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${tracks.size}")
-        val pending = tracks.filter { it.netease && it.id > 0L && it.key !in writeByKey }
-        if (pending.isEmpty()) return
-        pending.forEach { writeByKey += it.key }
+        AppJournal.activity("CLOUD_WRITE", "netease_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${pending.size}")
+        pending.forEach { playlistWrites.add(ref to it.key) }
         if (add) addSongsToCloudPlaylist(playlist, pending) { ok ->
-            pending.forEach { writeByKey -= it.key }
+            pending.forEach { playlistWrites.remove(ref to it.key) }
             if (!ok) noteCloudWriteFailure("网易云歌单写入失败，请检查网络或稍后重试")
         } else removeSongsFromCloudPlaylist(playlist, pending) { ok ->
-            pending.forEach { writeByKey -= it.key }
+            pending.forEach { playlistWrites.remove(ref to it.key) }
             if (!ok) noteCloudWriteFailure("网易云歌单写入失败，请检查网络或稍后重试")
         }
     }
@@ -6041,7 +6139,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 该歌单是否可以在开启开关时云端改名/删除（仅本账号自建歌单）。 */
     internal fun canWriteCloudPlaylist(ref: PlaylistRef): Boolean =
-        when (ref.platform) {
+        playlistRef(ref.platform, ref.remote) == ref && !isLikes(ref) && when (ref.platform) {
             PROVIDER_QQ -> qqCloudWriteAllowed && qqPlaylistForRef(ref) != null
             "netease" -> neteaseCloudWriteAllowed && neteasePlaylistForRef(ref) != null
             KG, QS, BD, KW -> catalogExplicitPlaylistAllowed(ref.platform) && catalogPlaylistRow(ref) != null
@@ -6064,7 +6162,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 if (generation != cloudGeneration || account?.userId != user.userId) { complete(false); return@launch }
                 val created = CloudPlaylist(id, trimmed, 0, "", 0, user.userId, "netease")
                 cloudPlaylists = listOf(created) + cloudPlaylists.filterNot { it.id == id }
-                if (tracks.isNotEmpty()) addSongsToCloudPlaylist(created, tracks) { complete(true) }
+                if (tracks.isNotEmpty() && !neteaseCloudWriteAllowed) {
+                    noteCloudWriteFailure("歌单已创建，回写已关闭，已停止加歌")
+                    complete(true)
+                } else if (tracks.isNotEmpty()) addSongsToCloudPlaylist(created, tracks) { ok ->
+                    if (!ok) noteCloudWriteFailure("歌单已创建，歌曲未能全部写入，请在原歌单中重试")
+                    complete(true)
+                }
                 else complete(true)
             } catch (e: CancellationException) {
                 throw e
@@ -6083,6 +6187,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             complete(false)
             return
         }
+        val epoch = catalogAccount(platform).loginEpoch
         AppJournal.activity("CLOUD_WRITE", "create_playlist | $platform | name=${trimmed.take(60)} | tracks=${tracks.size}")
         viewModelScope.launch {
             try {
@@ -6120,11 +6225,16 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 ensureActive()
                 AppJournal.activity("CLOUD_WRITE_DONE", "create_playlist | $platform | id=$newId | name=${trimmed.take(60)}")
                 val account = catalogAccount(platform)
+                if (account.loginEpoch != epoch || !catalogExplicitPlaylistAllowed(platform)) {
+                    noteCloudWriteFailure("歌单已创建，账号或回写设置已变化，已停止后续加歌")
+                    complete(true)
+                    return@launch
+                }
                 val current = account.profile?.lists.orEmpty()
                 val created = btm.m.auraplayer.data.AccountList(newId, trimmed, own = true, count = 0)
                 account.updateLists(listOf(created) + current.filterNot { it.id == newId && it.own }, "已创建歌单「$trimmed」")
                 if (tracks.isNotEmpty()) {
-                    val pending = tracks.filter { MixRank.source(it) == platform && it.isCatalog }
+                    val pending = tracks.playlistWriteGroups()[platform].orEmpty()
                     if (pending.isNotEmpty()) {
                         val ref = playlistRef(platform, created.key)
                         if (ref != null) {

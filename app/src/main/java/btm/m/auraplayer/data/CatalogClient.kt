@@ -141,6 +141,11 @@ internal object CatalogClient {
                 row.field("AlbumName","album_name","albumname","albumName").ifBlank {
                     item.optJSONObject("album_info")?.field("name","album_name").orEmpty()
                 }, albumRemoteId = row.field("AlbumID","AlbumId","album_id","albumid"), duration = conceptDuration(row),
+                artists = row.field("SingerID", "singer_id", "singerid").takeIf { it.toLongOrNull() != null }?.let { singerId ->
+                    val name = row.field("SingerName", "singername", "singerName", "singer_name")
+                    if (name.isBlank() || name.any { it in "、/;&" }) emptyList()
+                    else listOf(SongArtist(singerId.toLong(), name, remoteId = singerId))
+                }.orEmpty(),
                 uri = "aura://catalog/kugou/$id/$hash", artwork = row.art(), cloud = true, provider = KG,
                 vip = row.optInt("PayType") > 0 || row.optInt("Privilege") > 0 || row.optInt("pay_type") > 0 || row.optInt("privilege") > 0 ||
                     (row.optJSONObject("privilege")?.optInt("privilege") ?: 0) > 0 || (row.optJSONObject("privilege")?.optInt("pay_type") ?: 0) > 0)
@@ -164,6 +169,7 @@ internal object CatalogClient {
         return Song(id.toLongOrNull() ?: id.takeLast(15).toLong(),name,artist.ifBlank { t.field("artistName","artist") },
             album?.field("name").orEmpty().ifBlank { t.field("albumName","album_name") },
             albumRemoteId = album?.field("id","album_id").orEmpty().ifBlank { t.field("album_id","albumId") },
+            artists = nativeArtists(singers),
             duration = ms.coerceAtLeast(0), uri = "aura://catalog/qishui/$id",
             artwork = cover ?: t.art(), cloud = true, provider = QS,
             vip = t.optBoolean("vip") || t.optJSONObject("label_info")?.optBoolean("only_vip_playable") == true,
