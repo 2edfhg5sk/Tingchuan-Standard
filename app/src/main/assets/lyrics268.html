@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>听川 · 同步歌词</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 20% 85%,#153d44,transparent 64%),radial-gradient(ellipse at 98% 5%,#29365a,transparent 70%),#091520;color:#f6fbfa;font:18px/1.45 system-ui,sans-serif}
+main{max-width:1600px;margin:auto;min-height:100vh;padding:6vh 7vw;display:flex;flex-direction:column;justify-content:space-between}
+header,footer{display:flex;justify-content:space-between;align-items:center;color:#bfd2d7;font-size:clamp(14px,1.45vw,24px);gap:1em}
+b{letter-spacing:.14em;color:#a5f1dc}article{margin:6vh 0;overflow-wrap:anywhere}h1{font-size:clamp(20px,2.4vw,42px);margin:0}#artist{color:#c3d8da;margin:.25em 0 6vh}
+p{font-size:clamp(18px,2.5vw,50px);color:#9db4bc;min-height:1.5em;margin:0}
+#line{font-size:clamp(30px,4.7vw,88px);font-weight:700;line-height:1.32;margin:.48em 0;color:#fff}
+progress{flex:1;min-width:0;height:6px;accent-color:#9ce8d3}#state{text-align:right}footer{font-variant-numeric:tabular-nums}
+@media(max-height:450px){main{padding:4vh 5vw}article{margin:2vh 0}#artist{margin-bottom:2vh}#line{font-size:7vh}p{font-size:4vh}}
+</style>
+<main><header><b>听川</b><span id="state">正在连接手机…</span></header>
+<article><h1 id="title">同步歌词</h1><div id="artist">音频由手机播放</div>
+<p id="before"></p><div id="line">等待手机传来歌词</div><p id="next"></p></article>
+<footer><span id="pos">0:00</span><progress id="bar" value="0" max="1"></progress><span id="duration">0:00</span></footer></main>
+<script>
+(function(){
+ var misses=0;
+ function put(id,v){var n=document.getElementById(id);if(n.textContent!==v)n.textContent=v}
+ function clock(ms){var s=Math.floor(ms/1000);return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
+ function show(d){
+  put('title',d.title||'等待播放');put('artist',d.artist||'');
+  put('state',d.playing?'同步中 · 只读':'已暂停 · 只读');
+  put('before',d.before||'');put('next',d.next||'');
+  put('line',d.line||(d.count?'♪':'暂无定时歌词'));
+  put('pos',clock(d.position));put('duration',clock(d.duration));
+  var b=document.getElementById('bar');b.max=d.duration||1;b.value=d.position;
+ }
+ function poll(){
+  var x=new XMLHttpRequest();
+  x.open('GET',location.pathname+'/lines',true);x.timeout=3500;x.setRequestHeader('X-TC','1');
+  x.onloadend=function(){
+   try{if(x.status!==200)throw Error();show(JSON.parse(x.responseText));misses=0}
+   catch(e){
+    misses++;put('state','连接中断 · 正在重试');
+    if(misses>=2){put('before','');put('next','');put('line','请检查 Wi-Fi 和手机上的临时地址');put('title','同步歌词');put('artist','')}
+   }
+   setTimeout(poll,misses?Math.min(5000,misses*900):400)
+  };x.send()
+ }
+ poll()
+})();
+</script></html>

@@ -1,0 +1,691 @@
+package btm.m.auraplayer.ui
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import btm.m.auraplayer.AuraViewModel
+import btm.m.auraplayer.R
+import btm.m.auraplayer.data.AppGlassMaterial
+import btm.m.auraplayer.data.DEFAULT_UI_SCALE_PERCENT
+import btm.m.auraplayer.data.DEFAULT_HDR_PEAK_GAIN
+import btm.m.auraplayer.data.HDR_PEAK_GAIN_RANGE
+import btm.m.auraplayer.data.LauncherIconMode
+import btm.m.auraplayer.data.LiquidGlassVersion
+import btm.m.auraplayer.data.UI_SCALE_PERCENT_HUNDREDTHS_RANGE
+import btm.m.auraplayer.data.UiScalePreset
+import btm.m.auraplayer.ui.navigation.NavigationMaterialSettings
+import btm.m.auraplayer.ui.navigation.NavigationStyle
+import kotlinx.coroutines.delay
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiSwitch
+import ui.feice.mochi.basic.MochiToastHost
+import ui.feice.mochi.basic.rememberMochiToastState
+import ui.feice.mochi.icons.MochiIconStyle
+import ui.feice.mochi.icons.MochiIonicon
+import ui.feice.mochi.navigation.MochiNavDefaults
+import ui.feice.mochi.navigation.MochiNavHost
+import ui.feice.mochi.navigation.MochiNavigator
+import ui.feice.mochi.navigation.rememberMochiNavigator
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private const val MaterialPage = "material"
+private const val LiquidGlassVersionPage = "liquid-glass-version"
+
+@Composable
+fun AppearanceSettingsPage(
+    model: AuraViewModel,
+    padding: PaddingValues,
+    open: (String) -> Unit,
+) {
+    val value = model.settings.value
+    val navigation = NavigationStyle.fromPreference(value.navigation)
+    val systemDark = isSystemInDarkTheme()
+    val isFollowSystem = value.theme == "system"
+    val isDarkSelected = when (value.theme) {
+        "dark" -> true
+        "light" -> false
+        else -> systemDark
+    }
+    val listState = rememberLazyListState()
+    val materialTitle = tr("app_glass_material", "材质")
+    var showMaterialSheet by rememberSaveable { mutableStateOf(false) }
+    var materialSheetSession by rememberSaveable { mutableIntStateOf(0) }
+    val materialNavigator = key(materialSheetSession) { rememberMochiNavigator(MaterialPage) }
+    var showLauncherIconModes by rememberSaveable { mutableStateOf(false) }
+    var confirmHdr by rememberSaveable { mutableStateOf(false) }
+    var confirmHdrCover by rememberSaveable { mutableStateOf(false) }
+    val highlightController = LocalSettingsHighlight.current
+    val versionRequest = highlightController?.current?.takeIf { it.targetId == "liquid_glass_version" }
+    LaunchedEffect(versionRequest?.nonce) {
+        if (versionRequest == null) return@LaunchedEffect
+        if (value.appGlassMaterial == AppGlassMaterial.GLASS) {
+            if (!materialNavigator.canPop) materialNavigator.push(LiquidGlassVersionPage)
+            showMaterialSheet = true
+        }
+        highlightController.consume(versionRequest.nonce)
+    }
+    val screenEditor=rememberStudio()
+    SettingsSections(screenEditor,"settings.Appearance",padding,listState) {
+        item(key = "appearance_color_mode") {
+            SettingsHighlightItem("theme_mode") {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        AppearancePreviewTile(
+                            drawableRes = R.drawable.appearance_light_mode,
+                            label = tr("light_mode", "浅色模式"),
+                            selected = !isDarkSelected,
+                            modifier = Modifier.weight(1f),
+                            onClick = { model.updateSettings { it.copy(theme = "light") } },
+                        )
+                        AppearancePreviewTile(
+                            drawableRes = R.drawable.appearance_dark_mode,
+                            label = tr("dark_mode", "深色模式"),
+                            selected = isDarkSelected,
+                            modifier = Modifier.weight(1f),
+                            onClick = { model.updateSettings { it.copy(theme = "dark") } },
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    SeamlessCard(
+                        Modifier.fillMaxWidth(),
+                        cornerRadius = 26.dp,
+                        insideMargin = PaddingValues(0.dp),
+                    ) {
+                        SwitchPreference(
+                            title = tr("follow_system", "跟随系统"),
+                            checked = isFollowSystem,
+                            onCheckedChange = { checked ->
+                                val nextTheme = if (checked) "system" else if (systemDark) "dark" else "light"
+                                model.updateSettings { it.copy(theme = nextTheme) }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        item(key = "appearance_theme_and_material") {
+            Group(tr("appearance_theme_and_material", "主题与材质")) {
+                SettingRows("AppearanceSettingsPage.appearance_theme_and_material") {
+                    field("theme_color", tr("theme_color", "主题与颜色")) { rowTitle ->
+                        SettingsHighlightItem("theme") {
+                            Preference(rowTitle) { open("theme") }
+                        }
+                    }
+                    field("app_glass_material",materialTitle) { label ->
+                        SettingsHighlightItem("app_glass_material") {
+                            Preference(title = label, summary = value.appGlassMaterial.label()) {
+                                showMaterialSheet = true
+                            }
+                        }
+                    }
+                    field("global_material_title", tr("global_material_title", "全局材质参数调整")) { rowTitle ->
+                        Preference(rowTitle) { open("global_material") }
+                    }
+                    field("app_icon_color_mode", tr("app_icon_color_mode", "应用图标颜色模式")) { rowTitle ->
+                        SettingsHighlightItem("app_icon_color_mode") {
+                            Preference(
+                                title = rowTitle,
+                                summary = launcherIconModeLabel(value.launcherIconMode),
+                            ) { showLauncherIconModes = true }
+                        }
+                    }
+                    field("settings_icon_family", tr("settings_icon_family", "设置首页图标风格")) { label ->
+                        InlineSettingControl(InlineSettingKey.SETTINGS_ICON_FAMILY, model, label)
+                    }
+                    field("settings_icon_style", tr("settings_icon_style", "设置首页图标样式")) { label ->
+                        InlineSettingControl(InlineSettingKey.SETTINGS_ICON_STYLE, model, label)
+                    }
+                }
+            }
+        }
+        item(key = "appearance_bottom_navigation") {
+            Group(tr("appearance_bottom_navigation", "底部导航栏")) {
+                SettingRows("AppearanceSettingsPage.appearance_bottom_navigation") {
+                    field("navigation_style", tr("navigation_style", "底部导航栏样式")) { label ->
+                        InlineSettingControl(InlineSettingKey.NAVIGATION_STYLE, model, label)
+                    }
+                    field("navigation_material",tr("nav_material_title","底部导航栏材质参数调整")) { label ->
+                        BlurAnimatedVisibility(
+                            visible = navigation in NavigationMaterialSettings.styles,
+                            label = "nav-material-setting",
+                        ) {
+                            SettingsHighlightItem("navigation_material") {
+                                Preference(label) { open("navigation_material") }
+                            }
+                        }
+                    }
+                    field("bottom_navigation_content", tr("bottom_navigation_content", "底部导航栏内容")) { label ->
+                        InlineSettingControl(InlineSettingKey.BOTTOM_NAVIGATION_CONTENT, model, label)
+                    }
+                    field("navigation_labels", tr("navigation_labels", "底部导航栏标签显示方式")) { label ->
+                        InlineSettingControl(InlineSettingKey.NAVIGATION_LABELS, model, label)
+                    }
+                    field("nav_vertical_offset", tr("nav_vertical_offset", "底部导航栏垂直偏移")) { label ->
+                        InlineSettingControl(InlineSettingKey.NAV_VERTICAL_OFFSET, model, label)
+                    }
+                }
+            }
+        }
+        item(key = "appearance_gestures_and_display") {
+            Group(tr("appearance_gestures_and_display", "手势与显示")) {
+                SettingRows("AppearanceSettingsPage.appearance_gestures_and_display") {
+                    field("predictive_back", tr("predictive_back", "预测性返回动画")) { label ->
+                        InlineSettingControl(InlineSettingKey.PREDICTIVE_BACK, model, label)
+                    }
+                    field("back_maximum", tr("back_maximum", "预测性返回动画最大进度")) { label ->
+                        InlineSettingControl(InlineSettingKey.BACK_MAXIMUM, model, label)
+                    }
+                    field("adapt_irregular_covers", tr("adapt_irregular_covers", "适配不规则封面")) { label ->
+                        InlineSettingControl(InlineSettingKey.ADAPT_IRREGULAR_COVERS, model, label)
+                    }
+                    field("hdr_highlights", tr("hdr_highlights", "HDR 高亮效果")) { rowTitle ->
+                        SettingsHighlightItem("hdr_highlights") {
+                            SwitchPreference(
+                                title = rowTitle,
+                                summary = tr("hdr_highlights_summary", "在支持 HDR 的屏幕上增强界面的局部高光"),
+                                checked = value.hdrHighlights,
+                                onCheckedChange = { checked ->
+                                    if (checked) {
+                                        confirmHdr = true
+                                    } else {
+                                        confirmHdrCover = false
+                                        model.updateSettings { it.copy(hdrHighlights = false) }
+                                    }
+                                },
+                            )
+                        }
+                        BlurAnimatedVisibility(visible = value.hdrHighlights, label = "hdr-cover-settings") {
+                            SettingsHighlightItem("hdr_cover_art") {
+                                SwitchPreference(
+                                    title = tr("hdr_cover_art", "为歌曲封面添加 HDR 效果"),
+                                    checked = value.hdrCoverArt,
+                                    onCheckedChange = { checked ->
+                                        if (checked) confirmHdrCover = true
+                                        else model.updateSettings { it.copy(hdrCoverArt = false) }
+                                    },
+                                )
+                            }
+                        }
+                        BlurAnimatedVisibility(visible = value.hdrHighlights, label = "hdr-peak-gain-setting") {
+                            SettingsHighlightItem("hdr_control_peak_gain") {
+                                val savedGain = value.hdrControlPeakGain
+                                var draftGain by remember(savedGain) { mutableStateOf(savedGain) }
+                                EditableSliderPreference(
+                                    title = tr("hdr_control_peak_gain", "界面控件 HDR 峰值增益"),
+                                    value = draftGain,
+                                    valueText = String.format(Locale.US, "%.2f×", draftGain),
+                                    valueRange = HDR_PEAK_GAIN_RANGE,
+                                    steps = 59,
+                                    defaultValue = DEFAULT_HDR_PEAK_GAIN,
+                                    onValueChange = { draftGain = it },
+                                    onValueChangeFinished = {
+                                        if (draftGain != savedGain) model.updateSettings { it.copy(hdrControlPeakGain = draftGain) }
+                                    },
+                                )
+                            }
+                        }
+                        BlurAnimatedVisibility(visible = value.hdrCoverArtEnabled, label = "hdr-cover-database-setting") {
+                            SettingsHighlightItem("hdr_cover_database") {
+                                Preference(tr("hdr_cover_database", "HDR 封面数据库"), enabled = value.hdrCoverArtEnabled) {
+                                    open("hdr_cover_database")
+                                }
+                            }
+                        }
+                    }
+                    field("select_language", tr("select_language", "语言")) { label ->
+                        InlineSettingControl(InlineSettingKey.SELECT_LANGUAGE, model, label)
+                    }
+                    field("ui_scale",tr("ui_scale", "界面整体缩放")) { label ->
+                        SettingsHighlightItem("ui_scale") { UiScalePreference(model, label) }
+                    }
+                }
+            }
+        }
+    }
+    AppMaterialSheet(
+        show = showMaterialSheet,
+        title = materialTitle,
+        navigator = materialNavigator,
+        material = value.appGlassMaterial,
+        liquidVersion = value.liquidGlassVersion,
+        onDismiss = { showMaterialSheet = false },
+        onDismissFinished = { materialSheetSession++ },
+        onMaterialSelect = { next -> model.updateSettings { it.copy(appGlassMaterial = next) } },
+        onVersionSelect = { next -> model.updateSettings { it.copy(liquidGlassVersion = next) } },
+    )
+    LauncherIconModeSheet(
+        show = showLauncherIconModes,
+        mode = value.launcherIconMode,
+        systemDark = systemDark,
+        onDismiss = { showLauncherIconModes = false },
+        onModeChange = model.app::setLauncherIconMode,
+    )
+    HdrEnableConfirmation(
+        show = confirmHdr,
+        title = tr("hdr_highlights", "HDR 高亮效果"),
+        summary = tr(
+            "hdr_highlights_warning",
+            "开启后，支持 HDR 的屏幕会提高界面局部高光的亮度，可能增加屏幕功耗、加快电量消耗。你可以随时在外观设置中关闭此效果。",
+        ),
+        confirmLabel = tr("got_it", "了解"),
+        onDismiss = { confirmHdr = false },
+        onConfirm = {
+            confirmHdr = false
+            model.updateSettings { it.copy(hdrHighlights = true) }
+        },
+    )
+    HdrEnableConfirmation(
+        show = confirmHdrCover && value.hdrHighlights,
+        title = tr("hdr_cover_art", "为歌曲封面添加 HDR 效果"),
+        summary = tr(
+            "hdr_cover_art_warning",
+            "Aura 会自动计算歌曲封面的 HDR 增益，可能增加功耗、加快电量消耗。暂时不支持空间封面和动态封面。",
+        ),
+        confirmLabel = tr("hdr_cover_enable", "开启"),
+        onDismiss = { confirmHdrCover = false },
+        onConfirm = {
+            confirmHdrCover = false
+            model.updateSettings { it.copy(hdrCoverArt = it.hdrHighlights) }
+        },
+    )
+}
+
+@Composable
+private fun AppMaterialSheet(
+    show: Boolean,
+    title: String,
+    navigator: MochiNavigator,
+    material: AppGlassMaterial,
+    liquidVersion: LiquidGlassVersion,
+    onDismiss: () -> Unit,
+    onDismissFinished: () -> Unit,
+    onMaterialSelect: (AppGlassMaterial) -> Unit,
+    onVersionSelect: (LiquidGlassVersion) -> Unit,
+) {
+    AuraMochiSheet(
+        show = show,
+        onDismissRequest = onDismiss,
+        onDismissFinished = onDismissFinished,
+        navigator = navigator,
+        expandForChild = navigator.canPop,
+        extendContentBehindNavigationBar = false,
+    ) {
+        val versionTitle = tr("liquid_glass_version", "Liquid Glass 版本")
+        val surface = LocalAuraSheetBackground.current
+        MochiNavHost(
+            navigator = navigator,
+            modifier = Modifier.fillMaxSize(),
+            spec = MochiNavDefaults.spec(pushBackdrop = surface),
+            windowGlass = false,
+        ) { page ->
+            val versionPage = page == LiquidGlassVersionPage
+            AuraMochiSheetScaffold(
+                modifier = Modifier.fillMaxSize().auraSheetPageBackground(),
+                contentPadding = PaddingValues(16.dp),
+                header = {
+                    AuraMochiSheetHeader(
+                        title = if (versionPage) versionTitle else title,
+                        onClose = onDismiss,
+                        onBack = if (versionPage) {
+                            { if (navigator.current == LiquidGlassVersionPage) navigator.pop() }
+                        } else null,
+                        onConfirm = null,
+                    )
+                },
+            ) {
+                Column(
+                    modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 360.dp).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    if (versionPage) {
+                        LiquidGlassVersionPreviews(liquidVersion, onVersionSelect)
+                    } else {
+                        MaterialPreviews(material, liquidVersion, onMaterialSelect)
+                        if (material == AppGlassMaterial.GLASS) {
+                            AuraSheetListCard(animateHeight = false) {
+                                MochiSheetListRow(
+                                    title = versionTitle,
+                                    value = liquidVersion.number.toString(),
+                                    chevron = true,
+                                    onClick = { if (!navigator.canPop) navigator.push(LiquidGlassVersionPage) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MaterialPreviews(
+    material: AppGlassMaterial,
+    liquidVersion: LiquidGlassVersion,
+    onSelect: (AppGlassMaterial) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        AppearancePreviewTile(
+            drawableRes = liquidVersion.previewDrawable(),
+            label = AppGlassMaterial.GLASS.label(),
+            selected = material == AppGlassMaterial.GLASS,
+            previewAspectRatio = 2f,
+            onClick = { if (material != AppGlassMaterial.GLASS) onSelect(AppGlassMaterial.GLASS) },
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            AppearancePreviewTile(
+                drawableRes = R.drawable.material_preview_hyper,
+                label = AppGlassMaterial.HYPER_GLASS.label(),
+                selected = material == AppGlassMaterial.HYPER_GLASS,
+                modifier = Modifier.weight(1f),
+                previewAspectRatio = 4f / 3f,
+                onClick = { if (material != AppGlassMaterial.HYPER_GLASS) onSelect(AppGlassMaterial.HYPER_GLASS) },
+            )
+            AppearancePreviewTile(
+                drawableRes = R.drawable.material_preview_soft,
+                label = AppGlassMaterial.SOFT_GLASS.label(),
+                selected = material == AppGlassMaterial.SOFT_GLASS,
+                modifier = Modifier.weight(1f),
+                previewAspectRatio = 4f / 3f,
+                onClick = { if (material != AppGlassMaterial.SOFT_GLASS) onSelect(AppGlassMaterial.SOFT_GLASS) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiquidGlassVersionPreviews(
+    version: LiquidGlassVersion,
+    onSelect: (LiquidGlassVersion) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        LiquidGlassVersion.entries.forEach { option ->
+            AppearancePreviewTile(
+                drawableRes = option.previewDrawable(),
+                label = option.number.toString(),
+                selected = version == option,
+                modifier = Modifier.weight(1f),
+                onClick = { if (version != option) onSelect(option) },
+            )
+        }
+    }
+}
+
+private fun LiquidGlassVersion.previewDrawable(): Int = when (this) {
+    LiquidGlassVersion.V26 -> R.drawable.material_preview_liquid_26
+    LiquidGlassVersion.V27 -> R.drawable.material_preview_liquid_27
+}
+
+@Composable
+private fun LauncherIconModeSheet(
+    show: Boolean,
+    mode: LauncherIconMode,
+    systemDark: Boolean,
+    onDismiss: () -> Unit,
+    onModeChange: (LauncherIconMode) -> Boolean,
+) {
+    AuraMochiSheet(show = show, onDismissRequest = onDismiss) {
+        val toast = rememberMochiToastState()
+        val selectMode: (LauncherIconMode) -> Unit = { next ->
+            if (mode != next) {
+                val switched = onModeChange(next)
+                toast.show(
+                    title = if (switched) {
+                        tr("app_icon_color_mode_changed", "图标颜色模式已切换")
+                    } else {
+                        tr("app_icon_color_mode_failed", "图标颜色模式切换失败")
+                    },
+                    icon = { tint ->
+                        MochiIonicon(
+                            if (switched) "checkmark-circle" else "alert-circle",
+                            style = MochiIconStyle.Filled,
+                            tint = tint,
+                        )
+                    },
+                )
+            }
+        }
+        AuraMochiSheetHeader(
+            title = tr("app_icon_color_mode", "应用图标颜色模式"),
+            onClose = onDismiss,
+            onConfirm = null,
+        )
+        AuraMochiSheetContent(
+            modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 360.dp),
+        ) {
+            val darkSelected = mode.usesDarkIcon(systemDark)
+            Row(
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                AppearancePreviewTile(
+                    drawableRes = R.drawable.launcher_icon_preview_light,
+                    label = launcherIconModeLabel(LauncherIconMode.LIGHT),
+                    selected = !darkSelected,
+                    modifier = Modifier.weight(1f),
+                    previewBackground = Color(0xFFE8EDF5),
+                    imageFraction = 0.60f,
+                    onClick = { selectMode(LauncherIconMode.LIGHT) },
+                )
+                AppearancePreviewTile(
+                    drawableRes = R.drawable.tingchuan_dark,
+                    label = launcherIconModeLabel(LauncherIconMode.DARK),
+                    selected = darkSelected,
+                    modifier = Modifier.weight(1f),
+                    previewBackground = Color(0xFF242932),
+                    imageFraction = 0.60f,
+                    onClick = { selectMode(LauncherIconMode.DARK) },
+                )
+            }
+            AuraSheetListCard {
+                MochiSheetListRow(
+                    title = launcherIconModeLabel(LauncherIconMode.SYSTEM),
+                    trailing = {
+                        MochiSwitch(mode == LauncherIconMode.SYSTEM, { checked ->
+                            val manualMode = if (systemDark) LauncherIconMode.DARK else LauncherIconMode.LIGHT
+                            selectMode(if (checked) LauncherIconMode.SYSTEM else manualMode)
+                        })
+                    },
+                )
+            }
+        }
+        MochiToastHost(toast)
+    }
+}
+
+private fun launcherIconModeLabel(mode: LauncherIconMode): String = when (mode) {
+    LauncherIconMode.SYSTEM -> tr("follow_system", "跟随系统")
+    LauncherIconMode.LIGHT -> tr("app_icon_color_mode_light", "浅色图标")
+    LauncherIconMode.DARK -> tr("app_icon_color_mode_dark", "深色图标")
+}
+
+@Composable
+private fun HdrEnableConfirmation(
+    show: Boolean,
+    title: String,
+    summary: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    var seconds by remember(show) { mutableIntStateOf(3) }
+    LaunchedEffect(show) {
+        if (show) {
+            while (seconds > 0) {
+                delay(1_000L)
+                seconds--
+            }
+        }
+    }
+    AuraConfirmationDialog(
+        show = show,
+        title = title,
+        summary = summary,
+        confirmLabel = if (show && seconds > 0) {
+            tr("hdr_highlights_countdown", "%1\$s (%2\$ds)").format(confirmLabel, seconds)
+        } else confirmLabel,
+        confirmEnabled = show && seconds == 0,
+        onDismissRequest = onDismiss,
+        onConfirm = onConfirm,
+    )
+}
+
+@Composable
+private fun UiScalePreference(model: AuraViewModel, title: String) {
+    val settings = model.settings.value
+    val presets = UiScalePreset.entries
+    Column {
+        GlassDropdownPreference(
+            title = title,
+            items = presets.map { preset -> preset.percent?.let { "$it%" } ?: tr("custom", "自定义") },
+            selectedIndex = settings.uiScalePreset.ordinal,
+            backdrop = LocalToolbarBackdrop.current,
+        ) { index ->
+            model.updateSettings { it.copy(uiScalePreset = presets[index]) }
+        }
+        BlurAnimatedVisibility(
+            visible = settings.uiScalePreset == UiScalePreset.CUSTOM,
+            label = "ui-scale-custom-slider",
+        ) {
+            val savedPercent = settings.customUiScalePercentHundredths
+            var draftPercent by remember(savedPercent) { mutableIntStateOf(savedPercent) }
+            val range = UI_SCALE_PERCENT_HUNDREDTHS_RANGE
+            EditableSliderPreference(
+                title = tr("ui_scale_custom", "自定义缩放比例"),
+                value = draftPercent / 100f,
+                valueText = String.format(Locale.US, "%.2f%%", draftPercent / 100f),
+                valueRange = (range.first / 100f)..(range.last / 100f),
+                steps = if (LocalAppUiStyle.current == AppUiStyle.ONE) range.last - range.first - 1 else 0,
+                defaultValue = DEFAULT_UI_SCALE_PERCENT.toFloat(),
+                onValueChange = { draftPercent = (it * 100).roundToInt() },
+                onValueChangeFinished = {
+                    if (draftPercent != savedPercent) {
+                        model.updateSettings { it.copy(customUiScalePercentHundredths = draftPercent) }
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppearancePreviewTile(
+    drawableRes: Int,
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    previewBackground: Color = Color.Transparent,
+    imageFraction: Float = 1f,
+    previewAspectRatio: Float = 1f,
+    onClick: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            selected -> colors.primary
+            focused -> colors.onBackground.copy(alpha = 0.6f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(180),
+        label = "appearance-preview-border",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (selected) colors.primary else colors.onBackground,
+        animationSpec = tween(180),
+        label = "appearance-preview-label",
+    )
+    val outerShape = RoundedCornerShape(28.dp)
+    val innerShape = RoundedCornerShape(23.dp)
+
+    Column(
+        modifier = modifier
+            .selectable(
+                selected = selected,
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.RadioButton,
+                onClick = onClick,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(previewAspectRatio)
+                .border(width = if (focused) 4.dp else 2.5.dp, color = borderColor, shape = outerShape)
+                .padding(5.dp)
+                .clip(innerShape)
+                .background(previewBackground),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painter = painterResource(drawableRes),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(imageFraction),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.body1,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = labelColor,
+            textAlign = TextAlign.Center,
+        )
+    }
+}

@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>汽水音乐安全扫码登录</title>
+</head>
+<body>
+<p id="status">正在连接汽水官方登录组件…</p>
+<script>
+(function () {
+  'use strict';
+  var API = 'https://api.qishui.com';
+  // 以下三个占位符由宿主在提供本页面前替换为真实值。
+  var DEVICE = { id: "__DEVICE_ID__", install: "__INSTALL_ID__", name: "__COMPUTER_NAME__" };
+  var label = document.getElementById('status');
+  var bridge = window.AuraSoda || null;
+
+  function call(method, value) {
+    try {
+      if (bridge && typeof bridge[method] === 'function') {
+        // 统一按「一个字符串参数」调用：JavaBridge 按参数个数匹配方法，少传会抛错并被静默吞掉。
+        bridge[method](value == null ? '' : String(value));
+        return true;
+      }
+      console.warn('[AuraSoda] bridge missing ' + method);
+    } catch (e) {
+      console.warn('[AuraSoda] ' + method + ' failed ' + (e && e.message ? e.message : e));
+    }
+    return false;
+  }
+  function report(text) { label.textContent = text; call('onStatus', text); }
+  function delay(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+  function problem(message) { return new Error(message); }
+
+  function readCookie(name) {
+    var parts = document.cookie.split(';');
+    for (var i = 0; i < parts.length; i++) {
+      var value = parts[i].trim();
+      if (value.indexOf(name + '=') === 0) return value.slice(name.length + 1);
+    }
+    return '';
+  }
+  function randomHex(bytes) {
+    var out = [];
+    if (window.crypto && window.crypto.getRandomValues) {
+      var buf = new Uint8Array(bytes);
+      window.crypto.getRandomValues(buf);
+      for (var i = 0; i < bytes; i++) out.push(('0' + buf[i].toString(16)).slice(-2));
+      return out.join('');
+    }
+    for (var j = 0; j < bytes; j++) out.push(('0' + Math.floor(Math.random() * 256).toString(16)).slice(-2));
+    return out.join('');
+  }
+  function randomUuid() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    var hex = randomHex(16);
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-4' + hex.slice(13, 16) + '-a' + hex.slice(17, 20) + '-' + hex.slice(20);
+  }
+
+  var trace = randomHex(4);
+  var portrait = randomUuid() + '.login';
+  document.cookie = 'biz_trace_id=' + trace + ';path=/;Secure;SameSite=Lax';
+  var sourceInfo = '';
+
+  async function request(path, fields, body, json) {
+    var url = new URL(path, API);
+    if (fields) for (var key in fields) if (Object.prototype.hasOwnProperty.call(fields, key)) url.searchParams.set(key, fields[key]);
+    var headers = { 'Accept': 'application/json, text/javascript' };
+    if (path.indexOf('/passport/') === 0) {
+      url.searchParams.set('p_zt', window.$SECURE_VERSION || '0');
+      url.searchParams.set('p_bd', (window._sdkGlueVersionMap && window._sdkGlueVersionMap.bdmsVersion) || '0');
+      url.searchParams.set('request_host', encodeURIComponent(location.origin));
+      url.searchParams.set('account_sdk_source_info', sourceInfo);
+      headers['x-tt-passport-csrf-token'] = readCookie('passport_csrf_token') || readCookie('passport_csrf_token_default');
+      headers['x-tt-passport-verify-portrait'] = portrait;
+      headers['x-tt-passport-trace-id'] = trace;
+    }
+    if (body != null) headers['Content-Type'] = json ? 'application/json' : 'application/x-www-form-urlencoded';
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, 15000);
+    try {
+      var init = { method: body == null ? 'GET' : 'POST', credentials: 'include', redirect: 'error', headers: headers, signal: controller.signal };
+      if (body != null) init.body = body;
+      var response = await fetch(url.href, init);
+      if (!response.ok) throw problem('汽水登录接口暂时不可用（HTTP ' + response.status + '）');
+      var text = await response.text();
+      if (text.length > 2 * 1024 * 1024) throw problem('汽水登录响应过大');
+      return JSON.parse(text);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function checked(value, stage) {
+    var candidates = [value && value.data && value.data.error_code, value && value.error_code, value && value.status_code];
+    var code = null;
+    for (var i = 0; i < candidates.length; i++) {
+      var n = Number(candidates[i]);
+      if (isFinite(n) && n !== 0) { code = n; break; }
+    }
+    if (code !== null) {
+      if (code === 7) throw problem('汽水请求过于频繁，请稍后刷新二维码重试');
+      if (code === 2046) throw problem('汽水要求完成安全验证（2046），当前版本暂不支持，请稍后重试或改用导入 Cookie');
+      if (code === 2) throw problem('汽水二维码已失效，请刷新重试');
+      throw problem('汽水' + stage + '失败（错误码：' + code + '）');
+    }
+    if (!value || (value.message != null && value.message !== 'success')) throw problem('汽水' + stage + '失败，请稍后重试');
+    return value.data || value;
+  }
+
+  async function loadSDK() {
+    await new Promise(function (resolve, reject) {
+      var script = document.createElement('script');
+      script.charset = 'utf-8';
+      script.src = 'https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/glue/1.0.0.36/sdk-glue.js';
+      var timer = setTimeout(function () { reject(problem('汽水官方登录组件加载超时')); }, 20000);
+      script.onload = function () { clearTimeout(timer); resolve(); };
+      script.onerror = function () { clearTimeout(timer); reject(problem('汽水官方登录组件无法加载')); };
+      document.head.appendChild(script);
+    });
+    window._SdkGlueInit({ self: { aid: 386088, pageId: 24554 }, bdms: { aid: 386088, paths: ['/passport'] } });
+    var deadline = Date.now() + 20000;
+    while (typeof (window.bdms && window.bdms.init) !== 'function' || (window._SdkGlueLoadingMap && window._SdkGlueLoadingMap.bdms)) {
+      if (Date.now() > deadline) throw problem('汽水官方登录组件初始化超时');
+      await delay(100);
+    }
+    var info = {
+      hardwareConcurrency: navigator.hardwareConcurrency,
+      webdriver: navigator.webdriver === true,
+      plugins: navigator.plugins ? navigator.plugins.length : 0,
+      innerHeight: innerHeight, innerWidth: innerWidth, outerHeight: outerHeight, outerWidth: outerWidth,
+      notificationPermission: (window.Notification && window.Notification.permission) || 'none',
+      request_host: location.host, request_pathname: location.pathname,
+      browser: { t: String(Date.now()).split('').reverse().join('') }
+    };
+    var bytes = new TextEncoder().encode(JSON.stringify(info));
+    var chars = [];
+    for (var i = 0; i < bytes.length; i++) chars.push((bytes[i] ^ 5).toString(16));
+    sourceInfo = chars.join('');
+    var options = { aid: 386088, service: 'api.qishui.com', host: API, unionHost: '', union: false, needFid: false, fid: '', migrate_priority: 0 };
+    var state = await request('/ttwid/check/', null, JSON.stringify(options), true);
+    if (!isFinite(Number(state && state.status_code))) throw problem('汽水浏览器会话初始化失败');
+    if (Number(state.status_code) > 1001) {
+      var payload = { aid: 386088, service: 'api.qishui.com', host: API, unionHost: '', union: false, needFid: false, fid: '', migrate_priority: 0, migrate_info: state.migrate_info };
+      var registered = await request('/ttwid/register/', null, JSON.stringify(payload), true);
+      if (Number(registered && registered.status_code) !== 0) throw problem('汽水浏览器会话注册失败');
+    }
+  }
+
+  async function login() {
+    report('正在加载汽水官方登录组件…');
+    await loadSDK();
+    var common = {
+      aid: '386088', passport_jssdk_version: '2.4.13', passport_jssdk_type: 'normal',
+      is_from_ttaccountsdk: '1', account_sdk_source: 'web', language: 'zh', is_new_login: '1',
+      is_from_iesaccountsaas: '1', device_platform: 'PC', version_code: '3.7.0',
+      device_id: DEVICE.id, did: DEVICE.id, install_id: DEVICE.install, iid: DEVICE.install,
+      biz_trace_id: trace, p_js_v: '2.4.13', p_js_t: 'pro', p_ver: '1.0.29'
+    };
+    var extra = { next: API, need_logo: 'false', need_short_url: 'false', is_new_login: '1' };
+    report('正在获取二维码…');
+    var data = checked(await request('/passport/web/get_qrcode/', Object.assign({}, common, extra), undefined, false), '取码');
+    var original = new URL(data.qrcode_index_url);
+    var token = original.searchParams.get('token');
+    if (original.origin !== 'https://bff-pc.qishui.com' || !token || typeof data.token !== 'string') throw problem('汽水返回的二维码无效');
+    var scan = new URL('https://bff-pc.qishui.com/light/invoke/scan_login');
+    scan.search = String(new URLSearchParams({ token: token, os: 'Windows', computer_name: DEVICE.name })).replace(/\+/g, '%20');
+    call('onQr', scan.href);
+    report('请用汽水音乐 App 扫码并在手机上确认');
+    var body = String(new URLSearchParams(Object.assign({}, extra, { is_frontier: 'true', token: data.token })));
+    var deadline = Date.now() + 210000;
+    var disconnects = 0;
+    while (Date.now() < deadline) {
+      await delay(2000);
+      if (Date.now() >= deadline) break;
+      var result;
+      try {
+        result = checked(await request('/passport/web/check_qrconnect/', common, body, false), '扫码确认');
+        disconnects = 0;
+      } catch (e) {
+        if (e && (e.name === 'TypeError' || e.name === 'AbortError') && ++disconnects <= 2) {
+          await delay(1000);
+          continue;
+        }
+        if (e && (e.name === 'TypeError' || e.name === 'AbortError')) throw problem('汽水登录连接中断，请检查网络后重试');
+        throw e;
+      }
+      var state = String(result && result.status);
+      if (state === 'confirmed' || state === '3') {
+        report('登录已确认，正在保存会话…');
+        call('onSuccess');
+        return;
+      }
+      if (state === 'scanned' || state === '2') report('已扫码，请在汽水音乐 App 中确认');
+      else if (state !== 'new' && state !== '1') throw problem('汽水二维码已失效，请刷新重试');
+    }
+    throw problem('汽水二维码已过期，请刷新重试');
+  }
+
+  login().catch(function (error) {
+    var message = error && typeof error.message === 'string' ? error.message : '';
+    if (!/^汽水/.test(message)) message = '汽水登录连接中断，请检查网络后重试';
+    report(message);
+    call('onError', message);
+  });
+})();
+</script>
+</body>
+</html>
