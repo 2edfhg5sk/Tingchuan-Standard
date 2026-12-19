@@ -12,6 +12,14 @@
 | --- | --- | --- |
 | Android 13 及以上 · arm64-v8a | JDK 17+ · Gradle 9.6.1 · Android SDK 37.2 | [AGPL-3.0-or-later](LICENSE) |
 
+## 使用与权利说明
+
+听川是独立维护的第三方播放器。开源许可不授予第三方音乐、歌词、图片或平台服务的使用权。请核实音源、脚本和账号权限，遵守平台条款。启用云端回写后，操作可能改变真实账号中的歌单和收藏。
+
+[免责声明](DISCLAIMER.md) · [知识产权与侵权反馈](COPYRIGHT.md) · [隐私政策](PRIVACY.md) · [用户协议](app/src/main/assets/legal/zh/user_agreement.txt) · [第三方声明](NOTICE.md)
+
+反馈版权、署名或隐私问题前请先阅读[反馈流程](COPYRIGHT.md)。GitHub Issues 公开可见，请勿上传证件、私密授权文件、账号凭据或诊断包。
+
 ## 可以从哪里开始
 
 - **本地音乐**　浏览歌曲、歌手、专辑和播放列表，管理标签、封面与歌词。

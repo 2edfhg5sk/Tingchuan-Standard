@@ -1236,6 +1236,7 @@ internal fun buildSettingsSearchEntries(
                     tr("user_agreement", "用户协议"),
                     tr("disclaimer", "免责声明"),
                     tr("privacy", "隐私政策"),
+                    tr("rights_reporting", "知识产权与侵权反馈"), "版权", "投诉",
                     tr("open_source", "开源代码声明"),
                     tr("enter_oobe", "进入 OOBE"),
                     "version", "oobe", "github", "telegram", "qq", "版本", "协议",

@@ -95,6 +95,10 @@ fun AboutPage(
                     Preference(tr("user_agreement", "用户协议")) { open("agreement") }
                     Preference(tr("disclaimer", "免责声明")) { open("disclaimer") }
                     Preference(tr("privacy", "隐私政策")) { open("privacy") }
+                    Preference(tr("rights_reporting", "知识产权与侵权反馈")) { open("copyright") }
+                    Preference("GitHub · Tingchuan-Standard", "2edfhg5sk/Tingchuan-Standard") {
+                        openUrl(context, "https://github.com/2edfhg5sk/Tingchuan-Standard")
+                    }
                     Preference(tr("open_source", "开源代码声明")) { open("opensource") }
                 }
             }
@@ -125,6 +129,7 @@ private fun AboutAdvancedMaterialHeader(model: AuraViewModel, onLogoClick: () ->
 fun legalTitle(page: String): String = when (page) {
     "license" -> tr("license", "LICENSE")
     "agreement" -> tr("user_agreement", "用户协议")
+    "copyright" -> tr("rights_reporting", "知识产权与侵权反馈")
     "privacy" -> tr("privacy", "隐私政策")
     "disclaimer" -> tr("disclaimer", "免责声明")
     else -> tr("open_source", "开源代码声明")
@@ -138,9 +143,10 @@ fun LegalPage(page: String, padding: PaddingValues) {
         "ja" -> "ja"
         else -> "zh"
     }
-    if (page in setOf("agreement", "disclaimer", "privacy")) {
+    if (page in setOf("agreement", "disclaimer", "privacy", "copyright")) {
         val assetName = when (page) {
             "agreement" -> "user_agreement.txt"
+            "copyright" -> "copyright.txt"
             "disclaimer" -> "disclaimer.txt"
             else -> "privacy.txt"
         }
@@ -153,6 +159,11 @@ fun LegalPage(page: String, padding: PaddingValues) {
         }
         LazyColumn(pageContentModifier(), contentPadding = padding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
             legalDocumentItems(content)
+            if (page == "copyright") item {
+                Preference("GitHub Issues", "2edfhg5sk/Tingchuan-Standard") {
+                    openUrl(context, "https://github.com/2edfhg5sk/Tingchuan-Standard/issues/new")
+                }
+            }
         }
         return
     }

@@ -1,0 +1,18 @@
+Tingchuan standalone · Rights and reporting
+Last revised: 2026-12-19 · 1.4.46
+
+## Ownership
+
+Based on Aura Player by btm_m / ColdP and contributors. See LICENSE, NOTICE.md and in-app notices for AGPL-3.0-or-later and third-party terms. Media and marks remain with their respective owners.
+
+## Reporting
+
+Describe the work, public source, affected path or feature, version, rights basis and requested remedy in a public Issue.
+
+https://github.com/2edfhg5sk/Tingchuan-Standard/issues/new
+
+Do not post identity documents, private evidence, contact details, unreleased works, credentials or logs. Ask for a private channel first. You can use GitHub’s copyright process directly.
+
+## Review
+
+Maintainers will review provenance, commit history and permissions, request clarification if needed and document outcomes without personal data. Remedies may include correcting attribution or licenses, replacing or removing content or restricting features. Third-party material may require contacting its provider. Link the original report and submit new evidence for review. Other legal remedies remain available.

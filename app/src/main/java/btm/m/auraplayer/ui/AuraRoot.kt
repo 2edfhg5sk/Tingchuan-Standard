@@ -1491,7 +1491,7 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
         "artistAlbums" -> tr("albums", "专辑")
         "artistSingles" -> tr("singles_and_eps", "单曲与EP")
         "directory" -> model.directory?.title.orEmpty()
-        "license", "agreement", "privacy", "disclaimer", "opensource" -> legalTitle(page)
+        "license", "agreement", "privacy", "disclaimer", "copyright", "opensource" -> legalTitle(page)
         else -> tr("settings", "设置")
     }
     if (page == "tagEditor") {
@@ -2153,7 +2153,7 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
             "albumInfo" -> if (collection != null && albumInfoDestination != null) AlbumInfoPage(model, contentPadding, collection, albumInfoDestination.cloud, catalogAlbumRecordLabel, catalogMotionPath)
             "artistInfo" -> if (effectiveCollection != null && albumInfoDestination != null) ArtistInfoPage(contentPadding, effectiveCollection, albumInfoDestination.cloud, artistCatalogMedia.motionVideoPath)
             "directory" -> DirectoryPage(model, contentPadding)
-            "license", "agreement", "privacy", "disclaimer", "opensource" -> LegalPage(page, contentPadding)
+            "license", "agreement", "privacy", "disclaimer", "copyright", "opensource" -> LegalPage(page, contentPadding)
             else -> EmptyState(tr("settings_page_unavailable", "此设置页面不可用"))
         }
     }
