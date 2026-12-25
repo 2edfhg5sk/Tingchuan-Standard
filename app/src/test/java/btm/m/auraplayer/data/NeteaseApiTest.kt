@@ -120,4 +120,37 @@ class NeteaseApiTest {
         assertEquals(128000, actual.bitrate)
     }
 
+    @Test fun aDowngradeDoesNotBlockAnUpgradeOrReplaceItsMetadata() {
+        reply("""{"code":200,"data":[{"id":55,"url":"https://example.org/low","level":"standard","type":"mp3"}]}""")
+        reply("""{"code":200,"data":[{"id":55,"url":"https://example.org/full","level":"lossless","type":"flac"}]}""")
+        val first = api.resolveAudioBlocking(55, "lossless")
+        val second = api.resolveAudioBlocking(55, "lossless")
+        assertEquals("standard", first.info.level)
+        assertEquals("lossless", second.info.level)
+        assertEquals(second.url, api.resolveAudioBlocking(55, "lossless").url)
+        assertEquals(2, server.requestCount)
+        api.forgetAudioUrl(55, "lossless", second.url)
+        reply("""{"code":200,"data":[{"id":55,"url":"https://example.org/new","level":"lossless","type":"flac"}]}""")
+        assertEquals("https://example.org/new", api.resolveAudioBlocking(55, "lossless").url)
+    }
+
+
+    @Test fun aLateExpiredUrlCannotInvalidateTheNewOne() {
+        reply("""{"code":200,"data":[{"id":56,"url":"https://example.org/one","level":"standard","type":"mp3"}]}""")
+        reply("""{"code":200,"data":[{"id":56,"url":"https://example.org/two","level":"standard","type":"mp3"}]}""")
+        val old = api.resolveAudioBlocking(56).url
+        api.forgetAudioUrl(56, "standard", old)
+        val fresh = api.resolveAudioBlocking(56).url
+        api.forgetAudioUrl(56, "standard", old)
+        reply("""{"code":200,"data":[]}""")
+        assertEquals(fresh,api.resolveAudioBlocking(56).url)
+        assertEquals(2,server.requestCount)
+    }
+    @Test fun findsTheRequestedTrackInsteadOfTheFirstAndRejectsWrongIds() {
+        reply("""{"code":200,"data":[{"id":55,"url":"https://example.org/wrong"},{"id":56,"url":"https://example.org/right"}]}""")
+        assertEquals("https://example.org/right", api.resolveAudioBlocking(56).url)
+        reply("""{"code":200,"data":[{"id":55,"url":"https://example.org/wrong"}]}""")
+        assertThrows(java.io.IOException::class.java) { api.resolveAudioBlocking(57) }
+    }
+
 }

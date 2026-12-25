@@ -15,8 +15,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.isActive
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 
 /**
  * Plans smart transitions on the existing Media3 queue. AuraMix deliberately keeps one audible
@@ -32,7 +35,11 @@ class AuraMixManager(
     val settings: AuraMixSettings,
     private val scope: CoroutineScope,
 ) : Player.Listener {
-    private val features = ConcurrentHashMap<String, AudioFeatures>()
+    // Accessed on the player application thread after analysis returns from IO.
+    private val features = object : LinkedHashMap<String, AudioFeatures>(64, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AudioFeatures>?) = size > 128
+    }
+    private val changes = MutableStateFlow(0L)
     private var watcher: Job? = null
     private var transition: ActiveTransition? = null
     private var plannedKey: String? = null
@@ -49,32 +56,50 @@ class AuraMixManager(
 
     init {
         main.addListener(this)
-        watcher = scope.launch(Dispatchers.Main.immediate) { watch() }
+        watcher = scope.launch(Dispatchers.Main.immediate) {
+            settings.state.combine(changes) { config, _ -> config }.collectLatest { config ->
+                try { watch(config) } finally {
+                    if (transition != null) cancelTransition()
+                }
+            }
+        }
     }
 
-    private suspend fun watch() {
-        while (kotlin.coroutines.coroutineContext.isActive) {
-            val config = settings.state.value
-            if (!config.enabled || config.mode == AuraMixMode.OFF || !main.isPlaying || main.pauseAtEndOfMediaItems) {
-                if (transition != null) cancelTransition() else stopSecondary()
-                delay(90)
-                continue
-            }
-            val current = main.currentMediaItem
-            val nextIndex = main.nextMediaItemIndex
-            val next = if (nextIndex != C.INDEX_UNSET && nextIndex in 0 until main.mediaItemCount) main.getMediaItemAt(nextIndex) else null
-            val duration = main.duration
-            if (current == null || next == null || duration <= 0L) { delay(120); continue }
-            val key = "${current.mediaId}->${next.mediaId}:${config.mode}:${config.autoCalculate}:${config.durationMs}"
-            if (plannedKey != key) {
-                plannedKey = key
-                plannedPlan = buildPlan(config, current, next)
-            }
-            val plan = plannedPlan
-            if (plan?.enabled == true && plan.fadeStartMs != null && main.currentPosition >= plan.fadeStartMs - 80L) {
+    internal fun boundaryChanged() { changes.value++ }
+
+    override fun onEvents(player: Player, events: Player.Events) {
+        if (events.containsAny(Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
+                Player.EVENT_TIMELINE_CHANGED, Player.EVENT_POSITION_DISCONTINUITY,
+                Player.EVENT_REPEAT_MODE_CHANGED, Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
+                Player.EVENT_PLAYBACK_PARAMETERS_CHANGED)) boundaryChanged()
+    }
+
+    // Suspend until a relevant player event or the actual fade boundary. A disabled,
+    // paused or terminal player has no polling job, even with a long-lived session.
+    private suspend fun watch(config: AuraMixConfig) {
+        if (!config.enabled || config.mode == AuraMixMode.OFF || !main.isPlaying ||
+            main.pauseAtEndOfMediaItems || main.repeatMode == Player.REPEAT_MODE_ONE) return
+        val current = main.currentMediaItem ?: return
+        val nextIndex = main.nextMediaItemIndex
+        if (nextIndex !in 0 until main.mediaItemCount || nextIndex == main.currentMediaItemIndex || main.duration <= 0L) return
+        val next = main.getMediaItemAt(nextIndex)
+        val key = "${current.mediaId}->${next.mediaId}:${config.mode}:${config.autoCalculate}:${config.durationMs}:${main.duration}"
+        if (plannedKey != key) {
+            val planned = buildPlan(config, current, next)
+            currentCoroutineContext().ensureActive()
+            plannedPlan = planned
+            plannedKey = key
+        }
+        val plan = plannedPlan?.takeIf { it.enabled } ?: return
+        val fade = plan.fadeStartMs ?: return
+        while (main.isPlaying && !main.pauseAtEndOfMediaItems && main.currentMediaItem == current &&
+            main.nextMediaItemIndex == nextIndex && isQueuedNext(nextIndex, next.mediaId)) {
+            val wait = mixWaitMs(fade, main.currentPosition, main.playbackParameters.speed)
+            if (wait == 0L) {
                 begin(plan, next)
+                return
             }
-            delay(75)
+            delay(wait)
         }
     }
 
@@ -104,14 +129,14 @@ class AuraMixManager(
 
     private fun isLocal(item: MediaItem): Boolean {
         val scheme = item.localConfiguration?.uri?.scheme.orEmpty()
-        return scheme != "aura" && scheme != "http" && scheme != "https"
+        return scheme in setOf("file", "content", "android.resource", "")
     }
 
     private suspend fun feature(item: MediaItem, edge: AudioEdge): AudioFeatures? {
         val key = "${item.mediaId}:${edge.name}"
         features[key]?.let { return it }
         val uri = item.localConfiguration?.uri ?: return null
-        if (uri.scheme == "aura" || uri.scheme == "http" || uri.scheme == "https") return null
+        if (!isLocal(item)) return null
         val value = AudioAnalyzer.analyze(context, uri, edge) ?: return null
         features[key] = value
         return value
@@ -159,7 +184,10 @@ class AuraMixManager(
                 }
             }
             if (android.os.SystemClock.elapsedRealtime() - start > plan.overlapMs + 2_000L) cancelTransition()
-        }.onFailure { if (it !is CancellationException) cancelTransition() }
+        }.onFailure {
+            cancelTransition()
+            if (it is CancellationException) throw it
+        }
     }
 
     private fun isQueuedNext(index: Int, mediaId: String): Boolean =
@@ -204,16 +232,12 @@ class AuraMixManager(
         main.removeListener(this)
     }
 
-    private fun stopSecondary() {
-    }
-
     private fun cancelTransition() {
         val active = transition
         transition = null
         plannedKey = null
         plannedPlan = null
         if (!synchronizing && active != null) main.volume = active.baseVolume
-        stopSecondary()
         settings.publishVisual(null)
     }
 }

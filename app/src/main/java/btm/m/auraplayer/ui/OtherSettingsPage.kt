@@ -1,13 +1,16 @@
 package btm.m.auraplayer.ui
 
 import android.view.HapticFeedbackConstants
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import btm.m.auraplayer.AuraViewModel
+import btm.m.auraplayer.EntryGuard
 import btm.m.auraplayer.data.CUSTOM_HAPTIC_STRENGTH_TENTHS_RANGE
 import btm.m.auraplayer.data.DEFAULT_HAPTIC_STRENGTH_TENTHS
 import btm.m.auraplayer.data.HapticStrength
@@ -17,6 +20,7 @@ import kotlin.math.roundToInt
 internal fun OtherSettingsPage(model: AuraViewModel, padding: PaddingValues, open: (String) -> Unit) {
     val settings = model.settings.value
     val view = LocalView.current
+    val context = LocalContext.current
     val strengths = HapticStrength.entries
     val hapticTitle = tr("haptic_strength", "触感强度")
 
@@ -31,12 +35,14 @@ internal fun OtherSettingsPage(model: AuraViewModel, padding: PaddingValues, ope
                     field("performance_monitor", tr("performance_monitor", "性能监控")) { rowTitle ->
                         Preference(rowTitle) { open("performance_monitor") }
                     }
-                    field("ting_diagnostics", "闪退保护与诊断记录") { rowTitle ->
-                        Preference(rowTitle, "查看本机事件，按分类导出或分享") { open("ting_diagnostics") }
+                    field("ting_diagnostics", "诊断日志") { rowTitle ->
+                        Preference(rowTitle, "按时间查看播放和运行记录，筛选问题、查看崩溃或导出日志") { open("ting_diagnostics") }
                     }
-                    field("app_logs", tr("app_logs", "运行日志")) { rowTitle ->
-                        SettingsHighlightItem("app_logs") {
-                            Preference(rowTitle) { open("app_logs") }
+                    field("quick_tile_restore", "快捷设置「恢复听川」") { rowTitle ->
+                        Preference(rowTitle, "添加到下拉快捷设置，可重新启用能打开听川的桌面入口") {
+                            EntryGuard.requestAddTile(context) { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                 }

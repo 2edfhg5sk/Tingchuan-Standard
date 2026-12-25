@@ -61,6 +61,22 @@ internal const val HYPER_ISLAND_BYPASS_AGGRESSIVE_MS = 500L
 
 internal const val HYPER_ISLAND_DEFAULT_CUSTOM_COLOR = 0xFF3482FF.toInt()
 
+/** Independent output. The old HyperLyrics Enhanced switch still works on HyperOS. */
+data class LyriconOptions(
+    val enabled: Boolean = false,
+    val syllables: Boolean = true,
+    val translation: Boolean = true,
+    val roma: Boolean = true,
+    val duet: Boolean = true,
+    val offsetMs: Int = 0,
+) {
+    fun safe() = copy(offsetMs = offsetMs.coerceIn(-2000, 2000))
+
+    internal fun position(ms: Long, duration: Long): Long =
+        (ms.coerceIn(0L, Long.MAX_VALUE - 2000L) + offsetMs.coerceIn(-2000, 2000))
+            .coerceIn(0L, duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+}
+
 data class HyperIslandLyricsConfig(
     val enabled: Boolean = false,
     val provider: HyperIslandLyricsProvider = HyperIslandLyricsProvider.AURA_PLAYER,
@@ -83,11 +99,23 @@ data class HyperIslandLyricsConfig(
     val shizukuBypassMode: HyperIslandBypassMode = HyperIslandBypassMode.DISABLED,
     val shizukuBypassDurationMs: Int = HYPER_ISLAND_BYPASS_DURATION_DEFAULT_MS,
     val shizukuBypassInitialOnly: Boolean = false,
+    val lyricon: LyriconOptions = LyriconOptions(),
 ) {
     internal val effectiveProvider: HyperIslandLyricsProvider
         get() = if (DeviceProfile.isHyperOs) provider else HyperIslandLyricsProvider.LIVE_UPDATE
 
+    internal fun lyriconOutput(mode: HyperIslandLyricsProvider = effectiveProvider): LyriconOptions? = when {
+        lyricon.enabled -> lyricon
+        enabled && mode == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED ->
+            lyricon.copy(enabled = true, translation = showTranslation)
+        else -> null
+    }
+
+    internal fun wantsNotification(mode: HyperIslandLyricsProvider = effectiveProvider): Boolean =
+        enabled && mode != HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED
+
     fun normalized(): HyperIslandLyricsConfig = copy(
+        lyricon = lyricon.safe(),
         customColor = customColor or 0xFF000000.toInt(),
         maxSummaryChars = maxSummaryChars.coerceIn(HYPER_ISLAND_MAX_CHARS_MIN, HYPER_ISLAND_MAX_CHARS_MAX),
         minUpdateIntervalMs = snapStep(
@@ -124,6 +152,13 @@ object HyperIslandLyricsCodec {
         return JSONObject()
             .put("enabled", safe.enabled)
             .put("provider", safe.provider.name)
+            .put("lyricon", JSONObject()
+                .put("enabled", safe.lyricon.enabled)
+                .put("syllables", safe.lyricon.syllables)
+                .put("translation", safe.lyricon.translation)
+                .put("roma", safe.lyricon.roma)
+                .put("duet", safe.lyricon.duet)
+                .put("offsetMs", safe.lyricon.offsetMs))
             .put("leftIconMode", safe.leftIconMode.name)
             .put("summaryLayout", safe.summaryLayout.name)
             .put("expandedStyle", safe.expandedStyle.name)
@@ -151,6 +186,16 @@ object HyperIslandLyricsCodec {
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return HyperIslandLyricsConfig()
         val defaults = HyperIslandLyricsConfig()
         return HyperIslandLyricsConfig(
+            lyricon = json.optJSONObject("lyricon")?.let { data ->
+                LyriconOptions(
+                    enabled = data.optBoolean("enabled", false),
+                    syllables = data.optBoolean("syllables", true),
+                    translation = data.optBoolean("translation", true),
+                    roma = data.optBoolean("roma", true),
+                    duet = data.optBoolean("duet", true),
+                    offsetMs = data.optInt("offsetMs", 0),
+                )
+            } ?: defaults.lyricon,
             enabled = json.optBoolean("enabled", defaults.enabled),
             provider = parseEnum(json.optString("provider"), HyperIslandLyricsProvider.entries, defaults.provider),
             leftIconMode = parseEnum(json.optString("leftIconMode"), HyperIslandLeftIconMode.entries, defaults.leftIconMode),

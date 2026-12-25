@@ -121,8 +121,11 @@ import kotlinx.coroutines.*
                 }
             } finally { probing = false }
         }
-        AudioQuality.labels.forEach { (key,label) -> if(key in choices) {
-            Preference(label,"优先原音质，不可用时尝试最接近音质 · 仅保存有权下载的内容") { save(null,key,alternatives) }
+        val preferred=app.getSharedPreferences("fusion.tools",0).getString("download.preferred","flac") ?: "flac"
+        AudioQuality.labels.entries.sortedByDescending { AudioQuality.sameTier(it.key,preferred) }.forEach { (key,label) -> if(key in choices) {
+            val lossless=(SourceQuality.codeRank(key) ?: -1)>=3
+            Preference(label+if(AudioQuality.sameTier(key,preferred))" · 首选" else "",
+                if(lossless)"仅保存达到所选档位的完整音频" else "优先所选音质，不可用时尝试相近音质") { save(null,key,alternatives) }
         } }
         if (probing) Preference("正在匹配音源和同版录音…","可直接选择已列出的音质",false) {}
         else if (pending>0 || choices.isEmpty()) Preference(

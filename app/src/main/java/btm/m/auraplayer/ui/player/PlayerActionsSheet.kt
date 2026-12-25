@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.ui.player
 
 import androidx.compose.foundation.horizontalScroll
@@ -37,7 +38,6 @@ import top.yukonga.miuix.kmp.icon.symbol.Info
 import top.yukonga.miuix.kmp.icon.symbol.Merge
 import top.yukonga.miuix.kmp.icon.symbol.Messages
 import top.yukonga.miuix.kmp.icon.symbol.SearchDevice
-import top.yukonga.miuix.kmp.icon.symbol.SoundWave
 import top.yukonga.miuix.kmp.icon.symbol.Video
 import top.yukonga.miuix.kmp.icon.symbol.Timer
 import top.yukonga.miuix.kmp.icon.symbol.VolumeUp
@@ -78,6 +78,10 @@ internal fun PlayerActionsSheet(
         LocalAuraExpressiveScheme.current?.toPlayerExpressiveColors()
     } else null
     val song = model.current ?: return
+    var quickThemes by remember(show,song.key) { mutableStateOf(false) }
+    if(quickThemes) btm.m.auraplayer.ui.QuickPlayerStyle(model,{quickThemes=false}){
+        quickThemes=false;dismiss();closePlayer();openPage("now_playing_settings")
+    }
     var casting by remember { mutableStateOf(false) }
     if (casting && show) {
         CastPanel(model, effectiveExpressive) { casting=false }
@@ -86,17 +90,20 @@ internal fun PlayerActionsSheet(
     var pickedSong by remember { mutableStateOf<btm.m.auraplayer.data.Song?>(null) }
     var pickerOpen by remember { mutableStateOf(false) }
     val actionsContext = LocalContext.current
-    val miplaySupported = remember(actionsContext) { btm.m.auraplayer.playback.isMiplaySupported(actionsContext) }
-    val miplayCastingState by remember(actionsContext) {
-        (actionsContext.applicationContext as AuraApplication).miplayCastMonitor.state
-    }.collectAsState()
     val effects = (actionsContext.applicationContext as AuraApplication).effects
     val effectsState by effects.state.collectAsState()
     // Both menus include the actual stream when the catalogue has not arrived yet.
     val levels = model.playbackLevels
+    var resolvedSong by remember(song.key) { mutableStateOf(song) }
     var artists by remember(song.key) { mutableStateOf(song.creditedArtists()) }
     var audioInfoOpen by remember(song.key) { mutableStateOf(false) }
-    LaunchedEffect(show, song.key) { if (show) artists = model.resolveSongArtists(song) }
+    LaunchedEffect(show, song.key) {
+        if (show) {
+            val enriched = model.resolveSongMetadata(song)
+            resolvedSong = enriched
+            artists = model.resolveSongArtists(enriched)
+        }
+    }
     LaunchedEffect(show, song.key) { if (show && song.cloud) model.refreshQualities() }
     LaunchedEffect(show) { onBusy(show); if (!show) audioInfoOpen = false }
     DisposableEffect(Unit) { onDispose { onBusy(false) } }
@@ -113,6 +120,7 @@ internal fun PlayerActionsSheet(
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             SheetSongHeader(song, effectiveExpressive)
+            if(show)WorkshopActions(model,song)
             fun openCollectionFromSheet(launch: () -> Unit) {
                 dismiss()
                 val beforeId = model.activeCollectionId
@@ -135,41 +143,12 @@ internal fun PlayerActionsSheet(
                     part("1","播放设备"){
                 SheetActionRow(MiuixIcons.Symbol.SearchDevice.toImageVector(), "播放设备",
                     btm.m.auraplayer.playback.PlaybackService.activeInstance?.casting?.state?.value?.device
-                        ?.takeIf { it.isNotBlank() }?.let { "DLNA · $it" } ?: "蓝牙投放 · DLNA",
+                        ?.takeIf { it.isNotBlank() }?.let { "正在投放 · $it" } ?: "蓝牙、妙播与局域网投放",
                     expressive = effectiveExpressive) { casting=true }
-                if (miplaySupported) {
-                    SheetActionRow(
-                        MiuixIcons.Symbol.SoundWave.toImageVector(),
-                        tr("miplay_title", "小米妙播"),
-                        if (btm.m.auraplayer.playback.isMiplayCasting(miplayCastingState)) {
-                            tr("miplay_state_casting", "正在妙播：音频已投送到妙播设备")
-                        } else {
-                            tr("miplay_entry_summary", "小米妙播与米家全屋播放投送入口")
-                        },
-                        expressive = effectiveExpressive,
-                    ) {
-                        dismiss()
-                        closePlayer()
-                        openPage("miplay")
                     }
-                }
-                    part("display269","正在播放界面"){
-                        SheetActionRow(MiuixIcons.Symbol.AppRecording.toImageVector(), "正在播放界面",
-                            "封面、歌词、动效与操作", expressive = effectiveExpressive) {
-                            dismiss()
-                            closePlayer()
-                            openPage("now_playing_settings")
-                        }
-                    }
-
-                    }
-                    part("display269","正在播放界面"){
-                        SheetActionRow(MiuixIcons.Symbol.AppRecording.toImageVector(), "正在播放界面",
-                            "封面、歌词、动效与操作", expressive = effectiveExpressive) {
-                            dismiss()
-                            closePlayer()
-                            openPage("now_playing_settings")
-                        }
+                    part("display269","播放器外观"){
+                        SheetActionRow(MiuixIcons.Symbol.AppRecording.toImageVector(), "播放器外观",
+                            "界面、封面与歌词主题", expressive = effectiveExpressive) { quickThemes=true }
                     }
                     part("2","偏好"){
                 InterestAction(model, song, effectiveExpressive)
@@ -191,7 +170,11 @@ internal fun PlayerActionsSheet(
                         summary,
                         DropdownEntry(buildList {
                             if (model.qualityError) add(DropdownItem(tr("quality_retry", "获取音质失败，点击重试"), onClick = model::refreshQualities))
-                            addAll(qualityDropdownItems(levels, selected, { cloudQualityText(it, isQq = song.isQq) }) { model.selectQuality(it.quality) })
+                            addAll(qualityDropdownItems(levels, selected, {
+                                if(it.require24Bit) "24 位无损 · 音源可尝试" else
+                                    cloudQualityText(it, isQq = song.isQq) + if(it.sourceOption) " · 音源可尝试" else ""
+                            }, selected24Bit=selected==StreamQuality.LOSSLESS && (model.measuredInput?.bits ?: 0)>=24 &&
+                                levels.any { it.require24Bit }) { model.selectQuality(it.quality,it.require24Bit,it.sourceOption) })
                             if (isEmpty()) add(DropdownItem(if (model.qualityLoading) tr("loading", "加载中…") else tr("quality_unavailable", "此歌曲暂无可用音质"), enabled = false))
                         }), expressive = effectiveExpressive)
                 }
@@ -209,23 +192,25 @@ internal fun PlayerActionsSheet(
             SheetActionCard(effectiveExpressive) {
                 btm.m.auraplayer.ui.StudioStack("actions.info"){
                     part("album","专辑"){
-                SheetActionRow(MiuixIcons.Symbol.Album2.toImageVector(), tr("album", "专辑"), song.albumCaption, song.canBrowseRelease(false),
+                SheetActionRow(MiuixIcons.Symbol.Album2.toImageVector(), tr("album", "专辑"), resolvedSong.albumCaption, resolvedSong.canBrowseRelease(false),
                     expressive = effectiveExpressive) {
-                    openCollectionFromSheet { model.openSongAlbum(song) }
+                    openCollectionFromSheet { model.openSongAlbum(resolvedSong) }
                 }
 
                     }
                     part("artists","艺术家"){
+                val artistLabel = artists.map { it.name.trim() }.filter { it.isNotBlank() }.joinToString(" / ")
+                    .ifBlank { resolvedSong.artist }
                 if (artists.size > 1) {
-                    SheetDropdown(MiuixIcons.Symbol.ContactsCircle.toImageVector(), tr("artist", "艺术家"), song.artist,
+                    SheetDropdown(MiuixIcons.Symbol.ContactsCircle.toImageVector(), tr("artist", "艺术家"), artistLabel,
                         DropdownEntry(artists.map { artist ->
-                            DropdownItem(artist.name, enabled = song.canBrowseRelease(true, artist),
+                            DropdownItem(artist.name, enabled = resolvedSong.canBrowseRelease(true, artist),
                                 icon = { modifier -> Artwork(artist.artwork, modifier.size(30.dp), circular = true) },
-                                onClick = { openCollectionFromSheet { model.openSongArtist(song, artist) } })
+                                onClick = { openCollectionFromSheet { model.openSongArtist(resolvedSong, artist) } })
                         }), expressive = effectiveExpressive)
-                } else SheetActionRow(MiuixIcons.Symbol.ContactsCircle.toImageVector(), tr("artist", "艺术家"), song.artist, song.canBrowseRelease(true),
+                } else SheetActionRow(MiuixIcons.Symbol.ContactsCircle.toImageVector(), tr("artist", "艺术家"), artistLabel, resolvedSong.canBrowseRelease(true),
                     expressive = effectiveExpressive) {
-                    openCollectionFromSheet { model.openSongArtist(song) }
+                    openCollectionFromSheet { model.openSongArtist(resolvedSong) }
                 }
 
                     }
@@ -524,9 +509,10 @@ internal fun qualityDropdownItems(
     levels: List<CloudQuality>,
     selected: StreamQuality?,
     label: (CloudQuality) -> String,
+    selected24Bit: Boolean = false,
     onSelected: (CloudQuality) -> Unit,
 ): List<DropdownItem> = levels.map { level ->
-    DropdownItem(label(level), selected = level.quality == selected, onClick = { onSelected(level) })
+    DropdownItem(label(level), selected = level.quality == selected && selected24Bit==level.require24Bit, onClick = { onSelected(level) })
 }
 
 internal fun cloudQualityText(value: CloudQuality, stream: StreamInfo? = null, format: androidx.media3.common.Format? = null, isQq: Boolean = false): String {

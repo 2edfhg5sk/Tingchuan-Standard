@@ -9,6 +9,24 @@ import org.junit.Test
 
 class UpgradeAndSamplingTest {
     private fun row(id: Long) = Song(id,"Track","Singer","Record",uri="aura://netease/$id",cloud=true)
+    @Test fun previousRecordingDoesNotPromoteAnAdapterAndCannotCrossDisabledCatalogues() {
+        val original = row(7001L).copy(duration = 64000L)
+        val previous = original.copy(id = 7002L, uri = "aura://catalog/kuwo/7002", provider = KW)
+        val a = PlaybackInputs.Plugin("a","r1",setOf(SourcePlatform.KW))
+        val b = PlaybackInputs.Plugin("b","r2",setOf(SourcePlatform.WY))
+        val both = setOf("netease", KW)
+        fun tracks(plugin: PlaybackInputs.Plugin, active: Set<String> = both, cross: Boolean = true,
+                   independent: Boolean = false) =
+            DefaultUpgrade.tracksFor(plugin,original,previous,listOf(previous,previous.copy(artist="Stranger")),active,cross,independent)
+        assertEquals(listOf(original), tracks(b))
+        assertEquals(listOf(previous), tracks(a))
+        assertTrue(tracks(a,cross=false).isEmpty())
+        assertTrue(tracks(a,setOf("netease")).isEmpty())
+        assertTrue(tracks(b,independent=true).isEmpty())
+        assertEquals(listOf(previous), tracks(a,independent=true))
+        assertEquals(listOf(original,previous),listOf(b,a).flatMap { tracks(it) })
+    }
+
     @Test fun neverTrustAnAdvertisedTierOverMeasuredAudio() {
         assertEquals(-1, DefaultUpgrade.rank(StreamInfo("hires","AAC",95000,44100)))
         assertEquals(2, DefaultUpgrade.rank(StreamInfo("lossless","MP3",320000,44100)))

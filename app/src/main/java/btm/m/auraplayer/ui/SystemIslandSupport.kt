@@ -29,6 +29,7 @@ internal enum class SystemIslandVendor {
     SAMSUNG,
     MEIZU,
     ANDROID,
+    HUAWEI,
 }
 
 internal fun systemIslandVendorFor(brand: FloatingLyricsBrand): SystemIslandVendor = when (brand) {
@@ -38,6 +39,7 @@ internal fun systemIslandVendorFor(brand: FloatingLyricsBrand): SystemIslandVend
     FloatingLyricsBrand.HONOR -> SystemIslandVendor.HONOR
     FloatingLyricsBrand.SAMSUNG -> SystemIslandVendor.SAMSUNG
     FloatingLyricsBrand.MEIZU -> SystemIslandVendor.MEIZU
+    FloatingLyricsBrand.HUAWEI -> SystemIslandVendor.HUAWEI
     FloatingLyricsBrand.GENERIC_ANDROID -> SystemIslandVendor.ANDROID
 }
 
@@ -49,6 +51,7 @@ internal fun systemIslandVendorName(vendor: SystemIslandVendor): String = when (
     SystemIslandVendor.SAMSUNG -> tr("system_island_vendor_samsung", "三星 One UI Now Bar")
     SystemIslandVendor.MEIZU -> tr("system_island_vendor_meizu", "魅族 Flyme 实况通知")
     SystemIslandVendor.ANDROID -> tr("system_island_vendor_android", "Android 实时通知（Live Updates）")
+    SystemIslandVendor.HUAWEI -> "华为（Android 兼容通知）"
 }
 
 /** Read-only capability snapshot shown on the unified system island settings page. */
@@ -145,26 +148,15 @@ internal fun promotedPermissionDiagnostics(context: Context): String {
     return "sdk=${Build.VERSION.SDK_INT} api=$api appop=$mode perm=$perm notif=$notif promoIntent=$promoIntent channel=$channel"
 }
 
-/**
- * Android 16 Live Updates permission detection.
- *
- * canPostPromotedNotifications() is authoritative when true. On Android 16 / QPR1 and some OEM
- * builds the system "实时通知 / Live updates" toggle is the POST_PROMOTED_NOTIFICATIONS app-op /
- * normal|appop permission while the API can still return false (feature-flag/OEM mismatch), so
- * fall back to that state instead of showing a false "not allowed".
- */
+/** Only the system can promote a notification. The manifest permission alone is insufficient. */
 internal fun canPostPromotedNotifications(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return false
     val nm = context.getSystemService(NotificationManager::class.java) ?: return false
-    if (runCatching { nm.canPostPromotedNotifications() }.getOrDefault(false)) return true
-    val appOps = context.getSystemService(AppOpsManager::class.java)
-    val mode = runCatching {
-        appOps?.unsafeCheckOpNoThrow(POST_PROMOTED_APPOP, Process.myUid(), context.packageName)
-    }.getOrNull()
-    if (mode == AppOpsManager.MODE_ALLOWED) return true
-    if (mode == AppOpsManager.MODE_IGNORED) return false
-    val granted = ContextCompat.checkSelfPermission(context, POST_PROMOTED_PERMISSION) == PackageManager.PERMISSION_GRANTED
-    return granted && nm.areNotificationsEnabled()
+    return runCatching { nm.canPostPromotedNotifications() }.getOrElse {
+        val appOps=context.getSystemService(AppOpsManager::class.java)
+        runCatching { appOps?.unsafeCheckOpNoThrow(POST_PROMOTED_APPOP,Process.myUid(),context.packageName)==
+            AppOpsManager.MODE_ALLOWED && nm.areNotificationsEnabled() }.getOrDefault(false)
+    }
 }
 
 /** Reads vivo OriginOS atom companion support list without claiming the protocol is unusable. */

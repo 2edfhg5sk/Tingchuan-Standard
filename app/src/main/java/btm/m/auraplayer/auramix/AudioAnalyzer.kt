@@ -8,6 +8,9 @@ import android.net.Uri
 import androidx.media3.common.C
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -18,13 +21,15 @@ object AudioAnalyzer {
     private const val EDGE_WINDOW_US = 30_000_000L
 
     suspend fun analyze(context: Context, uri: Uri, edge: AudioEdge): AudioFeatures? = withContext(Dispatchers.IO) {
-        runCatching { decode(context, uri, edge) }.getOrNull()
+        try { decode(context, uri, edge) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
     }
 
-    private fun decode(context: Context, uri: Uri, edge: AudioEdge): AudioFeatures {
+    private suspend fun decode(context: Context, uri: Uri, edge: AudioEdge): AudioFeatures {
         val extractor = MediaExtractor()
-        extractor.setDataSource(context, uri, null)
         try {
+            extractor.setDataSource(context, uri, null)
             var index = -1
             var format: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -41,16 +46,18 @@ object AudioAnalyzer {
             val windowEndUs = if (edge == AudioEdge.HEAD) minOf(durationUs.takeIf { it > 0 } ?: EDGE_WINDOW_US, EDGE_WINDOW_US) else durationUs
             extractor.selectTrack(index)
             if (windowStartUs > 0) extractor.seekTo(windowStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val codec = MediaCodec.createDecoderByType(mime)
             val detector = SilenceDetector(sampleRate, channels)
             val info = MediaCodec.BufferInfo()
             var inputEnded = false
             var outputEnded = false
             var decodedFrames = 0L
-            codec.configure(inputFormat, null, null, 0)
-            codec.start()
+            val codec = MediaCodec.createDecoderByType(mime)
             try {
+                codec.configure(inputFormat, null, null, 0)
+                codec.start()
+                val job = currentCoroutineContext()
                 while (!outputEnded) {
+                    job.ensureActive()
                     if (!inputEnded) {
                         val inputIndex = codec.dequeueInputBuffer(10_000)
                         if (inputIndex >= 0) {
@@ -81,7 +88,7 @@ object AudioAnalyzer {
                         }
                     }
                 }
-            } finally { codec.stop(); codec.release() }
+            } finally { codec.release() }
             val measured = detector.finish(decodedFrames)
             val totalDurationMs = durationUs / 1000L
             val leading = if (edge == AudioEdge.HEAD) measured.leadingSilenceMs.coerceAtMost(totalDurationMs) else 0L

@@ -32,9 +32,13 @@ class Round144Test {
     }
 
     @Test fun adapterSupportsCryptoModulesAndHeaderConsent() {
-        val js = java.io.File("src/main/assets/fusion-adapter.js").readText(Charsets.UTF_8)
-        for (needle in listOf("lxCryptoApi", "aesEncrypt", "rsaEncrypt", "randomBytes", "cxCreateHash", "HmacSHA256", "cheerio", "dayjs", "cxRequire", "allowHeaders", "window.fetch")) {
+        val js = java.io.File("src/main/assets/music_source_preload.js").readText(Charsets.UTF_8)
+        for (needle in listOf("EVENT_NAMES", "aesEncrypt", "rsaEncrypt", "randomBytes", "buffer", "md5", "fetch", "URLSearchParams", "SourceURL")) {
             assertTrue("missing $needle", js.contains(needle))
+        }
+        val runtime = java.io.File("src/main/java/btm/m/auraplayer/data/MusicSourceRuntime.kt").readText(Charsets.UTF_8)
+        for (needle in listOf("aesEncrypt", "rsaEncrypt", "methodToken.matches(requestedMethod)", "httpRequest")) {
+            assertTrue("missing runtime $needle", runtime.contains(needle))
         }
     }
 
@@ -43,8 +47,31 @@ class Round144Test {
         val tools = ui.substringAfter("音源管理 ·").substringBefore("Group(\"我的音源\")")
         assertTrue(tools.contains("批量\$action"))
         assertTrue(tools.contains("visible.size > 1"))
-        assertFalse(ui.contains("probeDialog"))
-        assertFalse(ui.contains("允许脚本自定义请求头"))
+        assertTrue(ui.contains("probeDialog"))
+        assertTrue(!ui.contains("音源安全模式"))
+        assertTrue(ui.contains("确认风险并导入全部"))
+        assertTrue(ui.contains("确认风险并选择本地脚本"))
+        assertTrue(ui.contains("允许 HTTP 和脚本自带请求头"))
+        assertTrue(!ui.contains("批量允许自定义请求头"))
+        assertTrue(ui.contains("MusicSourceLog.test") || ui.contains("SOURCE_TEST"))
+        assertTrue(ui.contains("测试结果 ·"))
+        val fs = java.io.File("src/main/java/btm/m/auraplayer/data/FusionScript.kt").readText(Charsets.UTF_8)
+        assertTrue(fs.contains("setHeaderConsent"))
+        assertTrue(fs.contains("httpMediaAllowed"))
+        assertTrue(fs.contains("CLEAR_HTTP_HEADER"))
+        assertTrue(fs.contains("allowCleartextInitial"))
+        val pb = java.io.File("src/main/java/btm/m/auraplayer/playback/PlaybackService.kt").readText(Charsets.UTF_8)
+        assertTrue(pb.contains(";h=1"))
+        assertTrue(pb.contains(";c=1"))
+        val vm = java.io.File("src/main/java/btm/m/auraplayer/AuraViewModel.kt").readText(Charsets.UTF_8)
+        val input = java.io.File("src/main/java/btm/m/auraplayer/data/InputTransport.kt").readText(Charsets.UTF_8)
+        val service = java.io.File("src/main/java/btm/m/auraplayer/playback/ServiceInputs.kt").readText(Charsets.UTF_8)
+        assertTrue(vm.contains("InputTransport.scriptUri("))
+        assertTrue(vm.contains("InputTransport.routed("))
+        assertTrue(service.contains("InputTransport.routed("))
+        assertTrue(input.contains("FusionScript.bindHeaders("))
+        assertTrue(input.contains(";h=1"))
+        assertTrue(input.contains(";c=1"))
     }
 
     @Test fun diagnosticsExportUsesZipAndCompression() {

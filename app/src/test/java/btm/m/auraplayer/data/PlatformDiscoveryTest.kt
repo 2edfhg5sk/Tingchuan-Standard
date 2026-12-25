@@ -97,4 +97,36 @@ class PlatformDiscoveryTest {
         assertEquals("", artwork("img.example.org", valid))
         assertEquals("", artwork("p3-luna.douyinpic.com", "../bad/abcxyz123"))
     }
+
+    private val kgRaw = """{"id":"$KUGOU_PLUGIN_ID","name":"酷狗音乐","schemaVersion":1,"category":"SOURCE","payload":{"source":{"providerId":"kugou-music","protocol":"KUGOU_BUILTIN","builtinApi":true}}}"""
+    @Test fun kugouIsInstallableButUsesNativeCatalog() {
+        val registry = WorkshopCodec.parseRegistry("""{"schemaVersion":1,"plugins":[{"id":"$KUGOU_PLUGIN_ID","manifestPath":"plugin.json"}]}""")
+        assertEquals(KUGOU_PLUGIN_ID, registry.plugins.single().id)
+        val plugin = InstalledWorkshopPlugin(WorkshopCodec.parseManifest(kgRaw),true,1L,"test",kgRaw)
+        val state = WorkshopState(installed=listOf(plugin))
+        assertEquals(plugin,state.standalonePlugins.single())
+        assertEquals(true,state.standaloneSources.isEmpty())
+        assertEquals(true,state.kugouPluginEnabled)
+        assertEquals(false,state.copy(installed=listOf(plugin.copy(enabled=false))).kugouPluginEnabled)
+        assertEquals(KG_APP,canonicalSource("workshop:$KUGOU_PLUGIN_ID"))
+        assertEquals("catalog:$KG_APP",canonicalCatalogRoute("workshop_source:$KUGOU_PLUGIN_ID"))
+    }
+    @Test fun kugouCannotRedirectAccountOrFallBackToHttpJson() {
+        listOf(kgRaw.replace(KUGOU_PLUGIN_ID,"demo.source"),kgRaw.replace("KUGOU_BUILTIN","HTTP_JSON"),
+            kgRaw.replace("true", """true,"baseUrl":"https://example.org" """)).forEach {
+            assertEquals(true,runCatching { WorkshopCodec.parseManifest(it) }.isFailure)
+        }
+    }
+
+    @Test fun separateKugouIdentityAndDailyCardTitles(){
+        val original = Song(1L,"A","B","",uri="aura://catalog/kugou/1/abc",cloud=true,provider=KG)
+        val regular=original.forKugou(KG_APP)
+        assertEquals("aura://catalog/kugou_music/1/abc",regular.uri)
+        assertEquals(false,original.key==regular.key)
+        assertEquals("cloud:kugou_music:abc",regular.key)
+        assertEquals("潮趣日听",btm.m.auraplayer.ui.dailyCardTitle(BD))
+        assertEquals("每日推荐",btm.m.auraplayer.ui.dailyCardTitle(KG_APP))
+        assertEquals("今日推荐",btm.m.auraplayer.ui.dailyCardTitle(QS))
+        assertEquals(true,KG in Appearance().enablePlatform(KG_APP,false).activePlatforms)
+    }
 }

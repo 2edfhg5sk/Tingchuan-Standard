@@ -1026,7 +1026,7 @@ private fun Colors.toMochiColors(): MochiColorScheme = MochiColorScheme(
 @Composable
 internal fun CompactActionPanel(
     show:Boolean, onDismissRequest:()->Unit, title:String,
-    showCloseButton:Boolean=false, content:@Composable ColumnScope.()->Unit
+    showCloseButton:Boolean=false, onBack:(()->Unit)?=null, content:@Composable ColumnScope.()->Unit
 ) {
     WindowDialog(show=show, title=if(showCloseButton)null else title, onDismissRequest=onDismissRequest) {
         val density = LocalDensity.current
@@ -1036,7 +1036,7 @@ internal fun CompactActionPanel(
             WindowInsets.navigationBarsIgnoringVisibility.getBottom(this)).toDp() }
         val limit = compactPanelHeight(LocalAuraLayout.current.height.dp, top, bottom, showCloseButton)
         Column(Modifier.fillMaxWidth().heightIn(max = limit).clipToBounds()) {
-            if(showCloseButton) AuraMochiSheetHeader(title,onDismissRequest,null)
+            if(showCloseButton) AuraMochiSheetHeader(title,onDismissRequest,null,onBack=onBack)
             androidx.compose.runtime.key(title) {
                 Column(Modifier.fillMaxWidth().weight(1f, fill = false).clipToBounds()
                     .verticalScroll(rememberScrollState()).padding(bottom = 16.dp),content=content)

@@ -148,6 +148,17 @@ internal fun AudioScanGroup(model: AuraViewModel, open: (String) -> Unit) {
                     )
                 }
             }
+            field("scan_complex_formats", "扫描复杂音频格式") { rowTitle ->
+                SwitchPreference(
+                    title = rowTitle,
+                    summary = if (settings.scanComplexFormats)
+                        "已开启：额外扫描 AIFF、CAF、DSF、MKA、WMA、WV、APE 等复杂格式（部分格式可能无法解码）"
+                    else "已关闭：仅扫描 MP3、FLAC、M4A、AAC、OGG、WAV 等常用格式",
+                    checked = settings.scanComplexFormats,
+                ) {
+                    model.updateSettings { current -> current.copy(scanComplexFormats = it) }
+                }
+            }
             field("manual_import_songs", tr("manual_import_songs", "手动导入歌曲")) { rowTitle ->
                 Preference(
                     title = rowTitle,

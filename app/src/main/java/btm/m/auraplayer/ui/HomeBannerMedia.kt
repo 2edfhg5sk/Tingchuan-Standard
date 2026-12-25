@@ -31,6 +31,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -43,6 +45,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import btm.m.auraplayer.data.BannerMotionPlayMode
 import btm.m.auraplayer.data.HomeBackgroundStyle
 import btm.m.auraplayer.data.LocalBannerStyleConfig
@@ -83,18 +87,23 @@ internal fun HomeBannerBackdrop(
         return
     }
 
+    key(bannerUri) { BannerMediaContent(bannerUri,motionPlayMode,replayNonce,modifier) }
+}
+
+@Composable
+private fun BannerMediaContent(bannerUri:String,motionPlayMode:BannerMotionPlayMode,replayNonce:Int,modifier:Modifier) {
     val context = LocalContext.current
     val motionInfo by produceState(MotionPhotoInfo(), bannerUri) {
         value = MotionPhotoSupport.inspectAsync(bannerUri)
     }
-
+    var onScreen by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    var isResumed by remember {
+    var foreground by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
     }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, _ ->
-            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            foreground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -107,7 +116,10 @@ internal fun HomeBannerBackdrop(
             .build()
     }
 
-    Box(modifier) {
+    val isResumed=foreground && onScreen
+    Box(modifier.onGloballyPositioned { coords ->
+        onScreen = coords.isAttached && !coords.boundsInWindow().isEmpty
+    }) {
         AsyncImage(
             model = stillRequest,
             contentDescription = null,
@@ -122,9 +134,11 @@ internal fun HomeBannerBackdrop(
                     }
                     val resolvedVideo = videoFile
                     if (resolvedVideo != null) {
-                        if (motionPlayMode == BannerMotionPlayMode.REVERSE) {
-                            BannerReverseFramePlayer(
+                        var framesOnly by remember(resolvedVideo) { mutableStateOf(false) }
+                        if (motionPlayMode == BannerMotionPlayMode.REVERSE || framesOnly) {
+                            BannerFramePlayer(
                                 videoFile = resolvedVideo,
+                                mode=motionPlayMode,
                                 isResumed = isResumed,
                                 replayNonce = replayNonce,
                                 modifier = Modifier.matchParentSize(),
@@ -132,6 +146,7 @@ internal fun HomeBannerBackdrop(
                         } else {
                             BannerExoMotionVideo(
                                 videoPath = resolvedVideo.absolutePath,
+                                onDecoderFailure = { framesOnly=true },
                                 playMode = motionPlayMode,
                                 isResumed = isResumed,
                                 replayNonce = replayNonce,
@@ -141,7 +156,9 @@ internal fun HomeBannerBackdrop(
                     }
                 }
                 MotionMediaKind.ANIMATED_RASTER -> {
-                    BannerAnimatedRasterLayer(
+                    if (motionPlayMode==BannerMotionPlayMode.REVERSE) {
+                        ReverseBannerRaster(bannerUri,isResumed,replayNonce,Modifier.matchParentSize())
+                    } else BannerAnimatedRasterLayer(
                         bannerUri = bannerUri,
                         playMode = motionPlayMode,
                         isResumed = isResumed,
@@ -155,6 +172,10 @@ internal fun HomeBannerBackdrop(
     }
 }
 
+// An adjacent tab or a quick return to the same photo should not repeat a slow codec failure.
+private var lastFailedBanner:String?=null
+private var failedBannerAt=0L
+
 @OptIn(UnstableApi::class)
 @Composable
 internal fun BannerExoMotionVideo(
@@ -163,16 +184,49 @@ internal fun BannerExoMotionVideo(
     isResumed: Boolean,
     replayNonce: Int = 0,
     modifier: Modifier = Modifier,
+    onFirstFrame: (() -> Unit)? = null,
+    onFinished: (() -> Unit)? = null,
+    onDecoderFailure: (() -> Unit)? = null,
 ) {
-    val context = LocalContext.current
-    var firstFrameRendered by remember(videoPath, playMode) { mutableStateOf(false) }
-    var finishedOnce by remember(videoPath, playMode) { mutableStateOf(false) }
+    // MediaCodec can fail after a successful initialization. Retry once with platform software
+    // decoders, keeping the photo underneath and keeping both players completely silent.
+    var software by remember(videoPath) {
+        mutableStateOf(lastFailedBanner==videoPath && android.os.SystemClock.elapsedRealtime()-failedBannerAt<120000L)
+    }
+    if (software) {
+        key(videoPath,"software") {
+            BannerVideoPlayer(videoPath,playMode,isResumed,replayNonce,modifier,onFirstFrame,onFinished,true) {
+                onDecoderFailure?.invoke()
+            }
+        }
+    } else key(videoPath,"default") {
+        BannerVideoPlayer(videoPath,playMode,isResumed,replayNonce,modifier,onFirstFrame,onFinished,false) {
+            lastFailedBanner=videoPath
+            failedBannerAt=android.os.SystemClock.elapsedRealtime()
+            software=true
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun BannerVideoPlayer(
+    videoPath:String, playMode:BannerMotionPlayMode, isResumed:Boolean, replayNonce:Int, modifier:Modifier,
+    onFirstFrame:(()->Unit)?, onFinished:(()->Unit)?, software:Boolean, onRetry:()->Unit,
+) {
+    val context=LocalContext.current
+    var firstFrameRendered by remember { mutableStateOf(false) }
+    var finishedOnce by remember { mutableStateOf(false) }
+    if (finishedOnce && onFinished != null) LaunchedEffect(Unit) { onFinished() }
     var videoWidth by remember { mutableIntStateOf(0) }
     var videoHeight by remember { mutableIntStateOf(0) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-
-    val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context.applicationContext).build().apply {
+    val exoPlayer = remember(context,software) {
+        val renderers=DefaultRenderersFactory(context.applicationContext).setEnableDecoderFallback(true)
+        if (software) renderers.setMediaCodecSelector { mime, secure, tunnel ->
+            MediaCodecSelector.DEFAULT.getDecoderInfos(mime,secure,tunnel).filter { it.softwareOnly }
+        }
+        ExoPlayer.Builder(context.applicationContext,renderers).build().apply {
             volume = 0f
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
@@ -195,8 +249,14 @@ internal fun BannerExoMotionVideo(
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 firstFrameRendered = true
+                onFirstFrame?.invoke()
             }
 
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                firstFrameRendered=false
+                onRetry()
+                if (software && onFinished!=null) finishedOnce=true
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
                     finishedOnce = true
@@ -255,7 +315,6 @@ internal fun BannerExoMotionVideo(
             factory = { ctx ->
                 TextureView(ctx).apply {
                     isOpaque = false
-                    alpha = visibleAlpha
                     addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                         updateCenterCropTransform(v as TextureView, videoWidth, videoHeight)
                     }
@@ -265,7 +324,6 @@ internal fun BannerExoMotionVideo(
             },
             update = { view ->
                 textureViewRef = view
-                view.alpha = visibleAlpha
                 updateCenterCropTransform(view, videoWidth, videoHeight)
             },
         )
@@ -278,8 +336,9 @@ private class ReverseFramePack(
 )
 
 @Composable
-private fun BannerReverseFramePlayer(
+private fun BannerFramePlayer(
     videoFile: File,
+    mode: BannerMotionPlayMode,
     isResumed: Boolean,
     replayNonce: Int = 0,
     modifier: Modifier = Modifier,
@@ -294,13 +353,18 @@ private fun BannerReverseFramePlayer(
 
     var currentFrame by remember(videoFile.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
 
-    LaunchedEffect(pack, isResumed, replayNonce) {
+    var finished by remember(pack,mode,replayNonce) { mutableStateOf(false) }
+    var idx by remember(pack,mode,replayNonce) {
+        mutableIntStateOf(if (mode==BannerMotionPlayMode.REVERSE) pack?.jpegs?.lastIndex ?: 0 else 0)
+    }
+    LaunchedEffect(pack, isResumed, mode, replayNonce) {
         val loaded = pack ?: return@LaunchedEffect
-        if (loaded.jpegs.isEmpty()) return@LaunchedEffect
-        val slots = arrayOfNulls<Bitmap>(2)
+        if (loaded.jpegs.isEmpty() || finished) return@LaunchedEffect
+        val slots = arrayOfNulls<Bitmap>(3)
         var slotIdx = 0
-        var idx = loaded.jpegs.lastIndex
+        val direction=if(mode==BannerMotionPlayMode.REVERSE) -1 else 1
         while (isActive && isResumed) {
+            val started=android.os.SystemClock.uptimeMillis()
             val bytes = loaded.jpegs[idx]
             val targetReusable = slots[slotIdx]
             val decoded = withContext(Dispatchers.Default) {
@@ -309,16 +373,18 @@ private fun BannerReverseFramePlayer(
             if (decoded != null) {
                 slots[slotIdx] = decoded
                 currentFrame = decoded.asImageBitmap()
-                slotIdx = 1 - slotIdx
+                slotIdx = (slotIdx+1) % slots.size
             }
-            val nextIdx = if (idx > 0) idx - 1 else loaded.jpegs.lastIndex
-            val frameDelay = if (idx > 0) {
-                (loaded.ptsMs[idx] - loaded.ptsMs[idx - 1]).coerceIn(20L, 120L)
-            } else {
-                42L
+            val next=idx+direction
+            val frameDelay=if(next in loaded.jpegs.indices)
+                kotlin.math.abs(loaded.ptsMs[next]-loaded.ptsMs[idx]).coerceIn(20L,500L) else 42L
+            delay((frameDelay-(android.os.SystemClock.uptimeMillis()-started)).coerceAtLeast(1))
+            if (mode==BannerMotionPlayMode.ONCE && next>loaded.jpegs.lastIndex) {
+                finished=true
+                currentFrame=null
+                break
             }
-            idx = nextIdx
-            delay(frameDelay)
+            idx=(next+loaded.jpegs.size)%loaded.jpegs.size
         }
     }
 
@@ -346,14 +412,22 @@ internal fun BannerAnimatedRasterLayer(
     isResumed: Boolean,
     replayNonce: Int = 0,
     modifier: Modifier = Modifier,
+    onFirstFrame: (() -> Unit)? = null,
+    onFinished: (() -> Unit)? = null,
 ) {
     val drawable by produceState<Drawable?>(null, bannerUri, playMode) {
-        value = withContext(Dispatchers.IO) {
+        val loaded = withContext(Dispatchers.IO) {
             val file = MotionPhotoSupport.resolveLocalFile(bannerUri) ?: return@withContext null
-            runCatching { ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) }.getOrNull()
+            runCatching { ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                val sample=(max(info.size.width,info.size.height)+1599)/1600
+                if (sample>1) decoder.setTargetSampleSize(sample)
+            } }.getOrNull()
         }
+        if (onFirstFrame != null && loaded !is AnimatedImageDrawable) onFinished?.invoke()
+        else value = loaded
     }
     var finishedOnce by remember(bannerUri, playMode) { mutableStateOf(false) }
+    if (finishedOnce && onFinished != null) LaunchedEffect(Unit) { onFinished() }
 
     LaunchedEffect(replayNonce, drawable) {
         if (replayNonce > 0) {
@@ -371,6 +445,8 @@ internal fun BannerAnimatedRasterLayer(
     )
 
     val loaded = drawable ?: return
+    LaunchedEffect(loaded) { onFirstFrame?.invoke() }
+    val runningNow by rememberUpdatedState(isResumed)
     DisposableEffect(loaded, playMode) {
         val anim = loaded as? AnimatedImageDrawable
         var cb: Animatable2.AnimationCallback? = null
@@ -383,7 +459,7 @@ internal fun BannerAnimatedRasterLayer(
             if (playMode == BannerMotionPlayMode.ONCE) {
                 cb = object : Animatable2.AnimationCallback() {
                     override fun onAnimationEnd(drawable: Drawable?) {
-                        finishedOnce = true
+                        if (runningNow && (drawable as? AnimatedImageDrawable)?.isRunning!=true) finishedOnce = true
                     }
                 }
                 anim.registerAnimationCallback(cb)

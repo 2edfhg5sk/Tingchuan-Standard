@@ -4,6 +4,13 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** Wall time until the overlap window. Recalculate on seek, speed or timeline changes. */
+internal fun mixWaitMs(fadeStartMs: Long, positionMs: Long, speed: Float): Long {
+    val remaining = fadeStartMs - positionMs - 80L
+    if (remaining <= 0L) return 0L
+    return (remaining / speed.toDouble().coerceIn(0.1, 10.0)).toLong().coerceAtLeast(1L)
+}
+
 data class AuraMixConfig(
     val enabled: Boolean = false,
     val mode: AuraMixMode = AuraMixMode.SMART,

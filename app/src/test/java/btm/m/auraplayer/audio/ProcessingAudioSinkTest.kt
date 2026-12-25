@@ -66,7 +66,7 @@ class ProcessingAudioSinkTest {
         while (!a.handleBuffer(pcm, 0, 1)) { /* Simulate backpressure. */ }
         assertTrue(b.handleBuffer(whole, 0, 1))
         assertArrayEquals(first.snapshot!!.peaks, second.snapshot!!.peaks, 0f)
-        val expected = (.8 * 10.0.pow(-13.0 / 20)).toFloat()
+        val expected = (.8 * 10.0.pow(-12.0 / 20)).toFloat()
         assertEquals(expected, first.snapshot!!.peaks.max(), 1e-6f)
         assertEquals(-expected, first.snapshot!!.peaks.min(), 1e-6f)
         assertArrayEquals(full.written.toByteArray(), partial.written.toByteArray())
@@ -135,7 +135,7 @@ class ProcessingAudioSinkTest {
         assertEquals(input.limit(), output.remaining())
         // At most one old pending chunk (10 ms) remains, then a 30 ms click-free transition.
         assertEquals(16384, output.getShort(0).toInt())
-        assertEquals((.5 * 10.0.pow(-13.0 / 20) * 32768).toInt().toDouble(), output.getShort(9600 * 4).toDouble(), 1.0)
+        assertEquals((.5 * 10.0.pow(-12.0 / 20) * 32768).toInt().toDouble(), output.getShort(9600 * 4).toDouble(), 1.0)
         assertTrue(fake.requestedBytes.all { it <= 960 * 4 })
         assertEquals(1_000_000L, fake.timestamps[0])
         assertEquals(1_010_000L, fake.timestamps[1])

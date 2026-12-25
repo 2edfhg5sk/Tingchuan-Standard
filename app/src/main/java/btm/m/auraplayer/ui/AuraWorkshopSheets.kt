@@ -65,6 +65,7 @@ internal fun WorkshopLocalDetailSheetContent(
     onUninstall: () -> Unit,
 ) {
     val m = plugin.manifest
+    val kugou = m.sourcePayload?.protocol == WorkshopSourceProtocol.KUGOU_BUILTIN
     val colors = MochiTheme.colorScheme
     AuraMochiSheetScaffold(
         modifier = Modifier.fillMaxSize(),
@@ -115,8 +116,8 @@ internal fun WorkshopLocalDetailSheetContent(
             when (m.category) {
                 WorkshopCategory.SOURCE -> {
                     MochiSheetListRow(
-                        title = tr("workshop_configure_and_browse_source", "配置与浏览音源"),
-                        subtitle = tr("workshop_source_global_hint", "启用后可在「云端」页面与「全局搜索 → 工坊音源」中直接使用"),
+                        title = if (kugou) (if (plugin.enabled) "酷狗音乐 App 扫码与曲库" else "启用并进入酷狗音乐") else tr("workshop_configure_and_browse_source", "配置与浏览音源"),
+                        subtitle = if (kugou) "独立登录酷狗音乐，查看每日推荐、会员状态和歌单" else tr("workshop_source_global_hint", "启用后可在「云端」页面与「全局搜索 → 工坊音源」中直接使用"),
                         chevron = true,
                         onClick = onPrimaryTarget,
                     )
@@ -130,7 +131,7 @@ internal fun WorkshopLocalDetailSheetContent(
                 }
                 WorkshopCategory.THEME -> {
                     MochiSheetListRow(
-                        title = tr("workshop_open_cutout_ring", "前往挖孔光环设置"),
+                        title = "前往正在播放界面选择主题",
                         chevron = true,
                         onClick = onPrimaryTarget,
                     )
@@ -142,7 +143,7 @@ internal fun WorkshopLocalDetailSheetContent(
                         onClick = onPrimaryTarget,
                     )
                 }
-                WorkshopCategory.LANGUAGE -> Unit
+                WorkshopCategory.WIDGET, WorkshopCategory.UNKNOWN, WorkshopCategory.LANGUAGE -> Unit
             }
         }
 
@@ -166,7 +167,7 @@ internal fun WorkshopLocalDetailSheetContent(
             }
         }
 
-        if (m.category == WorkshopCategory.SOURCE && m.sourcePayload != null && initialSourceCreds != null) {
+        if (!kugou && m.category == WorkshopCategory.SOURCE && m.sourcePayload != null && initialSourceCreds != null) {
             val src = m.sourcePayload
             var credsState by remember(m.id) { mutableStateOf(initialSourceCreds) }
             val isQishuiDirect = src.protocol == WorkshopSourceProtocol.QISHUI_BUILTIN
@@ -461,7 +462,7 @@ internal fun WorkshopCloudDetailSheetContent(
 
         MochiButton(
             onClick = onInstall,
-            enabled = !installing,
+            enabled = !installing && entry.category!=WorkshopCategory.UNKNOWN,
             style = MochiButtonStyle.Filled,
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -885,6 +886,8 @@ private fun workshopCapabilitySubtitle(manifest: WorkshopPluginManifest): String
     WorkshopCategory.AUDIO -> tr("workshop_cap_audio_count", "包含 %d 套参量均衡器 / DSP 预设，启用后可在「音效」中选择").format(manifest.audioPresets.size)
     WorkshopCategory.THEME -> tr("workshop_cap_theme_np", "启用后在「正在播放界面 → 界面主题」新增可选项，不自动覆盖当前主题")
     WorkshopCategory.LYRICS -> tr("workshop_cap_lyrics_prompt", "启用后在「歌词主题 / 大模型译词预设」新增可选项，不自动覆盖当前配置")
+    WorkshopCategory.WIDGET -> "请在桌面添加听川工坊组件，再点标题选择插件"
+    WorkshopCategory.UNKNOWN -> "请升级听川后再安装"
     WorkshopCategory.LANGUAGE -> tr("workshop_cap_lang_count", "包含 %d 条界面文案，启用后在「外观 → 语言」下拉菜单新增可选项").format(manifest.languagePayload?.strings?.size ?: 0)
     WorkshopCategory.SOURCE -> {
         val src = manifest.sourcePayload

@@ -42,7 +42,7 @@ internal fun mvBadgeState(song: Song?, cached: MvAvailability?): MvAvailability 
 
 /** Providers whose MV availability can be probed directly by platform id (MV search results). */
 internal fun mvBadgeProvider(provider: String): String? = when (provider) {
-    PROVIDER_QQ, "netease", KG, KW, BD, QS -> provider
+    PROVIDER_QQ, "netease", KG, KG_APP, KW, BD, QS -> provider
     else -> null
 }
 

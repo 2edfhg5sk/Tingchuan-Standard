@@ -83,6 +83,7 @@ data class CloudCatalogPage(val title: String, val artwork: String, val page: Cl
 
 /** Each detail route retains its own content and scroll composition while another route covers it. */
 class CollectionDestination(val id: Long, initial: MusicCollection, initialCloud: CloudPlaylistContent?) {
+    internal var recommendationSource: RecommendationSource? = null
     var collection by mutableStateOf(initial); internal set
     var cloud by mutableStateOf(initialCloud); internal set
 }

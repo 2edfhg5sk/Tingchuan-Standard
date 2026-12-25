@@ -40,6 +40,41 @@ object LocalAudioArtwork {
     // so switching screens never re-runs MediaMetadataRetriever for the same track.
     private val extractedBytesCache = LinkedHashMap<String, ByteArray>(64, 0.75f, true)
     private var extractedBytesTotal = 0
+    private val emptyCovers = MissingCovers { android.os.SystemClock.elapsedRealtime() }
+    private val coverLocks = Array(16) { Any() }
+
+    internal class MissingCovers(private val now:()->Long) {
+        private val missing = object:LinkedHashMap<String,Long>(32,0.75f,true) {
+            override fun removeEldestEntry(eldest:MutableMap.MutableEntry<String,Long>?) = size>256
+        }
+        @Synchronized fun remember(key:String) { missing[key]=now() }
+        @Synchronized fun recent(key:String):Boolean {
+            val at=missing[key] ?: return false
+            return now()-at in 0L until 60000L
+        }
+    }
+
+    // Lists and session artwork can ask for the same file simultaneously. Cache an empty
+    // tag only after a successful open. A new artwork version always gets a fresh read.
+    internal fun embedded(context:Context, rawUri:String, songUri:String):ByteArray? {
+        if(songUri.isBlank())return null
+        return synchronized(coverLocks[rawUri.hashCode() and 15]) {
+            cachedBytes(rawUri)?.let { return@synchronized it }
+            if(emptyCovers.recent(rawUri))return@synchronized null
+            val uri=Uri.parse(songUri)
+            if(uri.scheme !in setOf("file","content","android.resource"))return@synchronized null
+            val reader=MediaMetadataRetriever()
+            try {
+                if(uri.scheme=="file") reader.setDataSource(uri.path ?: return@synchronized null)
+                else reader.setDataSource(context,uri)
+                val bytes=reader.embeddedPicture?.takeIf { it.isNotEmpty() }
+                if(bytes!=null) cacheBytes(rawUri,bytes)
+                else if(!Thread.currentThread().isInterrupted) emptyCovers.remember(rawUri)
+                bytes
+            } catch(_:Exception) { null }
+            finally { runCatching { reader.release() } }
+        }
+    }
 
     internal fun cachedBytes(rawUri: String): ByteArray? =
         if (rawUri.isBlank()) null else synchronized(extractedBytesCache) { extractedBytesCache[rawUri] }
@@ -156,17 +191,7 @@ internal class LocalAudioArtworkFetcher(
     private fun readEmbeddedArt(songUriString: String): ByteArray? {
         if (songUriString.isBlank()) return null
         val uri = Uri.parse(songUriString)
-        val retriever = MediaMetadataRetriever()
-        val retrieved = runCatching {
-            if (uri.scheme == "file") {
-                uri.path?.let { retriever.setDataSource(it) }
-            } else {
-                retriever.setDataSource(context, uri)
-            }
-            retriever.embeddedPicture?.takeIf { it.isNotEmpty() }
-        }.getOrNull()
-        runCatching { retriever.release() }
-        if (retrieved != null) return retrieved
+        LocalAudioArtwork.embedded(context,rawUri,songUriString)?.let { return it }
 
         // Fallback to jaudiotagger if a local path is directly readable (e.g. some exotic containers).
         val directFile = resolveReadableFile(uri)

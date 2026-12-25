@@ -12,4 +12,7 @@
     <string name="widget_next_track">下一首</string>
     <string name="widget_play">播放</string>
     <string name="widget_pause">暂停</string>
+    <string name="personal_icon_widget_name">听川 · 自定义图标</string>
+    <string name="personal_icon_widget_summary">用已保存的图片和名称打开听川，在应用图标页更换。</string>
+    <string name="personal_icon_default_name">听川</string>
 </resources>

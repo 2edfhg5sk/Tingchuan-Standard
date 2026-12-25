@@ -83,10 +83,12 @@ class DspEngineTest {
         val normal = DspEngine(DspConfig(width = 1.0), 48000, 2)
         val wide = DspEngine(DspConfig(width = 1.3), 48000, 2)
         val a = DoubleArray(2); val b = DoubleArray(2)
-        normal.processFrame(doubleArrayOf(.5, .1), a); wide.processFrame(doubleArrayOf(.5, .1), b)
+        val stereo = doubleArrayOf(.5, .1)
+        repeat(200) { normal.processFrame(stereo, a); wide.processFrame(stereo, b) }
         fun sideMid(x: DoubleArray) = (x[0] - x[1]) / (x[0] + x[1])
         assertEquals(1.3, sideMid(b) / sideMid(a), 1e-9)
-        wide.processFrame(doubleArrayOf(.25, .25), b)
+        val center = doubleArrayOf(.25, .25)
+        repeat(200) { wide.processFrame(center, b) }
         assertEquals(b[0], b[1], 0.0)
         val monoA = DspEngine(DspConfig(), 48000, 1)
         val monoB = DspEngine(DspConfig(width = 1.4, crossfeed = .3), 48000, 1)

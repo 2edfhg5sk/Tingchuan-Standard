@@ -640,4 +640,28 @@ class QqMusicApiTest {
         reply("""{"code":1000}""")
         expect(301, "SESSION_EXPIRED")
     }
+
+    @Test fun customOpaqueUrlUsesTheWinningRequestNotTheOriginalTier() {
+        reply("""{"result":100,"data":""}""")
+        reply("""{"result":100,"data":""}""")
+        reply("""{"result":100,"data":"https://example.org/no-extension"}""")
+        val first=customApi.resolveAudioBlocking("customOpaque","hires")
+        assertEquals("standard",first.info.level)
+        reply("""{"result":100,"data":"https://example.org/better.flac"}""")
+        val second=customApi.resolveAudioBlocking("customOpaque","hires")
+        assertEquals("lossless",second.info.level)
+        assertEquals(4,server.requestCount)
+    }
+    @Test fun oldQqAddressFailureMustNotEvictItsReplacement() {
+        reply("""{"result":100,"data":"https://example.org/one.mp3"}""")
+        reply("""{"result":100,"data":"https://example.org/two.mp3"}""")
+        val old = customApi.resolveAudioBlocking("oldQQ").url
+        customApi.forgetAudioUrl("oldQQ","standard",old)
+        val current = customApi.resolveAudioBlocking("oldQQ").url
+        customApi.forgetAudioUrl("oldQQ","standard",old)
+        reply("""{"result":100,"data":""}""")
+        assertEquals(current,customApi.resolveAudioBlocking("oldQQ").url)
+        assertEquals(2,server.requestCount)
+    }
+
 }

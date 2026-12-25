@@ -451,7 +451,6 @@ internal object BodianClient {
                     else -> it.toLong()
                 }
             },
-            artists = nativeArtists(row.optJSONArray("artists")),
             uri = "aura://catalog/bodian/$id",
             albumRemoteId = row.optString("albumId").ifBlank { row.optString("albumid") },
             artwork = cover,
@@ -679,11 +678,22 @@ internal object BodianClient {
         else -> "mp3" to "128kmp3"
     }
 
+    private val bodianAddresses = listOf("audioHttpsUrl","audioUrl","audio_https_url","audio_url","backupAudioUrl")
     internal fun audioLink(data: JSONObject, musicId: String): String? {
         if (CatalogClient.blocked(data)) return null
         val returned = data.optString("musicId").ifBlank { data.optString("music_id") }
         if (returned.isNotBlank() && returned != musicId) return null
-        return catalogMediaLink(data.optString("audioHttpsUrl")) ?: catalogMediaLink(data.optString("audioUrl"))
+        val levels = listOf(data) + listOfNotNull(data.optJSONObject("audio"),data.optJSONObject("audioInfo"))
+        for (item in levels) {
+            if (CatalogClient.blocked(item) || listOf("musicId","music_id").any { k ->
+                item.optString(k).let { it.isNotBlank() && it!=musicId }
+            }) continue
+            for (key in bodianAddresses) {
+                val raw = item.optString(key).trim()
+                catalogMediaLink(if (raw.startsWith("//")) "https:$raw" else raw)?.let { return it }
+            }
+        }
+        return null
     }
 
     // Only an empty, otherwise successful response can mean a missing tier.
@@ -699,7 +709,7 @@ internal object BodianClient {
             val data = fetch(format, br)
             if (CatalogClient.blocked(data)) return null
             if (listOf("musicId", "music_id").any { data.optString(it).let { id -> id.isNotBlank() && id != musicId } }) return null
-            if (data.optString("audioHttpsUrl").isNotBlank() || data.optString("audioUrl").isNotBlank())
+            if (bodianAddresses.any { data.optString(it).isNotBlank() } || data.has("audio") || data.has("audioInfo"))
                 return audioLink(data, musicId)
         }
         return null
@@ -729,6 +739,7 @@ internal object BodianClient {
             }
         } catch (e: IOException) {
             // Business response, not an outage. Let the catalog handle missing playback rights.
+            MusicSourceLog.resolve("official bodian failure="+e.message?.takeIf { it.startsWith("BODIAN_") }.orEmpty())
             if (e.message == "BODIAN_20018") throw CatalogNoStream(denied = true)
             throw e
         }
@@ -1142,14 +1153,14 @@ internal object KuwoClient {
         keys.firstNotNullOfOrNull { row.optString(it).takeIf { v -> v.isNotBlank() && v != "null" } }.orEmpty()
 
     internal fun song(row: JSONObject): Song? {
-        val rid = row.optString("MUSICRID").removePrefix("MUSIC_")
+        val rid = row.optString("MUSICRID").ifBlank { row.optString("rid") }.removePrefix("MUSIC_")
             .takeIf { it.isNotBlank() && kuwoPattern.matches(it) } ?: return null
         val name = titleOf(row, "SONGNAME", "NAME", "name", "title").takeUnless { it.isBlank() } ?: return null
         val pay=row.optJSONObject("payInfo")
         val cover = imageOf(row, "web_albumpic_short", "album_pic", "albumpic", "pic").ifBlank { "kuwo-cover://$rid" }
         return Song(
-            id = rid.toLongOrNull() ?: return null, title = name, artist = row.optString("ARTIST"), album = row.optString("ALBUM"),
-            albumRemoteId = row.optString("ALBUMID"),
+            id = rid.toLongOrNull() ?: return null, title = name, artist = titleOf(row,"ARTIST","artist"), album = titleOf(row,"ALBUM","album"),
+            albumRemoteId = titleOf(row,"ALBUMID","albumid","albumId"),
             duration = (row.optString("DURATION").toLongOrNull() ?: 0L) * 1000L,
             uri = "aura://catalog/kuwo/$rid", artwork = cover,
             cloud = true, provider = KW, vip = if(pay==null) row.optInt("bitSwitch",1)==0 else
@@ -1180,7 +1191,7 @@ internal object KuwoClient {
             .addQueryParameter("pn", page.toString()).addQueryParameter("rn", CatalogClient.SIZE.toString())
             .addQueryParameter("all", query.ifBlank { "热门" })
             .build().toString()
-        val json = runCatching { JSONObject(text(url)) }.getOrElse { throw IOException("KUWO_FORMAT") }
+        val json = parseLooseKuwoJson(text(url)) ?: throw IOException("KUWO_FORMAT")
         val rows = json.optJSONArray("abslist") ?: return CloudPage(emptyList(), offset, false)
         val songs = (0 until rows.length()).mapNotNull {
             val row=rows.optJSONObject(it) ?: return@mapNotNull null
@@ -1188,7 +1199,8 @@ internal object KuwoClient {
             song(row)
         }.distinctBy { it.key }
         val total = json.optString("TOTAL").toIntOrNull()?.takeIf { it >= 0 }
-        return CloudPage(songs, offset + CatalogClient.SIZE, rows.length() >= CatalogClient.SIZE && (total==null || offset+CatalogClient.SIZE<total), total)
+        val next = offset + CatalogClient.SIZE
+        return CloudPage(songs, next, searchWindowHasMore(rows.length(), next, CatalogClient.SIZE, total), total)
     }
 
     /**

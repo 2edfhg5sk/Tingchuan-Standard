@@ -14,10 +14,18 @@ import kotlinx.coroutines.*
 
 /** Only app-owned files can become a wallpaper. Picker URIs are never passed to the player. */
 internal object HomeMotion {
+    // Keep the existing targets in place. The fifth dropdown item must never write to GLOBAL.
+    const val SEARCH = 3
+    const val GLOBAL = 4
+    const val INTRO = 5
+    const val SETTINGS = 6
+    val pageSlots = listOf(0, 1, 2, SEARCH, SETTINGS)
+    val extraPages = pageSlots.drop(1)
+
     const val maxBytes = 64 * 1024 * 1024
-    private val validKey = Regex("[a-f0-9]{32}\\.(mp4|gif|webp)")
+    private val validKey = Regex("[a-f0-9]{32}\\.(mp4|gif|webp|jpg|png)")
     fun valid(key: String) = validKey.matches(key)
-    fun opacity(percent: Int) = percent.coerceIn(10, 55) / 100f
+    fun opacity(percent: Int) = percent.coerceIn(10, 100) / 100f
     fun fits(w: Int, h: Int) = w in 1..3840 && h in 1..3840 && w.toLong() * h <= 3840L * 2160L
 
     fun copyLimited(input: InputStream, output: OutputStream, limit: Int = maxBytes) {
@@ -55,14 +63,14 @@ internal object HomeMotion {
     private fun rasterPoster(file: File): Bitmap {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, opts)
-        require(fits(opts.outWidth, opts.outHeight) && MotionPhotoSupport.inspect(file.path).isDynamic)
+        require(fits(opts.outWidth, opts.outHeight))
         opts.inJustDecodeBounds = false
         while (maxOf(opts.outWidth,opts.outHeight) / opts.inSampleSize.coerceAtLeast(1) > 1440)
             opts.inSampleSize = opts.inSampleSize.coerceAtLeast(1) * 2
         return checkNotNull(BitmapFactory.decodeFile(file.path,opts))
     }
 
-    suspend fun importFile(context: Context, uri: Uri): String {
+    suspend fun importFile(context: Context, uri: Uri, animationOnly: Boolean = false): String {
         require(uri.scheme == "content")
         val folder = dir(context).apply { check(isDirectory || mkdir()) }
         val id = UUID.randomUUID().toString().replace("-", "")
@@ -76,6 +84,8 @@ internal object HomeMotion {
             currentCoroutineContext().ensureActive()
             val head = stage.inputStream().use { String(it.readNBytes(12), Charsets.ISO_8859_1) }
             val extension = when {
+                head.startsWith("\u00ff\u00d8") -> "jpg"
+                head.startsWith("\u0089PNG") -> "png"
                 head.startsWith("GIF8") -> "gif"
                 head.startsWith("RIFF") && head.endsWith("WEBP") -> "webp"
                 head.length == 12 && head.substring(4,8) == "ftyp" -> "mp4"
@@ -84,6 +94,13 @@ internal object HomeMotion {
             key = "$id.$extension"
             val target = checkNotNull(file(context,key))
             check(stage.renameTo(target))
+            if (animationOnly && extension != "mp4") {
+                val drawable = android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(target)) { decoder, info, _ ->
+                    require(fits(info.size.width, info.size.height))
+                    decoder.setTargetSampleSize(4)
+                }
+                require(drawable is android.graphics.drawable.AnimatedImageDrawable) { "ANIMATION" }
+            }
             val poster = if (extension == "mp4") videoPoster(target) else rasterPoster(target)
             try {
                 File(target.path + ".jpg").outputStream().use { check(poster.compress(Bitmap.CompressFormat.JPEG, 85, it)) }
@@ -97,3 +114,44 @@ internal object HomeMotion {
         }
     }
 }
+
+internal fun Appearance.motionAt(slot: Int) = when(slot) {
+    0 -> motionKey
+    HomeMotion.GLOBAL -> globalMotion
+    HomeMotion.INTRO -> introMotion
+    else -> pageMotions.getOrNull(HomeMotion.extraPages.indexOf(slot)).orEmpty()
+}
+
+internal fun Appearance.usesMotion(key: String): Boolean = key.isNotBlank() &&
+    (key == motionKey || key == globalMotion || key == introMotion || key in pageMotions)
+
+private fun Appearance.hasOwnWallpaper(slot: Int) = slot in HomeMotion.pageSlots &&
+    (slot != 0 || motionEnabled) && HomeMotion.valid(motionAt(slot))
+
+internal fun Appearance.wallpaper(slot: Int): String = when {
+    slot !in HomeMotion.pageSlots -> ""
+    hasOwnWallpaper(slot) -> motionAt(slot)
+    else -> globalMotion.takeIf(HomeMotion::valid).orEmpty()
+}
+
+internal fun Appearance.withMotion(slot: Int, key: String) = when(slot) {
+    0 -> copy(motionKey = key, motionEnabled = key.isNotEmpty())
+    HomeMotion.GLOBAL -> copy(globalMotion = key)
+    HomeMotion.INTRO -> copy(introMotion = key, introStyle = when {
+        key.isNotBlank() -> IntroTiming.CUSTOM
+        introStyle == IntroTiming.CUSTOM -> 0
+        else -> introStyle
+    })
+    in HomeMotion.extraPages -> copy(pageMotions = HomeMotion.extraPages.map { if (it == slot) key else motionAt(it) })
+    else -> this
+}
+
+internal fun Appearance.pageOpacity(slot: Int) =
+    (pageStrength.getOrNull(HomeMotion.pageSlots.indexOf(slot)) ?: motionStrength).coerceIn(10, 100)
+
+internal fun Appearance.withPageOpacity(slot: Int, opacity: Int): Appearance {
+    if (slot !in HomeMotion.pageSlots) return this
+    return copy(pageStrength = HomeMotion.pageSlots.map { if (it == slot) opacity.coerceIn(10,100) else pageOpacity(it) })
+}
+
+internal fun Appearance.strengthFor(slot: Int) = if (hasOwnWallpaper(slot)) pageOpacity(slot) else motionStrength

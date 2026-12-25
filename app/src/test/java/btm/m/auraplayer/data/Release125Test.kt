@@ -23,9 +23,13 @@ class Release125Test {
         val req=okhttp3.Request.Builder().url("https://example.org/a").header("Range","bytes=50-").header("Cookie","dummy").build()
         val next=FusionScript.audioRequest(req,"https://cdn.example.net/b")
         assertNull(next.header("Cookie"));assertEquals("bytes=50-",next.header("Range"))
-        listOf("http://example.org/","https://127.0.0.1/a","https://example.org:8443","https://user@example.org").forEach {
+        val local=FusionScript.audioRequest(req,"https://127.0.0.1/a")
+        assertNull(local.header("Cookie"))
+        assertEquals("bytes=50-",local.header("Range"))
+        listOf("http://example.org/","https://user@example.org").forEach {
             assertTrue(runCatching { FusionScript.audioRequest(req,it) }.isFailure)
         }
+        assertEquals("https://example.org:8443/", FusionScript.audioRequest(req,"https://example.org:8443").url.toString())
     }
     @Test fun validateStreamInfo() {
         val bytes=ByteArray(42);"fLaC".toByteArray().copyInto(bytes);bytes[7]=34

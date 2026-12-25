@@ -66,6 +66,8 @@ internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, 
         // Bound displacement and CPU even for large libraries. Preserve provider order on ties.
         val result = ArrayList<Song>(input.size)
         var last = ""
+        val rotation = ArrayDeque<String>()
+        val served = hashMapOf<String,Int>()
         for (window in input.chunked(50)) {
             val choices = window.mapIndexed { index, song ->
                 val artist = norm(song.artist)
@@ -84,8 +86,15 @@ internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, 
             }.sortedByDescending { it.score }.toMutableList()
             while (choices.isNotEmpty()) {
                 val explore = result.size % 5 == 4
-                val next = (if (explore) choices.firstOrNull { it.explore && it.artist != last } else null)
+                val fresh = choices.filter { it.artist !in rotation && it.artist !in unknown }
+                val next = (if (explore) fresh.firstOrNull { it.explore } else null)
+                    ?: fresh.maxByOrNull { it.score - 2.0 * (served[it.artist] ?: 0) }
                     ?: choices.firstOrNull { it.artist != last || last.isBlank() } ?: choices.first()
+                if (next.artist !in unknown) {
+                    rotation.addLast(next.artist)
+                    if (rotation.size>2) rotation.removeFirst()
+                    served[next.artist]=(served[next.artist]?:0)+1
+                }
                 result.add(next.song)
                 last = next.artist
                 choices.remove(next)

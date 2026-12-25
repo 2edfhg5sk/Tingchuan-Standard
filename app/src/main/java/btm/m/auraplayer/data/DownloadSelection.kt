@@ -21,6 +21,7 @@ internal object DownloadSelection {
         val deviation = if (rate == null) 0 else when (wanted) {
             -1 -> kotlin.math.abs(rate - 96)
             0 -> kotlin.math.abs(rate - 128)
+            1 -> kotlin.math.abs(rate - 192)
             else -> kotlin.math.abs(rate - 320)
         }
         return kotlin.math.abs(wanted - rank) * 2000 + deviation

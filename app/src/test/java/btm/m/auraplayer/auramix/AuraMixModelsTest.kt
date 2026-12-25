@@ -5,6 +5,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AuraMixModelsTest {
+    @Test fun longTracksWaitForTheOverlapInsteadOfPolling() {
+        assertEquals(165000L, mixWaitMs(175080L, 10000L, 1f))
+        assertEquals(82500L, mixWaitMs(175080L, 10000L, 2f))
+        assertEquals(330000L, mixWaitMs(175080L, 10000L, .5f))
+        assertEquals(1L, mixWaitMs(81L, 0L, 2f))
+        assertEquals(0L, mixWaitMs(80L, 0L, 1f))
+        assertEquals(0L, mixWaitMs(2000L, 3400L, 1f))
+    }
+
     private fun feature(duration: Long, head: Long = 0, tail: Long = 0, confidence: Double = 1.0) =
         AudioFeatures(duration, head, duration - tail, head, tail, -14.0, -1.0, confidence)
 

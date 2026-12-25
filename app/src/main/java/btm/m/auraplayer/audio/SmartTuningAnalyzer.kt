@@ -33,7 +33,7 @@ internal class SmartTuningAnalyzer(private val sampleRate: Int, private val chan
                 EqBand(2800.0, 0.0, 0.9, FilterType.PEAK),
                 EqBand(7500.0, 0.0, 0.707, FilterType.HIGH_SHELF),
             ),
-            preampDb = -1.0,
+            preampDb = 0.0,
         )
     }
 
@@ -238,7 +238,7 @@ internal class SmartTuningAnalyzer(private val sampleRate: Int, private val chan
         return DspConfig(
             bypass = false,
             bands = bands,
-            preampDb = -1.0,
+            preampDb = 0.0,
             width = width,
             crossfeed = crossfeed,
             saturation = saturation,

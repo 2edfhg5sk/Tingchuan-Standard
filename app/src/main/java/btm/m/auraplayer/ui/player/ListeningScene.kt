@@ -5,13 +5,14 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import kotlinx.coroutines.delay
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -29,19 +30,26 @@ internal fun ListeningScene(scene:Int, motion:Int, dark:Boolean, alpha:Float, ru
     }
     val brush=remember(tones) { Brush.verticalGradient(tones) }
     val ink=if(dark) Color.White else tones[0].let { Color(it.red*.36f,it.green*.42f,it.blue*.50f) }
-    var phase by remember { mutableFloatStateOf(0f) }
+    val phase by rememberTurn(motion != 0 && running, 24f)
     val path=remember { Path() }
-    LaunchedEffect(motion,running) {
-        if (motion==0 || !running || !android.animation.ValueAnimator.areAnimatorsEnabled()) return@LaunchedEffect
-        var last=withFrameNanos { it }
-        while(true) {
-            delay(40L)
-            val now=withFrameNanos { it }
-            phase=(phase+(now-last).coerceIn(0L,120000000L)/24000000000f)%1f
-            last=now
-        }
+    val layer = Modifier.fillMaxSize().graphicsLayer { this.alpha=alpha.coerceIn(0f,1f) }
+    if (motion >= 3) {
+        val scenery = rememberScenery(Scenery.listening(motion))
+        val advanced = btm.m.auraplayer.ui.LocalAdvancedMaterialEnabled.current
+        val economy = btm.m.auraplayer.ui.LocalLowPower.current
+        val ready by androidx.compose.animation.core.animateFloatAsState(if(scenery == null) 0f else 1f,
+            animationSpec = androidx.compose.animation.core.tween(310),label="sceneLight")
+        val paint = remember(scene,dark,motion,scenery,advanced,economy) { Modifier.drawWithCache {
+            val artwork = ListeningArtwork(size, dark, scene, motion, scenery, advanced, economy)
+            onDrawBehind {
+                with(artwork) { paint(motion,phase*6.2831855f,scenery,ready) }
+                if(scene != 0) drawRect(brush,alpha=.22f)
+            }
+        } }
+        Box(layer.then(paint))
+        return
     }
-    Canvas(Modifier.fillMaxSize().graphicsLayer { this.alpha=alpha.coerceIn(0f,1f) }) {
+    Canvas(layer) {
         if(scene!=0) drawRect(brush,alpha=.65f)
         val w=size.width
         val h=size.height

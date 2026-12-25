@@ -49,7 +49,9 @@ class AuraSingCache(private val rootDir: File) {
     fun instrumentalFile(id: String): File = File(entryDirectory(id), INST_FILE)
     private fun metaFile(id: String): File = File(entryDirectory(id), META_FILE)
 
-    fun hasValidEntry(id: String): Boolean {
+    fun hasValidEntry(id: String): Boolean = readMeta(id) != null
+
+    private fun hasFiles(id: String): Boolean {
         val vocals = vocalsFile(id)
         val inst = instrumentalFile(id)
         val meta = metaFile(id)
@@ -58,9 +60,13 @@ class AuraSingCache(private val rootDir: File) {
 
     fun findEntry(songKey: String, modelId: String): AuraSingCacheEntry? {
         val id = entryId(songKey, modelId)
-        if (!hasValidEntry(id)) return null
+        if (!hasFiles(id)) return null
         val meta = readMeta(id) ?: return null
-        touch(id)
+        if (meta.songKey != songKey || meta.modelId != modelId) return null
+        val now = System.currentTimeMillis()
+        if (now - meta.lastUsedAtMs > 10_000L) {
+            runCatching { writeMeta(meta.copy(lastUsedAtMs = now)) }
+        }
         return meta
     }
 
@@ -70,7 +76,7 @@ class AuraSingCache(private val rootDir: File) {
             ?.filter { it.isDirectory }
             ?.mapNotNull { dir ->
                 val id = dir.name
-                if (hasValidEntry(id)) readMeta(id) else null
+                if (hasFiles(id)) readMeta(id) else null
             }
             ?.sortedByDescending { it.lastUsedAtMs }
             ?: emptyList()
@@ -92,6 +98,9 @@ class AuraSingCache(private val rootDir: File) {
         vocalsTemp: File,
         instTemp: File,
     ): AuraSingCacheEntry {
+        require(totalFrames > 0 && vocalsTemp.length() == totalFrames * 4L && instTemp.length() == totalFrames * 4L) {
+            "分离音轨长度不完整"
+        }
         if (!rootDir.isDirectory) rootDir.mkdirs()
         val id = entryId(songKey, modelId)
         val dir = entryDirectory(id)
@@ -129,14 +138,6 @@ class AuraSingCache(private val rootDir: File) {
         rootDir.deleteRecursively()
     }
 
-    private fun touch(id: String) {
-        val current = readMeta(id) ?: return
-        val now = System.currentTimeMillis()
-        if (now - current.lastUsedAtMs > 10_000L) {
-            writeMeta(current.copy(lastUsedAtMs = now))
-        }
-    }
-
     private fun trimToBudget() {
         var total = totalCacheBytes()
         if (total <= MAX_CACHE_BYTES) return
@@ -156,6 +157,10 @@ class AuraSingCache(private val rootDir: File) {
         val obj = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return null
         val vLen = vocalsFile(id).length()
         val iLen = instrumentalFile(id).length()
+        if (vLen <= 0L || vLen != iLen || vLen % 4L != 0L || obj.optLong("totalFrames", -1L) != vLen / 4L ||
+            obj.optInt("sampleRate") != AuraSingMath.HTDEMUCS_SAMPLE_RATE ||
+            obj.optInt("channels") != AuraSingMath.HTDEMUCS_CHANNELS ||
+            entryId(obj.optString("songKey"), obj.optString("modelId")) != id) return null
         return AuraSingCacheEntry(
             id = id,
             songKey = obj.optString("songKey"),
@@ -175,7 +180,9 @@ class AuraSingCache(private val rootDir: File) {
     }
 
     private fun writeMeta(entry: AuraSingCacheEntry) {
-        metaFile(entry.id).writeText(JSONObject().apply {
+        val file = metaFile(entry.id)
+        val temp = File(file.parentFile, "meta.tmp")
+        temp.writeText(JSONObject().apply {
             put("songKey", entry.songKey)
             put("title", entry.title)
             put("artist", entry.artist)
@@ -188,5 +195,6 @@ class AuraSingCache(private val rootDir: File) {
             put("createdAtMs", entry.createdAtMs)
             put("lastUsedAtMs", entry.lastUsedAtMs)
         }.toString())
+        check(temp.renameTo(file)) { "无法保存音轨索引" }
     }
 }

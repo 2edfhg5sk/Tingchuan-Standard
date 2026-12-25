@@ -215,6 +215,15 @@ internal class FloatingLyricsOverlayView(
     fun isBackgroundCardExpectedVisible(): Boolean =
         config.style == FloatingLyricsStyle.FROSTED_GLASS || controlsExpanded || isDragging
 
+    fun applyLyricFace(face: Typeface?) {
+        val base = face ?: Typeface.DEFAULT
+        primaryPaint.typeface = Typeface.create(base,700,false)
+        primaryStrokePaint.typeface = primaryPaint.typeface
+        secondaryPaint.typeface = Typeface.create(base,500,false)
+        secondaryStrokePaint.typeface = secondaryPaint.typeface
+        invalidate()
+    }
+
     fun updateState(nextConfig: FloatingLyricsConfig, nextTarget: FloatingLyricsRenderState) {
         val prevLocked = config.locked
         config = nextConfig

@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
@@ -64,7 +65,7 @@ internal object WidgetUpdateCoordinator {
     init {
         scope.launch {
             for (ctx in updateSignals) {
-                runCatching { performUpdate(ctx.applicationContext) }
+                runCatching { performUpdate(ctx.applicationContext) }.onFailure { btm.m.auraplayer.data.AppJournal.activity("WIDGET_UPDATE",it.javaClass.simpleName) }
             }
         }
     }
@@ -75,7 +76,7 @@ internal object WidgetUpdateCoordinator {
         for (spec in playerProviderSpecs) {
             total += manager.getAppWidgetIds(ComponentName(context, spec.cls)).size
         }
-        return total
+        return total + manager.getAppWidgetIds(ComponentName(context,WorkshopWidget::class.java)).size
     }
 
     fun hasActiveWidgets(context: Context): Boolean = activeWidgetCount(context) > 0
@@ -94,11 +95,112 @@ internal object WidgetUpdateCoordinator {
         return runCatching { manager.isRequestPinAppWidgetSupported }.getOrDefault(false)
     }
 
-    fun requestPinWidget(context: Context, providerClass: Class<*>): Boolean {
-        val manager = AppWidgetManager.getInstance(context) ?: return false
-        if (!runCatching { manager.isRequestPinAppWidgetSupported }.getOrDefault(false)) return false
-        val component = ComponentName(context, providerClass)
-        return runCatching { manager.requestPinAppWidget(component, null, null) }.getOrDefault(false)
+    fun homePackage(context: Context): String? = runCatching {
+        context.packageManager.resolveActivity(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+            PackageManager.MATCH_DEFAULT_ONLY,
+        )?.activityInfo?.packageName
+    }.getOrNull()
+
+    fun launcherName(context: Context): String = runCatching {
+        val pkg = homePackage(context) ?: return@runCatching "当前桌面"
+        val info = context.packageManager.getApplicationInfo(pkg, 0)
+        context.packageManager.getApplicationLabel(info).toString().ifBlank { pkg }
+    }.getOrDefault("当前桌面")
+
+    fun openHome(context: Context): Boolean = runCatching {
+        context.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
+
+    private fun widgetActivityScore(name: String): Int {
+        val n = name.lowercase()
+        if ("widget" !in n && "小部件" !in name) return 0
+        if (listOf("config", "configure", "provider", "host", "permission").any { it in n }) return 0
+        var score = 1
+        if (listOf("pick", "picker", "add", "select", "list", "drawer", "panel", "sheet", "manager", "manage").any { it in n }) score += 5
+        if ("activity" in n) score += 2
+        return score
+    }
+
+    fun requestPinWidget(context:Context,providerClass:Class<*>):Boolean {
+        val manager=AppWidgetManager.getInstance(context)?:return false
+        return runCatching {
+            val component=ComponentName(context,providerClass)
+            val supported=manager.isRequestPinAppWidgetSupported
+            // Android 12+ needs a mutable PendingIntent so the system/launcher can attach
+            // EXTRA_APPWIDGET_ID to the success callback. Explicit component only (safe).
+            val callbackFlags=PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+            val callback=PendingIntent.getBroadcast(context,providerClass.name.hashCode(),
+                Intent(context,WidgetPinned::class.java).putExtra("provider",providerClass.simpleName),
+                callbackFlags)
+            // Supply explicit size options: some OEM launchers ignore pin requests with empty extras.
+            val info=runCatching { manager.installedProviders.firstOrNull { it.provider==component } }.getOrNull()
+            val extras=Bundle().apply {
+                putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY, android.appwidget.AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN)
+                if (info!=null) {
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, maxOf(1,info.minWidth))
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, maxOf(1,info.minHeight))
+                    val maxW=if (Build.VERSION.SDK_INT>=31) maxOf(info.minWidth,info.maxResizeWidth) else info.minWidth
+                    val maxH=if (Build.VERSION.SDK_INT>=31) maxOf(info.minHeight,info.maxResizeHeight) else info.minHeight
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, maxOf(1,maxW))
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, maxOf(1,maxH))
+                }
+            }
+            val sent=supported && manager.requestPinAppWidget(component,extras,callback)
+            context.getSharedPreferences("widget_pin",0).edit().putBoolean("requested",sent).apply()
+            btm.m.auraplayer.data.AppJournal.activity("WIDGET_PIN",providerClass.simpleName+" supported="+supported+" requested="+sent+" ctx="+context.javaClass.simpleName)
+            sent
+        }.onFailure{btm.m.auraplayer.data.AppJournal.activity("WIDGET_PIN",it.javaClass.simpleName+": "+(it.message ?: ""))}.getOrDefault(false)
+    }
+
+    /** Best-effort launcher widget picker. Never use the AOSP host-pick action (system Settings). */
+    fun openWidgetPicker(context:Context):Boolean {
+        val pm=context.packageManager
+        val homePkg=homePackage(context)
+        // 1) Explicit exported widget-picker activities in the active home launcher.
+        if (homePkg!=null) {
+            val activities=runCatching { pm.getPackageInfo(homePkg,PackageManager.GET_ACTIVITIES).activities }.getOrNull().orEmpty()
+            val candidates=activities.asSequence()
+                .filter { it.exported && it.enabled && it.name.isNotBlank() }
+                .map { it to widgetActivityScore(it.name) }
+                .filter { it.second>0 }
+                .sortedByDescending { it.second }
+                .take(6).toList()
+            for ((activity,score) in candidates) {
+                val intent=Intent().setClassName(homePkg,activity.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (runCatching { context.startActivity(intent) }.isSuccess) {
+                    btm.m.auraplayer.data.AppJournal.activity("WIDGET_PIN","picker $homePkg/${activity.name} score=$score")
+                    return true
+                }
+            }
+        }
+        // 2) OEM launcher actions only when the active launcher itself resolves them.
+        val actions=listOf(
+            "miui.intent.action.APPWIDGET_PICK",
+            "com.miui.home.intent.APPWIDGET_PICK",
+            "com.vivo.launcher.action.APPWIDGET_PICK",
+            "com.bbk.launcher2.action.APPWIDGET_PICK",
+            "com.android.launcher.action.APPWIDGET_PICK",
+            "com.android.launcher3.action.APPWIDGET_PICK",
+            "com.sec.android.app.launcher.action.APPWIDGET_PICK",
+            "com.oppo.launcher.action.APPWIDGET_PICK",
+            "com.huawei.launcher.action.APPWIDGET_PICK",
+        )
+        for(action in actions) {
+            val intent=Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val resolved=runCatching { pm.resolveActivity(intent,PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo }.getOrNull()
+            if (resolved==null || (homePkg!=null && resolved.packageName!=homePkg)) continue
+            if (runCatching { context.startActivity(intent) }.isSuccess) {
+                btm.m.auraplayer.data.AppJournal.activity("WIDGET_PIN","picker "+action+" "+resolved.packageName)
+                return true
+            }
+        }
+        // 3) Last resort: return to launcher home and let the in-app guide explain manual steps.
+        openHome(context)
+        return false
     }
 
     fun requestUpdate(context: Context) {
@@ -112,7 +214,8 @@ internal object WidgetUpdateCoordinator {
             if (ids.isEmpty()) null else spec to ids
         }
         val coverIds = manager.getAppWidgetIds(ComponentName(context, AuraCoverWidgetProvider::class.java))
-        if (activePlayerGroups.isEmpty() && coverIds.isEmpty()) return
+        val workshopIds=manager.getAppWidgetIds(ComponentName(context,WorkshopWidget::class.java))
+        if (activePlayerGroups.isEmpty() && coverIds.isEmpty() && workshopIds.isEmpty()) return
 
         val snapshot = WidgetPlaybackState.readSnapshot(context)
         val nowPlayingConfig = readNowPlayingConfig(context)
@@ -132,6 +235,11 @@ internal object WidgetUpdateCoordinator {
 
         val currentUri = snapshot.current?.artworkUri.orEmpty()
         val currentArtwork = loadArtworkBitmap(context, currentUri, targetSizePx = 400)
+        workshopIds.forEach { id->
+            runCatching { WorkshopWidget.render(context,id,snapshot,currentArtwork) }
+                .onFailure { android.util.Log.w("WorkshopWidget","Could not update widget",it) }
+        }
+        if(activePlayerGroups.isEmpty() && coverIds.isEmpty())return
         val seed = resolveSeedForConfig(widgetConfig, appearance, currentUri, currentArtwork, useOklab)
         val palette = WidgetThemeEngine.resolveStylePalette(
             widgetConfig = widgetConfig,
@@ -188,8 +296,9 @@ internal object WidgetUpdateCoordinator {
 
             for ((spec, ids) in activePlayerGroups) {
                 for (appWidgetId in ids) {
+                    try {
                     val options = manager.getAppWidgetOptions(appWidgetId)
-                    val sizes = getWidgetSizes(options)
+                    val sizes = getWidgetSizes(options)?.filter{it.width>0 && it.height>0}?.distinct()?.take(16)
                     if (!sizes.isNullOrEmpty()) {
                         if (sizes.size == 1) {
                             val tier = selectPlayerWidgetLayoutTier(sizes[0].width, sizes[0].height)
@@ -205,6 +314,10 @@ internal object WidgetUpdateCoordinator {
                     } else {
                         val tier = resolveTierFromOptions(options, spec.defaultTier)
                         manager.updateAppWidget(appWidgetId, viewsForTier(tier))
+                    }
+                    } catch(e:RuntimeException){
+                        btm.m.auraplayer.data.AppJournal.activity("WIDGET_LAYOUT",e.javaClass.simpleName)
+                        runCatching { manager.updateAppWidget(appWidgetId,viewsForTier(spec.defaultTier)) }
                     }
                 }
             }
@@ -655,6 +768,7 @@ internal object WidgetUpdateCoordinator {
         val modeIcon = when {
             snapshot.shuffleEnabled -> R.drawable.ic_player_shuffle
             snapshot.repeatMode == Player.REPEAT_MODE_ONE -> R.drawable.ic_player_repeat_one
+            snapshot.repeatMode == Player.REPEAT_MODE_OFF -> R.drawable.ic_player_sequential
             else -> R.drawable.ic_player_repeat
         }
         val modeHighlighted = snapshot.shuffleEnabled || snapshot.repeatMode == Player.REPEAT_MODE_ONE
@@ -1119,5 +1233,16 @@ internal object WidgetUpdateCoordinator {
         "en" -> en
         "ja" -> ja
         else -> zh
+    }
+}
+
+class WidgetPinned:android.content.BroadcastReceiver(){
+    override fun onReceive(context:Context,intent:Intent){
+        val provider=intent.getStringExtra("provider").orEmpty()
+        context.getSharedPreferences("widget_pin",0).edit()
+            .putLong("last",System.currentTimeMillis()).putString("provider",provider).apply()
+        btm.m.auraplayer.data.AppJournal.activity("WIDGET_ADDED",provider)
+        WidgetUpdateCoordinator.requestUpdate(context)
+        android.widget.Toast.makeText(context,"桌面已确认添加听川组件",android.widget.Toast.LENGTH_SHORT).show()
     }
 }

@@ -12,4 +12,7 @@
     <string name="widget_next_track">次の曲</string>
     <string name="widget_play">再生</string>
     <string name="widget_pause">一時停止</string>
+    <string name="personal_icon_widget_name">听川 · カスタムアイコン</string>
+    <string name="personal_icon_widget_summary">保存した画像と名前で听川を開きます。アプリアイコンの設定で変更できます。</string>
+    <string name="personal_icon_default_name">听川</string>
 </resources>

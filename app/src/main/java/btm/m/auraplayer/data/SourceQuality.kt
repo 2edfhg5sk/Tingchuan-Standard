@@ -6,13 +6,20 @@ import btm.m.auraplayer.playback.StreamInfo
 
 /** Source tiers are requests, never proof of the file's encoding. */
 internal object SourceQuality {
-    private val lx = mapOf("128k" to 0, "320k" to 2, "flac" to 3, "flac24bit" to 4)
+    private val lx = mapOf("master" to 9, "atmos" to 7, "atmos_plus" to 6, "192k" to 1, "hires" to 4, "ape" to 3, "wav" to 3, "128k" to 0, "320k" to 2, "flac" to 3, "flac24bit" to 4)
     private val mf = mapOf("low" to -1, "standard" to 0, "high" to 2, "super" to 3)
 
     fun autoKey(target: StreamQuality, cap: StreamQuality?) =
         "auto:" + target.level + ":" + (cap?.level ?: "follow")
 
-    fun codeRank(code: String): Int? = lx[code] ?: mf[code]
+    // Keep the original preference separate from a temporary network ceiling. A response
+    // belongs only to the request that was actually sent, even when the two targets coincide.
+    data class Automatic(val requested: StreamQuality, val cap: StreamQuality?) {
+        val target get() = if (cap != null && requested > cap) cap else requested
+        val key get() = autoKey(requested, cap)
+    }
+
+    fun codeRank(code: String): Int? = lx[code.lowercase()] ?: mf[code.lowercase()]
 
     // Compare the returned tier with the preference, not the first tier
     // advertised by a particular script. Treat branded effects as alternatives.
@@ -23,14 +30,16 @@ internal object SourceQuality {
         warning || estimate != null || (code != null &&
             (target > StreamQuality.HIRES || codeRank(code) != target.ordinal))
 
+    fun tieRank(wanted: Int, rank: Int) = if (wanted == StreamQuality.HIGHER.ordinal) -rank else rank
+
     fun choices(target: StreamQuality, musicFree: Boolean, available: List<String>, cap: StreamQuality?): List<String> {
-        val tiers = if (musicFree) mf else lx
+        val tiers = if (musicFree) mf else if (available.isEmpty()) lx.filterKeys { it in setOf("128k","320k","flac","flac24bit") } else lx
         // Branded effects have no equivalent in either source protocol. Prefer plain lossless.
-        val rank = if (target <= StreamQuality.HIRES) target.ordinal else StreamQuality.LOSSLESS.ordinal
+        val rank = if (target <= StreamQuality.HIRES || (!musicFree && available.any { lx[it.lowercase()] == target.ordinal })) target.ordinal else StreamQuality.LOSSLESS.ordinal
         return tiers.keys.filter { code ->
-            (available.isEmpty() || code in available) && (cap == null || tiers.getValue(code) <= cap.ordinal)
+            (available.isEmpty() || available.any { it.equals(code,true) }) && (cap == null || tiers.getValue(code) <= cap.ordinal)
         }.sortedWith(compareBy<String> { kotlin.math.abs(tiers.getValue(it) - rank) }
-            .thenBy { if (rank == 1) -tiers.getValue(it) else tiers.getValue(it) })
+            .thenBy { tieRank(rank, tiers.getValue(it)) })
     }
 
     // Prefer closer tiers on otherwise similar sources, but never demote a
@@ -45,6 +54,12 @@ internal object SourceQuality {
     }
 
     fun measured(audio: AudioDetails): StreamQuality? = when (audio.codec) {
+        "PCM", "WAV", "APE" -> when {
+            // 32-bit PCM can be a converted float output. It does not identify source depth.
+            audio.bits !in 16..24 || audio.sampleRate<=0 -> null
+            audio.bits >= 24 && audio.sampleRate > 48000 -> StreamQuality.HIRES
+            else -> StreamQuality.LOSSLESS
+        }
         "FLAC", "ALAC" -> if (audio.bits >= 24 && audio.sampleRate > 48000) StreamQuality.HIRES else StreamQuality.LOSSLESS
         "MP3", "AAC", "Opus", "Vorbis" -> when {
             audio.bitrate >= 300000 -> StreamQuality.HIGH

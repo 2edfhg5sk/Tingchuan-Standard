@@ -53,6 +53,7 @@ internal enum class LyricPvEffect {
     PAINTERLY_BLOOM,
     CINEMA_GATE,
     TOKYO_SKYLINE,
+    LYRIC_TRACE, RIVER_SEAL, GROOVE, STATION, PLANKTON, SOLAR_LIMB,
 }
 
 @Immutable
@@ -84,7 +85,41 @@ internal data class LyricThemeSpec(
     val tiltPatternDeg: List<Float>,
 )
 
+private fun illustratedLyrics(
+    effect: LyricPvEffect, ink: Long, accent: Long, ornament: Long, scale: Float,
+    lanes: List<Float>, glow: Float, blur: Float, family: String = "default", weight: Int = 700,
+    tilt: List<Float> = listOf(0f), spacing: Float = 0f,
+) = LyricThemeSpec(
+    inkColor = Color(ink), secondaryInkColor = Color(ink).copy(alpha=.84f),
+    accentArgb = accent.toInt(), secondaryAccentArgb = ornament.toInt(), glowArgb = accent.toInt(),
+    glowRadiusDp = glow, wordGlowBoost = 1.18f,
+    depthBlurMultiplier = if (effect==LyricPvEffect.STATION || effect==LyricPvEffect.GROOVE) 0f else blur,
+    cameraTiltXDeg = 0f, cameraTiltYDeg = 0f, cameraDepthZ = 0f,
+    swayAmplitudeDp = 0f, arcShiftDp = 0f, fontFamilyName = family,
+    italicMain = false, italicSub = false, mainWeight = weight, subWeight = 500,
+    letterSpacing = spacing, pvEffect = effect, heroScale = scale, entrySlideDp = 0f,
+    watermarkAlpha = 0f, staggerPattern = lanes, tiltPatternDeg = tilt,
+)
+
 internal fun lyricThemeSpec(theme: LyricTheme): LyricThemeSpec = when (theme) {
+    LyricTheme.LUMINOUS_DRIFT -> illustratedLyrics(
+        LyricPvEffect.LYRIC_TRACE, 0xFFF6FBFF, 0xFFA9FBFF, 0xFFB5A1FF, 1.044f,
+        listOf(.06f,.72f,.32f,.91f,.46f), 4.8f,.56f, weight=720)
+    LyricTheme.INK_RIVER -> illustratedLyrics(
+        LyricPvEffect.RIVER_SEAL, 0xFFFFF8DF, 0xFFFFEAD0, 0xFFDA513F, 1.034f,
+        listOf(.09f,.2f,.42f,.22f,.07f), 1.9f,.39f, "serif", 650, spacing=.044f)
+    LyricTheme.MIDNIGHT_VINYL -> illustratedLyrics(
+        LyricPvEffect.GROOVE, 0xFFFFFAEC, 0xFFFFDBAC, 0xFFFFAE88, 1.048f,
+        listOf(.05f,.15f,.28f,.38f,.26f,.11f), 3.2f,.5f, "serif", 745, listOf(-3.2f,-1.3f,.6f,2f,-2.4f,-1.1f), spacing=.016f)
+    LyricTheme.COASTAL_RAIL -> illustratedLyrics(
+        LyricPvEffect.STATION, 0xFFFCFDFF, 0xFFFFEEC8, 0xFFFFCB81, 1.035f,
+        listOf(0f), 1.54f,.32f, weight=750, spacing=.107f)
+    LyricTheme.JELLYFISH -> illustratedLyrics(
+        LyricPvEffect.PLANKTON, 0xFFF0FBFF, 0xFFC0F6FF, 0xFFAECEFF, 1.049f,
+        listOf(.13f,.31f,.6f,.41f,.19f,.055f), 5.2f,.61f, weight=640, tilt=listOf(-.4f,0f,.4f,.65f,0f,-.3f))
+    LyricTheme.ECLIPSE -> illustratedLyrics(
+        LyricPvEffect.SOLAR_LIMB, 0xFFFFF7E9, 0xFFFFE4B0, 0xFFFFAC67, 1.039f,
+        listOf(.5f), 3.4f,.36f, "serif", 690, spacing=.088f)
     LyricTheme.BLUR -> LyricThemeSpec(
         inkColor = Color.White,
         secondaryInkColor = Color.White.copy(alpha = 0.80f),
@@ -441,6 +476,7 @@ internal fun PlayerLyricThemeBackdrop(
     tokyoSceneTime: TokyoSceneTime = TokyoSceneTime.FOLLOW_SYSTEM,
     tokyoSceneLandmark: TokyoSceneLandmark = TokyoSceneLandmark.CITY_WALK,
     modifier: Modifier = Modifier,
+    drawClock: (() -> Float)? = null,
 ) {
     if (blend <= 0.001f) return
     val particles = remember {
@@ -477,10 +513,22 @@ internal fun PlayerLyricThemeBackdrop(
     Box(modifier.graphicsLayer { alpha = blend.coerceIn(0f, 1f) }) {
         Crossfade(targetState = theme, animationSpec = tween(420), label = "lyricThemeCrossfade") { current ->
             if (current == LyricTheme.BLUR) return@Crossfade
-            val shaderRenderer = remember(current) {
-                agslShaderSourceForLyricTheme(current)?.let(::LyricThemeShaderRenderer)
+            val advanced=btm.m.auraplayer.ui.LocalAdvancedMaterialEnabled.current
+            val picture = rememberScenery(Scenery.lyrics(current))
+            val photoBlend by androidx.compose.animation.core.animateFloatAsState(
+                if (picture == null) 0f else 1f, tween(260), label = "landscapeLight")
+            val shaderRenderer = remember(current,advanced,picture) {
+                if (advanced) agslShaderSourceForLyricTheme(current, picture != null)?.let { LyricThemeShaderRenderer(it,picture) } else null
+            }
+            LaunchedEffect(current,shaderRenderer) {
+                LyricMotionLog.event("renderer theme=$current gpu="+(shaderRenderer?.isAvailable==true)+" painted="+(picture!=null))
             }
             val tokyoScratch = if (current == LyricTheme.TOKYO_CITYSCAPE) remember { TokyoRenderScratch() } else null
+            val illustration = when (current) {
+                LyricTheme.LUMINOUS_DRIFT, LyricTheme.INK_RIVER, LyricTheme.MIDNIGHT_VINYL,
+                LyricTheme.COASTAL_RAIL, LyricTheme.JELLYFISH, LyricTheme.ECLIPSE -> remember(current) { LyricIllustration(current) }
+                else -> null
+            }
             val tokyoLighting = if (current == LyricTheme.TOKYO_CITYSCAPE) {
                 val minute = if (tokyoSceneTime == TokyoSceneTime.FOLLOW_SYSTEM) System.currentTimeMillis() / 60_000L else 0L
                 remember(tokyoSceneTime, minute) { resolveCurrentTokyoLighting(tokyoSceneTime) }
@@ -510,12 +558,14 @@ internal fun PlayerLyricThemeBackdrop(
                             }
                         },
                 ) {
+                    val seconds = drawClock?.invoke() ?: phase
                     val drewShader = shaderRenderer?.draw(
                         scope = this,
-                        time = phase,
+                        time = seconds,
                         tilt = spatialTilt,
                         tintA = activeTintA,
                         tintB = activeTintB,
+                        photoBlend = photoBlend,
                     ) == true
                     when (current) {
                         LyricTheme.BLUR -> Unit
@@ -529,6 +579,10 @@ internal fun PlayerLyricThemeBackdrop(
                         LyricTheme.LIME_SODA -> drawLimeSoda(phase, particles, drewShader)
                         LyricTheme.MONET_GARDEN -> drawMonetGarden(phase, particles, palette, drewShader)
                         LyricTheme.FADED_FILM -> drawFadedFilm(phase, particles, drewShader)
+                        LyricTheme.LUMINOUS_DRIFT, LyricTheme.INK_RIVER, LyricTheme.MIDNIGHT_VINYL,
+                        LyricTheme.COASTAL_RAIL, LyricTheme.JELLYFISH, LyricTheme.ECLIPSE -> {
+                            with(checkNotNull(illustration)) { render(seconds, drewShader, picture, photoBlend) }
+                        }
                         LyricTheme.TOKYO_CITYSCAPE -> drawTokyoCityscapeScene(
                             scope = this,
                             lighting = checkNotNull(tokyoLighting),
@@ -542,7 +596,7 @@ internal fun PlayerLyricThemeBackdrop(
                 }
                 if (hasSpatial && current != LyricTheme.TOKYO_CITYSCAPE) {
                     Canvas(Modifier.fillMaxSize()) {
-                        drawSpatialDepthMidPlane(current, phase, particles, spatialTilt)
+                        drawSpatialDepthMidPlane(current, drawClock?.invoke() ?: phase, particles, spatialTilt)
                     }
                 }
             }

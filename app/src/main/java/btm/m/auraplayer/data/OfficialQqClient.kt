@@ -39,6 +39,8 @@ internal class OfficialQqClient(
         }
     }
 
+    internal fun cachedMediaMid(songmid: String): String = trackInfoCache[songmid]?.mediaMid.orEmpty()
+
     internal fun cachedQualities(songmid: String): List<btm.m.auraplayer.playback.CloudQuality> =
         trackInfoCache[songmid]?.qualities.orEmpty()
 
@@ -263,7 +265,9 @@ internal class OfficialQqClient(
         }
         val (hits, total) = parseQqMvSearch(root)
         val next = page + 1
-        val hasMore = hits.isNotEmpty() && (if (total > 0) next * size < total else hits.size >= size)
+        val body = req.optJSONObject("data")?.optJSONObject("body")
+        val count = (body?.optJSONArray("item_mv") ?: body?.optJSONArray("mv"))?.length() ?: hits.size
+        val hasMore = searchWindowHasMore(count, next * size, size, total)
         return CloudPage(hits.sortedByDescending { mvSearchScore(it, Recording.canonical(query)) }, next, hasMore, total.takeIf { it > 0 })
     }
 
@@ -647,14 +651,19 @@ internal class OfficialQqClient(
         val code = result?.optInt("code") ?: 0
         if (code != 0) throw CloudApiException(code, "QQ API $code")
         val data = result?.optJSONObject("data") ?: JSONObject()
-        val songObj = data.optJSONObject("body")?.optJSONObject("song") ?: JSONObject()
-        val rows = songObj.optJSONArray("list") ?: JSONArray()
+        val body = data.optJSONObject("body")
+        val rawSongs = body?.optJSONObject("song")?.optJSONArray("list")
+        val rawLyrics = if (lyrics) body?.optJSONObject("lyric")?.optJSONArray("list") else null
+        val rows = rawLyrics?.takeIf { it.length() > 0 } ?: rawSongs ?: JSONArray()
         val matches = if (lyrics) JSONArray().apply {
             for (index in 0 until rows.length()) {
                 val row = rows.optJSONObject(index) ?: continue
                 // The service also returns title-only hits, with the lyric excerpt left empty.
-                if ((row.opt("lyric") as? String).isNullOrBlank()) continue
-                put(row)
+                val nested = row.optJSONObject("song") ?: row.optJSONObject("songInfo")
+                val excerpt = sequenceOf(row.opt("lyric"), row.opt("lyricText"), nested?.opt("lyric"))
+                    .filterIsInstance<String>().any { it.isNotBlank() && it != "null" }
+                if (!excerpt) continue
+                put(nested ?: row)
             }
         } else rows
         val meta = data.optJSONObject("meta")
@@ -685,12 +694,15 @@ internal class OfficialQqClient(
         val hasMore = if (lyrics && meta?.has("nextpage") == true) {
             meta.optInt("nextpage") > page
         } else {
-            (if (lyrics) rows.length() > 0 else songs.isNotEmpty()) && (total == 0 || page * pageSize < total)
+            searchWindowHasMore(rows.length(), page * pageSize, pageSize, total)
         }
         return CloudPage(songs, page, hasMore, total.takeIf { it > 0 })
     }
 
-    fun resolveBlocking(songmid: String, level: String = "standard"): String {
+    fun resolveBlocking(songmid: String, level: String = "standard"): String =
+        resolveAudioBlocking(songmid, level).also { btm.m.auraplayer.playback.PlaybackStreams.qqRecords[songmid] = it.info }.url
+
+    internal fun resolveAudioBlocking(songmid: String, level: String): btm.m.auraplayer.playback.ResolvedAudio {
         val map = cookies()
         val effUin = effectiveUin()
         var info = trackInfoCache[songmid]
@@ -774,7 +786,18 @@ internal class OfficialQqClient(
             }
         }.distinct()
 
-        for (filename in candidates) {
+        // Standard requests can be resolved immediately. Only fetch additional
+        // metadata when the service provided no usable stream on that path.
+        val attempts = sequence<String?> {
+            yieldAll(candidates)
+            if (info == null && level == "standard") {
+                val details = runCatching { fetchTrackInfo(songmid) }.getOrNull()
+                val mid = details?.mediaMid?.takeIf { it.isNotBlank() } ?: return@sequence
+                yield("M500$mid.mp3")
+                yield("C400$mid.m4a")
+            }
+        }
+        for (filename in attempts.distinct()) {
             val resp = runCatching {
                 musicu(mapOf("req_0" to JSONObject().apply {
                     put("module", "vkey.GetVkeyServer")
@@ -785,19 +808,27 @@ internal class OfficialQqClient(
                         put("songtype", JSONArray().put(0))
                         if (filename != null) put("filename", JSONArray().put(filename))
                         put("uin", effUin)
-                        put("loginflag", 1)
+                        put("loginflag", if(effUin=="0") 0 else 1)
                         put("platform", "20")
                     })
                 }))
             }.getOrNull() ?: continue
             val data = resp.optJSONObject("req_0")?.optJSONObject("data") ?: continue
-            val purl = data.optJSONArray("midurlinfo")?.optJSONObject(0)?.optString("purl").orEmpty()
-            if (purl.isBlank() || purl.substringBefore('?').substringAfterLast('/').startsWith("L400",true) || purl.substringBefore('?').contains("preview",true)) continue
-            val sip = data.optJSONArray("sip")?.optString(0)?.takeIf { it.isNotBlank() } ?: "https://isure.stream.qqmusic.qq.com/"
-            val resolved = sip.https().trimEnd('/') + "/" + purl.trimStart('/')
-            btm.m.auraplayer.playback.PlaybackStreams.qqRecords[songmid] =
-                QqMusicApi.streamInfoFromUrl(resolved, level, info?.qualities.orEmpty())
-            return resolved
+            val resolved = OfficialStreams.qq(data,songmid) ?: run {
+                val row=data.optJSONArray("midurlinfo")?.optJSONObject(0)
+                val path=row?.optString("purl").orEmpty()
+                val reason=when {
+                    row==null -> "no_row"
+                    path.isBlank() || path=="null" -> "empty_path"
+                    path.substringBefore('?').substringAfterLast('/').startsWith("L400",true) || path.contains("preview",true) -> "preview"
+                    else -> "unusable_path"
+                }
+                MusicSourceLog.resolve("official qq unavailable result="+row?.optInt("result",-1)+" reason="+reason+" rows="+data.optJSONArray("midurlinfo")?.length())
+                null
+            } ?: continue
+            val attempted = filename?.let { QqMusicApi.streamInfoFromUrl(it, "standard").level } ?: "standard"
+            return btm.m.auraplayer.playback.ResolvedAudio(resolved,
+                QqMusicApi.streamInfoFromUrl(resolved, attempted, info?.qualities.orEmpty()))
         }
         throw IOException("UNAVAILABLE_SONG")
     }

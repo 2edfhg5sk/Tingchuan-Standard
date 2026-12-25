@@ -163,9 +163,7 @@ private class SpatialDepthEstimator {
                 )
             }
             try {
-                val results = activeHandle.runOptions?.let {
-                    currentSession.run(mapOf(inputName to tensor), it)
-                } ?: currentSession.run(mapOf(inputName to tensor))
+                val results = activeHandle.infer(inputName, tensor)
                 results.use { outputs ->
                     val output = outputs.get(0) as OnnxTensor
                     val shape = output.info.shape
@@ -262,9 +260,7 @@ private class SpatialMattingEstimator {
                 longArrayOf(1L, 3L, size.toLong(), size.toLong()),
             )
             try {
-                val results = activeHandle.runOptions?.let {
-                    currentSession.run(mapOf(inputName to tensor), it)
-                } ?: currentSession.run(mapOf(inputName to tensor))
+                val results = activeHandle.infer(inputName, tensor)
                 results.use { outputs ->
                     val output = outputs.get(0) as OnnxTensor
                     val values = FloatArray(plane)

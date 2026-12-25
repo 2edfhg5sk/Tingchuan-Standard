@@ -26,7 +26,7 @@ class LyricThemeSettingsTest {
         val old=NowPlayingCodec.decode("{}")
         assertEquals(0,old.listeningScene)
         assertEquals(0,old.sceneMotion)
-        for (a in 0..3) for(b in 0..2) {
+        for (a in 0..3) for(b in 0..LAST_SCENE_MOTION) {
             val value=NowPlayingCodec.decode(NowPlayingCodec.encode(old.copy(listeningScene=a,sceneMotion=b)))
             assertEquals(a,value.listeningScene)
             assertEquals(b,value.sceneMotion)
@@ -38,7 +38,17 @@ class LyricThemeSettingsTest {
     @Test fun flowIsOptInAndSurvivesRestart() {
         val old = NowPlayingCodec.decode("{}")
         assertFalse(old.flowingLyrics)
-        assertTrue(NowPlayingCodec.decode(NowPlayingCodec.encode(old.copy(flowingLyrics=true))).flowingLyrics)
+        val migrated = NowPlayingCodec.decode("""{"flowingLyrics":true,"lyricTheme":"BLUR"}""")
+        assertEquals(LyricTheme.LUMINOUS_DRIFT, migrated.lyricTheme)
+        assertTrue(NowPlayingCodec.decode("""{"flowingLyrics":true}""").flowingLyrics)
+        assertFalse(NowPlayingCodec.decode("""{"flowingLyrics":false}""").flowingLyrics)
+        val encoded = NowPlayingCodec.encode(migrated)
+        assertFalse(encoded.contains("flowingLyrics"))
+        assertTrue(NowPlayingCodec.decode(encoded).flowingLyrics)
+        assertFalse(NowPlayingCodec.decode(NowPlayingCodec.encode(migrated.copy(lyricTheme = LyricTheme.BLUR))).flowingLyrics)
+        for (theme in LyricTheme.entries.drop(1)) {
+            assertEquals(theme,NowPlayingCodec.decode("""{"flowingLyrics":true,"lyricTheme":"$theme"}""").lyricTheme)
+        }
     }
     @Test fun driftKeepsLongRowsAndDuetsWithinBounds() {
         for (index in 0..10) for (width in listOf(160f, 800f)) for (used in listOf(20f, 150f, width)) {
@@ -80,8 +90,8 @@ class LyricThemeSettingsTest {
     }
 
     @Test
-    fun allTwelveLyricThemesHaveValidSpecs() {
-        assertEquals(12, LyricTheme.entries.size)
+    fun allLyricThemesHaveDistinctValidSpecs() {
+        assertEquals(18, LyricTheme.entries.size)
         val nonBlurEffects = mutableSetOf<LyricPvEffect>()
         for (theme in LyricTheme.entries) {
             val spec = lyricThemeSpec(theme)
@@ -97,14 +107,19 @@ class LyricThemeSettingsTest {
                 assertTrue(spec.pvEffect != LyricPvEffect.NONE)
                 nonBlurEffects += spec.pvEffect
                 assertTrue(spec.heroScale > 1.0f)
-                assertTrue(spec.staggerPattern.any { it > 0.25f })
+                // A railway timetable shares a single rail and time column across every stop.
+                if (theme == LyricTheme.COASTAL_RAIL) {
+                    assertEquals(listOf(0f), spec.staggerPattern)
+                } else {
+                    assertTrue("Missing lateral placement for $theme", spec.staggerPattern.any { it > 0.25f })
+                }
                 assertTrue(
                     "Expected non-blur theme $theme to apply 3D depth or glow",
                     spec.cameraTiltXDeg != 0f || spec.cameraDepthZ > 0f || spec.glowRadiusDp > 0f,
                 )
             }
         }
-        assertEquals(11, nonBlurEffects.size)
+        assertEquals(LyricTheme.entries.size - 1, nonBlurEffects.size)
     }
 
     @Test
@@ -236,21 +251,11 @@ class LyricThemeSettingsTest {
         assertEquals(0.0f, pinnedTower.shibuya, 0.001f)
         assertEquals(TokyoSceneLandmark.TOKYO_TOWER, pinnedTower.dominantLandmark)
 
-        // CITY_WALK visits all 5 districts and blends continuously with weights summing to 1.0.
-        val visited = mutableSetOf<TokyoSceneLandmark>()
-        for (sec in 0..60 step 2) {
+        for (sec in 0..180) {
             val b = resolveTokyoWalkBlend(TokyoSceneLandmark.CITY_WALK, sec.toFloat())
-            val sum = b.shibuya + b.shinjuku + b.tokyoTower + b.asakusa + b.odaiba
-            assertEquals(1.0f, sum, 0.001f)
-            visited += b.dominantLandmark
+            assertEquals(TokyoSceneLandmark.CITY_WALK, b.dominantLandmark)
+            assertEquals(0f, b.shibuya + b.shinjuku + b.tokyoTower + b.asakusa + b.odaiba, 0f)
         }
-        assertEquals(5, visited.size)
-
-        // Mid-transition morph produces strictly mixed weights between adjacent stops.
-        val morphMid = resolveTokyoWalkBlend(TokyoSceneLandmark.CITY_WALK, 9.9f)
-        assertTrue(morphMid.shibuya in 0.1f..0.9f)
-        assertTrue(morphMid.shinjuku in 0.1f..0.9f)
-
         val lerped = lerpWalkBlend(
             resolveTokyoWalkBlend(TokyoSceneLandmark.SHIBUYA_CROSSING, 0f),
             resolveTokyoWalkBlend(TokyoSceneLandmark.ODAIBA_BAY, 0f),

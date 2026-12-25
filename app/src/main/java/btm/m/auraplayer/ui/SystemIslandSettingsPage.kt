@@ -33,7 +33,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
- * 全手机系统灵动岛统一入口：按厂商能力展示歌词岛、实时通知、OriginOS 原子随身听与小米妙播。
+ * 全手机系统灵动岛统一入口：按厂商能力展示歌词岛、实时通知、OriginOS 原子随身听。
  * 所有控件均为 Aura 原生组件与系统设置跳转，不引入外部 UI。
  */
 @Composable
@@ -113,15 +113,6 @@ internal fun SystemIslandSettingsPage(
                             if (current.hyperOsDetected) {
                                 add(tr("system_island_hyperos_detected", "已检测到 HyperOS / MIUI"))
                             }
-                            if (current.miplaySupported) {
-                                add(
-                                    if (current.miplayCasting) {
-                                        tr("system_island_miplay_casting", "小米妙播正在投送")
-                                    } else {
-                                        tr("system_island_miplay_ready", "小米妙播服务已就绪")
-                                    },
-                                )
-                            }
                             if (current.islandFeatureProperty) {
                                 add(tr("system_island_property_detected", "已声明超级岛系统特性"))
                             }
@@ -171,7 +162,7 @@ internal fun SystemIslandSettingsPage(
                 Preference(
                     title = islandLyricsTitle(),
                     summary = when (islandConfig.effectiveProvider) {
-                        HyperIslandLyricsProvider.LIVE_UPDATE -> tr(
+                        HyperIslandLyricsProvider.LIVE_UPDATE -> if(current?.canPostPromoted!=true) "在通知栏逐句显示当前歌词" else tr(
                             "island_lyrics_live_update_summary",
                             "通过 Android 实时通知逐句显示当前歌词",
                         )
@@ -196,17 +187,6 @@ internal fun SystemIslandSettingsPage(
                         )
                     },
                 ) { open("island_lyrics") }
-                Preference(
-                    title = tr("miplay_title", "小米妙播"),
-                    summary = when {
-                        current?.miplaySupported == true && current.miplayCasting ->
-                            tr("miplay_state_casting", "正在妙播：音频已投送到妙播设备")
-                        current?.miplaySupported == true ->
-                            tr("miplay_supported_summary", "已检测到妙播服务，可管理与投送入全屋播放")
-                        else ->
-                            tr("miplay_unsupported_summary", "未检测到小米妙播服务，使用标准媒体通知")
-                    },
-                ) { open("miplay") }
             }
         }
         item(key = "system_island_origin") {
@@ -254,66 +234,13 @@ internal fun SystemIslandSettingsPage(
                         } else {
                             tr(
                                 "system_island_live_updates_entry_denied",
-                                "尚未允许实时通知（“优先显示”只是通知渠道优先级，不是实时通知权限）；点击前往开启",
+                                "系统未开放实时通知。可使用普通歌词通知，点按管理权限。",
                             )
                         },
                     ) {
                         openSystemNotificationSettings(context, promotion = current?.canPostPromoted != true)
                     }
                 }
-            }
-        }
-        item(key = "system_island_vendor_notes") {
-            Group(tr("system_island_group_vendor_notes", "各厂商灵动岛接入说明")) {
-                Preference(
-                    title = tr("system_island_note_xiaomi_title", "小米 HyperOS 超级岛"),
-                    summary = tr(
-                        "system_island_note_xiaomi_summary",
-                        "歌词岛使用焦点通知协议；非 HyperOS 机型自动降级为 Android 实时通知歌词",
-                    ),
-                ) { open("island_lyrics") }
-                Preference(
-                    title = tr("system_island_note_vivo_title", "vivo OriginOS 原子随身听"),
-                    summary = tr(
-                        "system_island_note_vivo_summary",
-                        "已接入 broadcast 协议：4095 能力位、歌词与收藏双向同步，并随宿主展示",
-                    ),
-                ) { open("island_lyrics") }
-                Preference(
-                    title = tr("system_island_note_oppo_title", "OPPO / 一加 / 真我 ColorOS 流体云"),
-                    summary = tr(
-                        "system_island_note_oppo_summary",
-                        "通过媒体会话 extras 同步 ColorOS 歌词与能力事件，兼容流体云与 Live Updates",
-                    ),
-                ) {}
-                Preference(
-                    title = tr("system_island_note_honor_title", "荣耀 MagicOS 灵动胶囊"),
-                    summary = tr(
-                        "system_island_note_honor_summary",
-                        "基于标准 MediaSession，无需额外接入；歌词与封面随系统媒体控件展示",
-                    ),
-                ) {}
-                Preference(
-                    title = tr("system_island_note_samsung_title", "三星 One UI Now Bar"),
-                    summary = tr(
-                        "system_island_note_samsung_summary",
-                        "基于标准 MediaSession 与媒体通知，系统自动显示 Now Bar",
-                    ),
-                ) {}
-                Preference(
-                    title = tr("system_island_note_meizu_title", "魅族 Flyme 实况通知"),
-                    summary = tr(
-                        "system_island_note_meizu_summary",
-                        "实况通知协议尚未正式开放，当前使用标准媒体通知与悬浮歌词",
-                    ),
-                ) {}
-                Preference(
-                    title = tr("system_island_note_android_title", "Android 16 实时通知（Live Updates）"),
-                    summary = tr(
-                        "system_island_note_android_summary",
-                        "面向非媒体场景；音乐播放仍使用媒体通知，歌词岛在 Android 16+ 同步适配",
-                    ),
-                ) {}
             }
         }
     }
@@ -324,6 +251,7 @@ private fun deviceBrandSummary(brand: FloatingLyricsBrand): String = when (brand
     FloatingLyricsBrand.VIVO -> tr("system_island_brand_vivo", "vivo / iQOO 设备")
     FloatingLyricsBrand.OPPO_GROUP -> tr("system_island_brand_oppo", "OPPO / 一加 / 真我 设备")
     FloatingLyricsBrand.HONOR -> tr("system_island_brand_honor", "荣耀设备")
+    FloatingLyricsBrand.HUAWEI -> "华为（Android 兼容机型）"
     FloatingLyricsBrand.SAMSUNG -> tr("system_island_brand_samsung", "三星设备")
     FloatingLyricsBrand.MEIZU -> tr("system_island_brand_meizu", "魅族设备")
     FloatingLyricsBrand.GENERIC_ANDROID -> tr("system_island_brand_generic", "标准 Android 设备")
@@ -340,7 +268,12 @@ internal fun openSystemNotificationSettings(context: Context, promotion: Boolean
             btm.m.auraplayer.data.AppJournal.activity("LIVE_UPDATES_SETTINGS", "opened promotion page")
             return
         }
-        btm.m.auraplayer.data.AppJournal.activity("LIVE_UPDATES_SETTINGS", "promotion page unavailable; fallback app notifications")
+        // Some system settings activities match only the action and package extra.
+        if (runCatching { context.startActivity(Intent(promotionIntent).setData(null)) }.isSuccess) {
+            btm.m.auraplayer.data.AppJournal.activity("LIVE_UPDATES_SETTINGS","opened promotion page with package extra")
+            return
+        }
+        btm.m.auraplayer.data.AppJournal.activity("LIVE_UPDATES_SETTINGS", "promotion page unavailable, opening app notifications")
     }
     val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
         putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)

@@ -187,7 +187,7 @@ internal fun OobeFlow(
                 legalPage = null
             }
         } ?: when (destination.page) {
-            OobePage.WELCOME -> OobeWelcomePage { go(OobePage.PREPARATION) }
+            OobePage.WELCOME -> OobeWelcomePage(model.settings.value.introStyle) { go(OobePage.PREPARATION) }
             OobePage.PREPARATION -> OobePreparationPage(
                 model = model,
                 back = { go(OobePage.WELCOME) },
@@ -419,7 +419,7 @@ private fun OobeFrame(
 }
 
 @Composable
-private fun OobeWelcomePage(next: () -> Unit) {
+private fun OobeWelcomePage(style: Int, next: () -> Unit) {
     val brandAccent = MiuixTheme.colorScheme.primary
     val onBrandAccent = MiuixTheme.colorScheme.onPrimary
     val backdrop = rememberLayerBackdrop()
@@ -446,15 +446,9 @@ private fun OobeWelcomePage(next: () -> Unit) {
     }
     OobeFrame(backgroundBackdrop = backdrop) {
         Spacer(Modifier.weight(.37f))
-        Image(
-            painter = androidx.compose.ui.res.painterResource(
-                if (androidx.compose.foundation.isSystemInDarkTheme()) btm.m.auraplayer.R.drawable.tingchuan_dark
-                else btm.m.auraplayer.R.drawable.launcher_icon_preview_light
-            ),
-            contentDescription = null,
-            modifier = Modifier.padding(bottom = 14.dp).size(72.dp).clip(RoundedCornerShape(18.dp)),
-        )
-        Text("听川", color = brandAccent, fontSize = 39.sp, fontWeight = FontWeight.Bold)
+        val dark = MiuixTheme.colorScheme.surface.luminance() < .4f
+        OpeningEmblem(style, dark, Modifier.padding(bottom = 14.dp).size(80.dp).introIcon())
+        Text("听川", modifier = Modifier.introHeading(), color = brandAccent, fontSize = 39.sp, fontWeight = FontWeight.Bold)
         Text(
             androidx.compose.ui.res.stringResource(btm.m.auraplayer.R.string.edition_intro),
             modifier = Modifier.padding(top = 25.dp),
@@ -858,7 +852,7 @@ private fun OobeLegalDocumentPage(
 }
 
 @Composable
-private fun OobeFeaturesPage(
+internal fun OobeFeaturesPage(
     back: () -> Unit,
     next: () -> Unit,
 ) {
@@ -867,80 +861,80 @@ private fun OobeFeaturesPage(
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.SPATIAL_COVER,
             badge = tr("oobe_feat_spatial_badge", "沉浸视觉"),
-            title = tr("oobe_feat_spatial_title", "空间封面与动态视觉"),
+            title = tr("oobe_feat_spatial_title", "封面随乐而动"),
             description = tr(
                 "oobe_feat_spatial_desc",
-                "基于深度分层与陀螺仪视差呈现立体专辑封面，让播放界面随光影呼吸流转。",
+                "开启空间封面，轻转手机，看专辑画面层层展开。",
             ),
             accent = if (isDark) Color(0xFFC97884) else Color(0xFFB86874),
         ),
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.AURA_SING,
             badge = tr("oobe_feat_sing_badge", "端侧 AI"),
-            title = tr("oobe_feat_sing_title", "Aura Sing 人声伴奏分离"),
+            title = tr("oobe_feat_sing_title", "把原唱变成伴奏"),
             description = tr(
                 "oobe_feat_sing_desc",
-                "本地端侧模型实时分离人声与伴奏，无需上传云端，随时调节人声音量开启伴唱。",
+                "下载分离模型后，在本机分离人声与伴奏。",
             ),
             accent = if (isDark) Color(0xFF7096C6) else Color(0xFF567CB0),
         ),
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.LIVE_LYRICS_AI,
             badge = tr("oobe_feat_lyrics_badge", "智能歌词"),
-            title = tr("oobe_feat_lyrics_title", "逐字歌词与大模型翻译"),
+            title = tr("oobe_feat_lyrics_title", "跟着歌词唱"),
             description = tr(
                 "oobe_feat_lyrics_desc",
-                "丝滑的逐字高亮动效搭配兼容大模型智能翻译，精准传达外语歌词的语境与韵味。",
+                "有逐字时间轴就能跟唱高亮，配置翻译服务还可看译文。",
             ),
             accent = if (isDark) Color(0xFF8B88BD) else Color(0xFF736FA8),
         ),
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.PRO_DSP_USB,
             badge = tr("oobe_feat_dsp_badge", "高解析音频"),
-            title = tr("oobe_feat_dsp_title", "专业 DSP 与独占 USB DAC"),
+            title = tr("oobe_feat_dsp_title", "调出喜欢的音色"),
             description = tr(
                 "oobe_feat_dsp_desc",
-                "内置高精度参量均衡器、丰富音效预设与 USB DAC 硬件独占输出，释放无损母带细节。",
+                "选用音效预设，或连接 USB 解码器聆听。",
             ),
             accent = if (isDark) Color(0xFF6EA386) else Color(0xFF568B6E),
         ),
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.LOCAL_CLOUD,
             badge = tr("oobe_feat_library_badge", "融合曲库"),
-            title = tr("oobe_feat_library_title", "全部平台，一起听"),
+            title = tr("oobe_feat_library_title", "收藏，一处听"),
             description = tr(
                 "oobe_feat_library_desc",
-                "从首页右上角切换或组合六个平台。「我的喜欢」可查看合并、仅本机或仅云端的歌曲。在设置 → 云端开启本机优化，不改变每日推荐。",
+                "在「我的喜欢」查看本机和已连接平台的收藏。",
             ),
             accent = if (isDark) Color(0xFFC49A6C) else Color(0xFFB08454),
         ),
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.LIQUID_GLASS_UI,
             badge = tr("oobe_feat_ui_badge", "个性外观"),
-            title = tr("oobe_feat_ui_title", "多风格界面与液态玻璃"),
+            title = tr("oobe_feat_ui_title", "换上你的风格"),
             description = tr(
                 "oobe_feat_ui_desc",
-                "点击首页头像自定义背景。想排除通话录音？在本地页右上角选择「扫描与排除目录」。",
+                "在「外观」换背景、选字体，定制开场动画。",
             ),
             accent = if (isDark) Color(0xFF6B9FA6) else Color(0xFF52878E),
         ),
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.WIDGETS_REAR,
             badge = tr("oobe_feat_widget_badge", "多端触达"),
-            title = tr("oobe_feat_widget_title", "背屏协同与桌面小部件"),
+            title = tr("oobe_feat_widget_title", "随手切歌"),
             description = tr(
                 "oobe_feat_widget_desc",
-                "提供多尺寸桌面灵动小组件，并适配背屏沉浸播放控制，息屏或桌面均可随手切歌。",
+                "把播放控件放上桌面，支持的设备还可用背屏控制。",
             ),
             accent = if (isDark) Color(0xFF959DA8) else Color(0xFF6B727D),
         ),
         OobeFeatureItem(
             artwork = OobeFeatureArtwork.TAG_LYRIC_SHARE,
             badge = tr("oobe_feat_share_badge", "精雕细节"),
-            title = tr("oobe_feat_share_title", "歌词分享卡片与标签编辑"),
+            title = tr("oobe_feat_share_title", "留住喜欢的词句"),
             description = tr(
                 "oobe_feat_share_desc",
-                "可分享歌词卡片。在「设置 → 本地」开启补全，选择平台，授权后补写空白标签与缺失封面，再核对疑似项；待核对项保存在本机，可撤回最近一批。请先备份音乐。",
+                "分享歌词卡片，或为本地歌曲补全歌词和标签。",
             ),
             accent = if (isDark) Color(0xFFA8839D) else Color(0xFF8F6B84),
         ),
@@ -977,7 +971,7 @@ private fun OobeFeaturesPage(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                tr("oobe_features_subtitle", "为高解析度聆听体验精心打磨"),
+                tr("oobe_features_subtitle", "从一首歌开始，发现更多玩法"),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 26.dp),
                 textAlign = TextAlign.Center,
                 style = MiuixTheme.textStyles.body2,

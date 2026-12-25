@@ -71,6 +71,7 @@ object CloudHttpClient {
     /** Shared client for NetEase / QQ JSON endpoints (preserves followRedirects = false). */
     val api: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .addInterceptor(CatalogueCalls)
             .connectionPool(pool)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)

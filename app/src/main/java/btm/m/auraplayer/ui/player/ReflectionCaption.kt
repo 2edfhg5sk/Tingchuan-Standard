@@ -110,6 +110,20 @@ internal class FloorPainter(private val spec: LyricThemeSpec, private val dark: 
         glint.alpha = 108
         beam(c,mid,y,w*.54f,em*.09f)
         when (effect) {
+            LyricPvEffect.LYRIC_TRACE -> {
+                edge.color=accent
+                c.drawLine(x,y,x+w,y,edge)
+                beam(c,x+w*.64f,y,em*.24f,em*.19f)
+                c.drawCircle(x+w*.64f,y,em*.084f,edge)
+            }
+            LyricPvEffect.RIVER_SEAL, LyricPvEffect.GROOVE, LyricPvEffect.STATION,
+            LyricPvEffect.PLANKTON, LyricPvEffect.SOLAR_LIMB -> {
+                val mark=c.save()
+                c.translate(mid,y)
+                c.scale(em*.021f,em*.021f)
+                btm.m.auraplayer.lyrics.drawLineMotif(c,effect,edge,second,.74f,1f)
+                c.restoreToCount(mark)
+            }
             LyricPvEffect.PRISM_SLASH -> for (i in -1..1) {
                 val u = mid + i*em*.23f
                 edge.color = if (i==0) accent else second

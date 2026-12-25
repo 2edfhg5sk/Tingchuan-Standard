@@ -11,7 +11,7 @@ import btm.m.auraplayer.data.*
 import kotlinx.coroutines.*
 
 /** Do not consume account radio cursors (or refresh the displayed directory) to build a local row. */
-private suspend fun AuraViewModel.candidatesFor(id: String, seeds: List<Song>, round: Int): List<Song> = when (id) {
+internal suspend fun AuraViewModel.candidatesFor(id: String, seeds: List<Song>, round: Int): List<Song> = when (id) {
     "local" -> songs.drop(60).take(150)
     "netease" -> {
         val seed = seeds.getOrNull(round % seeds.size.coerceAtLeast(1))
@@ -22,6 +22,7 @@ private suspend fun AuraViewModel.candidatesFor(id: String, seeds: List<Song>, r
     }
     "qq" -> loadQqRecommendedSingles(round + 1, emptySet())
     KG -> app.concept.newSongs(round + 1)
+    KG_APP -> app.concept.newSongs(round + 1).map { it.forKugou(KG_APP) }
     KW, BD -> extraDiscovery(this, id, round + 1)
     QS -> withContext(Dispatchers.IO) {
         val picks = seeds.filter { it.uri.isNotBlank() }.distinctBy { it.artist }.take(100)
@@ -62,7 +63,10 @@ internal fun LocalEditionSection(
     val marks = model.interests.marks
     var appliedMarks by remember(state) { mutableStateOf(marks) }
     var publishedRound by remember(state) { mutableIntStateOf(-1) }
-    val visible = remember(state.tracks, excluded) { HomeSingles.available(listOf(state.tracks), excluded).single() }
+    // Publish the replacement and its exclusions together. While it is being ranked keep the
+    // displayed songs mounted, even if the provider has already updated its own recommendations.
+    val visible=state.tracks
+    val surviving=remember(visible,excluded) { HomeSingles.available(listOf(visible),excluded).single() }
     LaunchedEffect(state, state.refresh, shown, reserve, marks) {
         state.loading = true
         try {
@@ -94,16 +98,19 @@ internal fun LocalEditionSection(
                 val selected = HomeSingles.localEdition(pools, taste, round, recent, saved, excluded, previous)
                 orderEdition(selected, marks, shown)
             }
-            state.tracks = if (!newRound && marks == appliedMarks && visible.isNotEmpty())
-                (visible + HomeSingles.available(listOf(ranked), visible).single()).take(25) else ranked
+            ensureActive()
+            val next=if (!newRound && marks == appliedMarks && surviving.isNotEmpty())
+                (surviving + HomeSingles.available(listOf(ranked),surviving).single()).take(25) else ranked
+            if(next.isNotEmpty() || marks!=appliedMarks)state.tracks=next
             appliedMarks = marks
             publishedRound = round
         } finally { state.loading = false }
     }
     if (visible.isNotEmpty()) Box(Modifier.padding(top = 16.dp)) {
-        CloudSinglesSection(model, state, displayTracks = visible, personalize = false, horizontalPadding = inset,
-            sectionTitle = if (combined) "本机推荐 · 跨平台" else "本机推荐", showSources = combined,
-            onRefresh = { if (!state.loading) state.refresh++ }, autoRefresh = true)
+        CloudSinglesSection(model, state,
+            source = model.singlesSource(ids, state.refresh, combined, localEdition = true, seeds = shown, reserve = reserve),
+            displayTracks = visible, personalize = false, horizontalPadding = inset,
+            sectionTitle = if (combined) "本机推荐 · 跨平台" else "本机推荐", showSources = combined)
     }
 }
 
@@ -138,20 +145,25 @@ internal fun homeFeed(model: AuraViewModel, raw: CloudPlaylistContent): CloudPla
 
 /** Publish an immutable order. Page appends can never move the currently visible prefix. */
 @Composable
-internal fun homeOrder(model: AuraViewModel, input: List<Song>): List<Song> {
+internal fun homeOrder(model: AuraViewModel, input: List<Song>, retainBatch:Boolean=false): List<Song> {
     val settings = model.settings.value
     if (!settings.localTaste || !settings.localReorder || input.size < 2) return input
     val marks = model.interests.marks
-    var source by remember(marks) { mutableStateOf(emptyList<Song>()) }
-    var order by remember(marks) { mutableStateOf(emptyList<Song>()) }
+    var source by remember { mutableStateOf(emptyList<Song>()) }
+    var order by remember { mutableStateOf(emptyList<Song>()) }
+    var rankedMarks by remember { mutableStateOf(marks) }
     LaunchedEffect(input, marks) {
-        val prior = if (source.isNotEmpty() && input.size >= source.size && input.take(source.size) == source) order else emptyList()
+        val prior = if (rankedMarks==marks && source.isNotEmpty() && input.size >= source.size && input.take(source.size) == source) order else emptyList()
         val taste = model.tasteForBatch(true) ?: return@LaunchedEffect
         val ranked = withContext(Dispatchers.Default) { orderEdition(taste.rank(input.drop(prior.size)), marks) }
+        ensureActive()
+        rankedMarks=marks
         order = prior + ranked
         source = input
     }
     return when {
+        retainBatch && order.isNotEmpty() -> order
+        rankedMarks!=marks -> emptyList()
         source == input -> order
         source.isNotEmpty() && source.size < input.size && input.take(source.size) == source -> order
         else -> emptyList()

@@ -43,6 +43,7 @@ internal object WorkshopClient {
         }
     }
     private val http: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(CatalogueCalls)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(18, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -92,10 +93,14 @@ internal object WorkshopClient {
         throw lastError ?: IllegalStateException("Unable to fetch workshop registry")
     }
 
-    suspend fun fetchPluginManifest(repo: WorkshopRepoSource, activeRegistryUrl: String, manifestPath: String): String =
+    suspend fun fetchPluginManifest(repo: WorkshopRepoSource, activeRegistryUrl: String, manifestPath: String): ByteArray =
         withContext(Dispatchers.IO) {
+            fun download(url:String)=http.newCall(Request.Builder().url(url).build()).execute().use { response->
+                check(response.isSuccessful){"HTTP "+response.code}
+                WorkshopBundle.read(requireNotNull(response.body).byteStream())
+            }
             if (manifestPath.startsWith("https://", ignoreCase = true) || manifestPath.startsWith("http://", ignoreCase = true)) {
-                return@withContext httpGet(manifestPath)
+                return@withContext download(manifestPath)
             }
             val baseUrls = listOf(activeRegistryUrl, repo.url, repo.fallbackUrl)
                 .map { it.trim() }
@@ -104,7 +109,7 @@ internal object WorkshopClient {
                 .map { resolveRelativeUrl(it, manifestPath) }
             var lastError: Throwable? = null
             for (url in baseUrls) {
-                val attempt = runCatching { httpGet(url) }
+                val attempt = runCatching { download(url) }
                 if (attempt.isSuccess) return@withContext attempt.getOrThrow()
                 lastError = attempt.exceptionOrNull()
             }
@@ -117,11 +122,12 @@ internal object WorkshopClient {
     ): WorkshopHomeContent = withContext(Dispatchers.IO) {
         val baseUrl = creds.baseUrl.trim().ifBlank { source.defaultBaseUrl }.trimEnd('/')
         when (source.protocol) {
+            WorkshopSourceProtocol.KUGOU_BUILTIN -> error("请从听川酷狗曲库访问")
             WorkshopSourceProtocol.QISHUI_BUILTIN -> {
                 if (baseUrl.isNotBlank()) {
                     return@withContext fetchBridgeHomeContent(source, baseUrl, creds)
                 }
-                val songs=CatalogClient.sodaDirectory("").take(24).map { it.asSodaResult() }
+                val songs=CatalogClient.sodaDirectory("playlist:"+CatalogClient.FEATURED).map { it.asSodaResult() }
                 WorkshopHomeContent(playlists=listOf(WorkshopPlaylistResult("public", "汽水精选歌单", "公开歌单",
                     songs.firstOrNull()?.artworkUrl.orEmpty(), songs)))
             }
@@ -188,6 +194,7 @@ internal object WorkshopClient {
     ): List<WorkshopFeedSection> = withContext(Dispatchers.IO) {
         val baseUrl = creds.baseUrl.trim().ifBlank { source.defaultBaseUrl }.trimEnd('/')
         when (source.protocol) {
+            WorkshopSourceProtocol.KUGOU_BUILTIN -> error("请从听川酷狗曲库访问")
             WorkshopSourceProtocol.QISHUI_BUILTIN -> {
                 if (baseUrl.startsWith("http://", ignoreCase = true) || baseUrl.startsWith("https://", ignoreCase = true)) {
                     val sections = ArrayList<WorkshopFeedSection>()
@@ -207,7 +214,7 @@ internal object WorkshopClient {
                     }
                     if (sections.isNotEmpty()) return@withContext sections
                 }
-                val songs=CatalogClient.sodaDirectory("").take(12).map { it.asSodaResult() }
+                val songs=CatalogClient.sodaDirectory("playlist:"+CatalogClient.FEATURED).map { it.asSodaResult() }
                 listOf(WorkshopFeedSection("public","汽水精选歌单",songs))
             }
             WorkshopSourceProtocol.SUBSONIC -> {
@@ -348,6 +355,7 @@ internal object WorkshopClient {
                 WorkshopSearchPage(page, (offset + searchPageSize).takeIf { page.size >= searchPageSize })
             }
             WorkshopSourceProtocol.WEBDAV -> WorkshopSearchPage(browseWebDav(source, baseUrl, creds, query))
+            WorkshopSourceProtocol.KUGOU_BUILTIN -> error("请从听川酷狗曲库搜索")
             WorkshopSourceProtocol.HTTP_JSON -> searchBridge(source, baseUrl, creds, query, offset)
             WorkshopSourceProtocol.QISHUI_BUILTIN -> if (hasServer) searchBridge(source, baseUrl, creds, query, offset)
                 else WorkshopSearchPage(searchQishuiBuiltin(query))
@@ -448,7 +456,8 @@ internal object WorkshopClient {
         val q=rawQuery.trim().take(512)
         val songId=Recording.sodaId(q) ?: q.takeIf { it.matches(Regex("[0-9]{10,22}")) }
         if (songId!=null) return listOfNotNull(CatalogClient.sodaById(songId)?.asSodaResult())
-        return CatalogClient.sodaDirectory(q).take(30).map { it.asSodaResult() }
+        val online = runCatching { accountSearch(q,"") }.getOrDefault(emptyList())
+        return online.ifEmpty { CatalogClient.sodaDirectory(q) }.take(30).map { it.asSodaResult() }
     }
 
     internal fun accountSearch(query: String, cookie: String): List<Song> = qishuiEntities(query, cookie).mapNotNull(CatalogClient::sodaSong)
@@ -459,21 +468,34 @@ internal object WorkshopClient {
         val body = httpGet(
             url,
             mapOf(
-                "Cookie" to cookie.trim(),
                 "Referer" to "https://music.douyin.com/",
                 "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            ),
+            ) + if(cookie.isBlank()) emptyMap() else mapOf("Cookie" to cookie.trim()),
         )
-        val groups = JSONObject(body).optJSONArray("result_groups") ?: return emptyList()
-        return buildList {
-            for (g in 0 until groups.length()) {
-                val rows = groups.optJSONObject(g)?.optJSONArray("data") ?: continue
-                for (i in 0 until rows.length()) {
-                    val track = rows.optJSONObject(i)?.optJSONObject("entity")?.optJSONObject("track") ?: continue
-                    add(track)
+        if (body.isBlank()) {
+            MusicSourceLog.resolve("qishui search emptyBody guest="+cookie.isBlank())
+            return emptyList()
+        }
+        return searchTracks(JSONObject(body))
+    }
+
+    internal fun searchTracks(root:JSONObject):List<JSONObject> {
+        if(root.optInt("status_code",0)!=0)return emptyList()
+        val result = mutableListOf<JSONObject>()
+        fun visit(value:Any?,depth:Int) {
+            if (depth>10 || result.size>=200) return
+            when(value) {
+                is JSONArray -> for(i in 0 until minOf(value.length(),200)) visit(value.opt(i),depth+1)
+                is JSONObject -> {
+                    val nested=listOf("entity","track","trackInfo","track_info","result_groups","resultGroups","data","tracks","items","list","results","track_list")
+                        .mapNotNull { key -> value.opt(key)?.takeIf { it is JSONObject || it is JSONArray } }
+                    if (nested.isNotEmpty()) nested.forEach { visit(it,depth+1) }
+                    else if (value.has("track_id") || value.has("trackId") || value.has("artists") || value.has("duration")) result.add(value)
                 }
             }
         }
+        visit(root,0)
+        return result
     }
 
     // The workshop v1 adapter discarded valid tracks when seo_track lacked an audio URL.

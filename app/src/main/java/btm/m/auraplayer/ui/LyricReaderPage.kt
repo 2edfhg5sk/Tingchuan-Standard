@@ -332,18 +332,19 @@ private fun LyricReaderLine(
             .padding(horizontal = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        val lyricStyle = androidx.compose.ui.text.TextStyle(fontFamily = LocalLyricFace.current?.let { androidx.compose.ui.text.font.FontFamily(it) } ?: androidx.compose.ui.text.font.FontFamily.Default)
         Text(
-            line.text,
+            line.text, style=lyricStyle,
             fontSize = (19 * fontScale).sp,
             lineHeight = (27 * fontScale).sp,
             fontWeight = FontWeight.Medium,
             color = solidInk ?: colors.onSurface,
         )
         if (pronunciation && !line.roma.isNullOrBlank()) {
-            Text(line.roma, fontSize = (14 * fontScale).sp, lineHeight = (20 * fontScale).sp, color = solidInk ?: colors.primary)
+            Text(line.roma, style=lyricStyle, fontSize = (14 * fontScale).sp, lineHeight = (20 * fontScale).sp, color = solidInk ?: colors.primary)
         }
         if (translation && !line.translation.isNullOrBlank()) {
-            Text(line.translation, fontSize = (15 * fontScale).sp, lineHeight = (21 * fontScale).sp, color = solidInk ?: colors.onSurfaceVariantSummary)
+            Text(line.translation, style=lyricStyle, fontSize = (15 * fontScale).sp, lineHeight = (21 * fontScale).sp, color = solidInk ?: colors.onSurfaceVariantSummary)
         }
     }
 }

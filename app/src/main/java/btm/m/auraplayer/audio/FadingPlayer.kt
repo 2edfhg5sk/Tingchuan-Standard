@@ -2,6 +2,7 @@ package btm.m.auraplayer.audio
 
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
+import btm.m.auraplayer.playback.replayIndex
 import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.*
 
@@ -17,7 +18,7 @@ internal inline fun previousCommand(native: Boolean, hasPrevious: Boolean,
 class FadingPlayer(private val delegate: Player, private val store: EffectsStore, private val scope: CoroutineScope) : ForwardingPlayer(delegate) {
     private var ramp: Job? = null
     private var requested = delegate.playWhenReady
-    val isPlayRequested: Boolean get() = requested
+    val isPlayRequested: Boolean get() = requested && delegate.playbackState != Player.STATE_ENDED
     private var userVolume = delegate.volume
     private var fadingOut = false
     init {
@@ -36,6 +37,9 @@ class FadingPlayer(private val delegate: Player, private val store: EffectsStore
     override fun setVolume(volume: Float) { userVolume = volume.coerceIn(0f, 1f); if (ramp?.isActive != true) delegate.volume = userVolume }
     override fun getVolume(): Float = userVolume
     override fun setPlayWhenReady(playWhenReady: Boolean) {
+        if (playWhenReady && delegate.playbackState == Player.STATE_ENDED && delegate.mediaItemCount > 0) {
+            delegate.seekTo(delegate.replayIndex(), 0L)
+        }
         if (playWhenReady && delegate.playbackState == Player.STATE_IDLE && delegate.mediaItemCount > 0) {
             delegate.prepare()
         }

@@ -1,9 +1,8 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.sing
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
-import ai.onnxruntime.OrtSession
-import ai.onnxruntime.OrtSession.RunOptions
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
@@ -13,8 +12,6 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import btm.m.auraplayer.AuraApplication
-import btm.m.auraplayer.playback.PlaybackAudioCache
-import btm.m.auraplayer.playback.PlaybackPreferences
 import btm.m.auraplayer.spatialcover.SpatialModelStore
 import btm.m.auraplayer.spatialcover.SpatialRuntimeLoader
 import kotlinx.coroutines.CancellationException
@@ -22,8 +19,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -31,20 +26,12 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.util.concurrent.TimeUnit
 
 object AuraSingSeparator {
     private const val TAG = "AuraSingSeparator"
     private const val DECODER_TIMEOUT_US = 2_000L
     private const val ENCODING_PCM_24BIT_PACKED = 21
     private const val ENCODING_PCM_32BIT = 22
-
-    private val httpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .build()
-    }
 
     suspend fun separateTrack(
         app: AuraApplication,
@@ -67,6 +54,10 @@ object AuraSingSeparator {
         }
 
         val workDir = app.cacheDir.resolve("aura_sing_tmp").apply { mkdirs() }
+        // The engine serializes all jobs. Only remove our own abandoned intermediate files.
+        workDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name.matches(Regex("(decoded_44k_[0-9]+[.]f32|(inst|vocals)_[0-9]+[.]pcm|sing_src_[0-9]+[.]audio)"))) file.delete()
+        }
         var tempAudioFile: File? = null
         val decodedStereoFile = File.createTempFile("decoded_44k_", ".f32", workDir)
         val vocalsTemp = File.createTempFile("vocals_", ".pcm", workDir)
@@ -102,48 +93,42 @@ object AuraSingSeparator {
                 useXnnpack = hwAccel,
                 qnnCacheSubdir = "aura_sing_qnn_cache",
             )
-            onBackendSelected(sessionHandle.backendLabel)
-            Log.i(TAG, "Separating \"$title\" using ${model.id} on backend=${sessionHandle.backendLabel}")
-            val session = sessionHandle.session
-            val runOptions = sessionHandle.runOptions
             val inferStartMs = SystemClock.elapsedRealtime()
-
-            val vocalsWriteBuf = Pcm16BufferedFileWriter(vocalsTemp)
-            val instWriteBuf = Pcm16BufferedFileWriter(instTemp)
-
-            try {
-                val env = OrtEnvironment.getEnvironment()
-                when (model.arch) {
-                    AuraSingArch.MDX_NET -> separateWithMdxNet(
-                        env = env,
-                        session = session,
-                        runOptions = runOptions,
-                        model = model,
-                        decodedStereoFile = decodedStereoFile,
-                        totalFrames = totalFrames,
-                        vocalsWriteBuf = vocalsWriteBuf,
-                        instWriteBuf = instWriteBuf,
-                        onProgress = onProgress,
-                    )
-                    AuraSingArch.HTDEMUCS -> separateWithHtDemucs(
-                        env = env,
-                        session = session,
-                        runOptions = runOptions,
-                        decodedStereoFile = decodedStereoFile,
-                        totalFrames = totalFrames,
-                        vocalsWriteBuf = vocalsWriteBuf,
-                        instWriteBuf = instWriteBuf,
-                        onProgress = onProgress,
-                    )
+            sessionHandle.use {
+                currentCoroutineContext().ensureActive()
+                onBackendSelected(sessionHandle.backendLabel)
+                Log.i(TAG, "Separating using ${model.id} on backend=${sessionHandle.backendLabel}")
+                sessionHandle.reportBackend = onBackendSelected
+                Pcm16BufferedFileWriter(vocalsTemp).use { vocalsWriteBuf ->
+                    Pcm16BufferedFileWriter(instTemp).use { instWriteBuf ->
+                        val env = OrtEnvironment.getEnvironment()
+                        when (model.arch) {
+                            AuraSingArch.MDX_NET -> separateWithMdxNet(
+                                env = env,
+                                handle = sessionHandle,
+                                model = model,
+                                decodedStereoFile = decodedStereoFile,
+                                totalFrames = totalFrames,
+                                vocalsWriteBuf = vocalsWriteBuf,
+                                instWriteBuf = instWriteBuf,
+                                onProgress = onProgress,
+                            )
+                            AuraSingArch.HTDEMUCS -> separateWithHtDemucs(
+                                env = env,
+                                handle = sessionHandle,
+                                decodedStereoFile = decodedStereoFile,
+                                totalFrames = totalFrames,
+                                vocalsWriteBuf = vocalsWriteBuf,
+                                instWriteBuf = instWriteBuf,
+                                onProgress = onProgress,
+                            )
+                        }
+                    }
                 }
-            } finally {
-                vocalsWriteBuf.close()
-                instWriteBuf.close()
-                sessionHandle.close()
             }
             Log.i(
                 TAG,
-                "Finished separating \"$title\" (${model.id}) on ${sessionHandle.backendLabel} in ${SystemClock.elapsedRealtime() - inferStartMs}ms",
+                "Finished separating (${model.id}) on ${sessionHandle.backendLabel} in ${SystemClock.elapsedRealtime() - inferStartMs}ms",
             )
 
             currentCoroutineContext().ensureActive()
@@ -170,7 +155,7 @@ object AuraSingSeparator {
         } catch (t: Throwable) {
             vocalsTemp.delete()
             instTemp.delete()
-            Log.e(TAG, "Stem separation failed for $title (${model.id})", t)
+            Log.e(TAG, "Stem separation failed " + model.id + " " + btm.m.auraplayer.data.DiagnosticPrivacy.scrub(t.stackTraceToString()))
             throw t
         } finally {
             decodedStereoFile.delete()
@@ -180,8 +165,7 @@ object AuraSingSeparator {
 
     private suspend fun separateWithMdxNet(
         env: OrtEnvironment,
-        session: OrtSession,
-        runOptions: RunOptions?,
+        handle: AuraSingQualcommNpu.AcceleratedSessionHandle,
         model: AuraSingModel,
         decodedStereoFile: File,
         totalFrames: Int,
@@ -208,7 +192,7 @@ object AuraSingSeparator {
         val inputShape = longArrayOf(1L, 4L, model.dimF.toLong(), model.dimT.toLong())
         val outputScratch = FloatArray(tensorSize)
         val byteScratch = ByteArray(chunkSize * 8)
-        val inputName = session.inputNames.firstOrNull() ?: "input"
+        val inputName = handle.session.inputNames.firstOrNull() ?: "input"
         val comp = model.compensate
         val vocalsIsPrimary = model.primaryStem == AuraSingPrimaryStem.VOCALS
 
@@ -234,11 +218,7 @@ object AuraSingSeparator {
                 inputBuffer.rewind()
 
                 OnnxTensor.createTensor(env, inputBuffer, inputShape).use { tensor ->
-                    val results = if (runOptions != null) {
-                        session.run(mapOf(inputName to tensor), runOptions)
-                    } else {
-                        session.run(mapOf(inputName to tensor))
-                    }
+                    val results = handle.infer(inputName, tensor)
                     results.use { r ->
                         val outTensor = r[0] as OnnxTensor
                         val outBuf = outTensor.floatBuffer
@@ -278,8 +258,7 @@ object AuraSingSeparator {
 
     private suspend fun separateWithHtDemucs(
         env: OrtEnvironment,
-        session: OrtSession,
-        runOptions: RunOptions?,
+        handle: AuraSingQualcommNpu.AcceleratedSessionHandle,
         decodedStereoFile: File,
         totalFrames: Int,
         vocalsWriteBuf: Pcm16BufferedFileWriter,
@@ -300,7 +279,7 @@ object AuraSingSeparator {
         )
         val chunkBytesScratch = ByteArray(seg * 8)
         val flatOutputScratch = FloatArray(4 * 2 * seg)
-        val inputName = session.inputNames.firstOrNull() ?: "mix"
+        val inputName = handle.session.inputNames.firstOrNull() ?: "mix"
 
         RandomAccessFile(decodedStereoFile, "r").use { raf ->
             for (chunkIndex in offsets.indices) {
@@ -318,11 +297,7 @@ object AuraSingSeparator {
                 )
 
                 OnnxTensor.createTensor(env, inputBuffer, inputShape).use { tensor ->
-                    val results = if (runOptions != null) {
-                        session.run(mapOf(inputName to tensor), runOptions)
-                    } else {
-                        session.run(mapOf(inputName to tensor))
-                    }
+                    val results = handle.infer(inputName, tensor)
                     results.use { r ->
                         val outTensor = r[0] as OnnxTensor
                         val outBuf = outTensor.floatBuffer
@@ -480,47 +455,40 @@ object AuraSingSeparator {
         }
     }
 
-    private fun resolvePlayableSource(
+    private suspend fun resolvePlayableSource(
         app: AuraApplication,
         uriString: String,
         workDir: File,
         onTempCreated: (File) -> Unit,
     ): Uri {
-        val parsed = Uri.parse(uriString)
-        if (parsed.scheme == "aura" && parsed.host == "netease") {
-            val id = parsed.lastPathSegment?.toLongOrNull() ?: error("无效的歌曲 ID")
-            val qualityName = parsed.getQueryParameter("quality") ?: PlaybackPreferences(app).quality.level
-            val tmp = File.createTempFile("sing_src_", ".audio", workDir)
-            onTempCreated(tmp)
-            if (PlaybackAudioCache.copyIfFullyCached(app, PlaybackAudioCache.key(app, id, qualityName), tmp)) {
-                return Uri.fromFile(tmp)
-            }
-            val resolvedUrl = app.api.resolveBlocking(id, qualityName)
-            if (resolvedUrl.isBlank()) error("无法获取歌曲播放地址")
-            val request = Request.Builder()
-                .url(resolvedUrl)
-                .header("Referer", "https://music.163.com/")
-                .build()
-            httpClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) error("音频下载失败 (HTTP ${resp.code})")
-                val body = resp.body ?: error("音频响应为空")
-                body.byteStream().use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            output.write(buf, 0, n)
-                        }
-                    }
+        val uri = Uri.parse(uriString)
+        if (uri.scheme !in setOf("aura", "scriptmedia")) return uri
+        if (app.settings.value.cloudDisabled && uri.scheme == "aura" && uri.host != "workshop")
+            error("云端音乐已关闭")
+        val source = btm.m.auraplayer.playback.PlaybackService.activeInstance?.newSeparationSource()
+            ?: error("请先在播放器打开这首歌")
+        val tmp = File.createTempFile("sing_src_", ".audio", workDir)
+        onTempCreated(tmp)
+        try {
+            val expected = source.open(androidx.media3.datasource.DataSpec.Builder().setUri(uri).build())
+            val buffer = ByteArray(65536)
+            tmp.outputStream().buffered().use { output ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val size = source.read(buffer, 0, buffer.size)
+                    if (size < 0) break
+                    if (size == 0) error("未读取到音频数据")
+                    output.write(buffer, 0, size)
                 }
             }
+            if (tmp.length() == 0L || (expected > 0 && tmp.length() < expected)) error("音频数据不完整，请重试")
             return Uri.fromFile(tmp)
+        } finally {
+            runCatching { source.close() }
         }
-        return parsed
     }
 
-    private fun decodeAudioToStereo44100File(
+    private suspend fun decodeAudioToStereo44100File(
         context: Context,
         uri: Uri,
         outFile: File,
@@ -559,10 +527,9 @@ object AuraSingSeparator {
             } else AudioFormat.ENCODING_PCM_16BIT
             var resampler = AuraSingMath.StereoResampler44100(sampleRate, channels)
 
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(trackFormat, null, null, 0)
-                start()
-            }
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(trackFormat, null, null, 0)
+            codec.start()
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
@@ -570,10 +537,14 @@ object AuraSingSeparator {
             var shortScratch = ShortArray(8192)
             var lastProgressMs = 0L
 
+            var lastMovement = SystemClock.elapsedRealtime()
             while (!outputDone) {
+                currentCoroutineContext().ensureActive()
+                check(SystemClock.elapsedRealtime() - lastMovement < 15_000L) { "音频解码超时，请重试" }
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(DECODER_TIMEOUT_US)
                     if (inIdx >= 0) {
+                        lastMovement = SystemClock.elapsedRealtime()
                         val inBuf = codec.getInputBuffer(inIdx)!!
                         val sampleSize = extractor.readSampleData(inBuf, 0)
                         if (sampleSize < 0) {
@@ -586,6 +557,7 @@ object AuraSingSeparator {
                     }
                 }
                 val outIdx = codec.dequeueOutputBuffer(info, DECODER_TIMEOUT_US)
+                if (outIdx >= 0) lastMovement = SystemClock.elapsedRealtime()
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val newFmt = codec.outputFormat

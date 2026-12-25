@@ -150,6 +150,10 @@ private fun snapHalf(value: Float): Float = (value * 2f).roundToInt() / 2f
  * so geometry, smoothness, direction, and glow remain pixel-identical across modes.
  */
 internal class CutoutRingDrawer {
+    private val rotation=android.graphics.Matrix()
+    private var sweep:android.graphics.SweepGradient?=null
+    private var sweepKey=""
+
     private val fullPath = Path()
     private val progressPath = Path()
     private val pathMeasure = PathMeasure()
@@ -222,6 +226,24 @@ internal class CutoutRingDrawer {
         progressPaint.strokeWidth = strokePx
         progressPaint.strokeCap = cap
         progressPaint.color = (arcAlpha shl 24) or rgb
+        val style=config.colorMode.ordinal
+        if(style>=3){
+            val x=left+width/2f
+            val y=top+height/2f
+            val key="$style/$x/$y"
+            if(key!=sweepKey){
+                sweepKey=key
+                val stops=when(style){
+                    3->longArrayOf(0xff48f0cd,0xff327dff,0xffe771ff,0xff48f0cd)
+                    4->longArrayOf(0xff326adc,0xff345aa6,0xff48bfff,0xffffffff,0xff326adc)
+                    else->longArrayOf(0xffff7060,0xffffcb60,0xfffa4c87,0xff9d57eb,0xffff7060)
+                }
+                sweep=android.graphics.SweepGradient(x,y,stops.map{it.toInt()}.toIntArray(),null)
+            }
+            rotation.setRotate((android.os.SystemClock.uptimeMillis()%3600L)/10f,x,y)
+            sweep?.setLocalMatrix(rotation)
+            progressPaint.shader=sweep
+        }else progressPaint.shader=null
 
         val targetPath: Path = if (clampedProgress >= 0.999f) {
             fullPath

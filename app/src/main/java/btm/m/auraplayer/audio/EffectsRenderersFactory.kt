@@ -44,6 +44,7 @@ class EffectsRenderersFactory(
             trackGeneration = { store.trackGeneration },
             onSmartConfig = { store.liveSmartConfig = it },
             antiClipping = { store.antiClippingEnabled },
+            referenceKey = { store.activeReferenceKey },
         ) { store.realtimeConfig }
     }
 }

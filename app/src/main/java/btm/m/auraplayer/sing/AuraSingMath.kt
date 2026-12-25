@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.sing
 
 import androidx.media3.common.C

@@ -7,7 +7,7 @@ import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
 
-internal data class AccountList(val id:String, val name:String, val own:Boolean, val count:Int?, val liked:Boolean=false, val cover:String="") {
+internal data class AccountList(val id:String, val name:String, val own:Boolean, val count:Int?, val liked:Boolean=false, val cover:String="", val douyinFavorites:Boolean=false) {
     val key get() = "$own:$id"
 }
 internal data class MemberProfile(val id:String, val name:String, val lists:List<AccountList>?, val more:Boolean=false, val member:Boolean?=null, val avatar:String="", val expires:String="")
@@ -116,7 +116,7 @@ internal object AccountWire {
         }
         AccountList(id,r.text("name","title").ifBlank { "汽水歌单" },own,
             r.text("count","track_count","song_count","count_tracks").toIntOrNull()?.takeIf { it>=0 },
-            liked, with(CatalogClient){r.art()})
+            liked && rawType!="4", with(CatalogClient){r.art()}, douyinFavorites=rawType=="4")
     }.distinctBy { it.key }
     fun kugouLists(rows:JSONArray):List<AccountList> = (0 until rows.length()).mapNotNull { index ->
         val r = rows.optJSONObject(index) ?: return@mapNotNull null

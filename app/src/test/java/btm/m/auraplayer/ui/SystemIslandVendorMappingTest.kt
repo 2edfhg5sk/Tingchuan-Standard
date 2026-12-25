@@ -15,6 +15,7 @@ class SystemIslandVendorMappingTest {
         assertEquals(SystemIslandVendor.SAMSUNG, systemIslandVendorFor(FloatingLyricsBrand.SAMSUNG))
         assertEquals(SystemIslandVendor.MEIZU, systemIslandVendorFor(FloatingLyricsBrand.MEIZU))
         assertEquals(SystemIslandVendor.ANDROID, systemIslandVendorFor(FloatingLyricsBrand.GENERIC_ANDROID))
+        assertEquals(SystemIslandVendor.HUAWEI, systemIslandVendorFor(FloatingLyricsBrand.HUAWEI))
     }
 
     @Test

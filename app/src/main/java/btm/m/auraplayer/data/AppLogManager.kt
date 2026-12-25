@@ -57,6 +57,8 @@ data class AppLogEntry(
     val tag: String,
     val message: String,
     val rawLine: String,
+    val diagnosticGroup:String="",
+    val diagnosticSource:String="",
 )
 
 data class CrashLogRecord(
@@ -119,32 +121,28 @@ object AppLogManager {
         "return_to_site","waiting","session_timeout","verifying","network_retry","account_mismatch",
         "session_changed","verified","network_error","invalid_response","verification_error","bridge_response",
         "provider_rejected","invalid_profile","returned","recreating","closed_without_result","saved","save_failed")
-    private fun stamp():String = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date())
     /** Keep authorization records across process restarts and logcat eviction. */
     internal fun initAuthLog(context:Context) {
         authLogFile=context.applicationContext.filesDir.resolve(LOG_ROOT_DIR).resolve("music-auth.log")
     }
-    private fun record(entry:String) {
-        if(musicStages.size>=64) musicStages.removeFirst()
-        musicStages.addLast(entry)
+    @Synchronized internal fun appendAuth(entries:List<String>) {
+        if(entries.isEmpty())return
+        for(entry in entries) {
+            if(musicStages.size>=64) musicStages.removeFirst()
+            musicStages.addLast(entry)
+        }
         val file=authLogFile ?: return
+        val text=entries.joinToString("\n",postfix="\n")
         runCatching {
             file.parentFile?.mkdirs()
-            if (file.length()>512*1024L) file.writeText(entry+"\n") else file.appendText(entry+"\n")
+            if (file.length()>512*1024L) file.writeText(text) else file.appendText(text)
         }
     }
-    @Synchronized internal fun traceMusicStage(stage:String) {
-        if(stage !in allowedStages) return
-        record(stamp()+" kg "+stage)
-        runCatching { AppJournal.activity("AUTH_STAGE", "kg $stage") }
-        runCatching { android.util.Log.i("MusicAuth","kg $stage") }
+    internal fun traceMusicStage(stage:String) {
+        if(stage in allowedStages)AppJournal.activity("AUTH_STAGE","kg $stage")
     }
-    /** Structural diagnostics: field names and counts only, never values. */
-    @Synchronized internal fun traceMusicDetail(detail:String) {
-        record(stamp()+" kg "+detail)
-        runCatching { AppJournal.activity("AUTH_DETAIL", detail) }
-        runCatching { android.util.Log.i("MusicAuth","kg $detail") }
-    }
+    /** Structural diagnostics only. The shared writer scrubs them before persistence. */
+    internal fun traceMusicDetail(detail:String) = AppJournal.activity("AUTH_DETAIL",detail)
     @Synchronized internal fun musicLog():String {
         val stored=authLogFile?.takeIf { it.exists() }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
         return stored?.takeIf { it.isNotBlank() } ?: musicStages.joinToString("\n")
@@ -269,7 +267,7 @@ object AppLogManager {
                     file = file,
                     fileName = file.name,
                     timestampMs = file.lastModified(),
-                    summary = summary,
+                    summary = DiagnosticPrivacy.scrub(summary),
                     sizeBytes = file.length(),
                 )
             }
@@ -277,7 +275,7 @@ object AppLogManager {
     }
 
     suspend fun readCrashReport(record: CrashLogRecord): String = withContext(Dispatchers.IO) {
-        runCatching { record.file.readText(Charsets.UTF_8) }.getOrDefault("")
+        runCatching { DiagnosticPrivacy.scrub(record.file.readText(Charsets.UTF_8)) }.getOrDefault("")
     }
 
     suspend fun deleteCrashReport(record: CrashLogRecord): Boolean = withContext(Dispatchers.IO) {
@@ -303,7 +301,7 @@ object AppLogManager {
         return (live + events).sortedBy { it.timestamp }.mapIndexed { i, row -> row.copy(id = i + 1) }
     }
 
-    suspend fun collectLogcat(maxLines: Int = DEFAULT_MAX_LINES): List<AppLogEntry> = withContext(Dispatchers.IO) {
+    suspend fun collectLogcat(maxLines: Int = DEFAULT_MAX_LINES, includeJournal:Boolean=true, recentOnly:Boolean=false): List<AppLogEntry> = withContext(Dispatchers.IO) {
         val limit = maxLines.coerceIn(100, DEFAULT_MAX_LINES)
         val pid = Process.myPid()
         val lines = try {
@@ -327,11 +325,15 @@ object AppLogManager {
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { emptyList() }
-        mergeLogLines(lines, AppJournal.read(), limit)
+        val events=when {
+            !includeJournal -> emptyList()
+            recentOnly -> AppJournal.breadcrumbs()
+            else -> AppJournal.read()
+        }
+        mergeLogLines(lines,events,limit)
     }
 
     suspend fun clearLogcatBuffer(): Boolean = withContext(Dispatchers.IO) {
-        clearMusicLog()
         val cleared = AppJournal.clear()
         runCatching {
             val process = ProcessBuilder("logcat", "-c").redirectErrorStream(true).start()
@@ -405,12 +407,15 @@ object AppLogManager {
     ): List<AppLogEntry> {
         val trimmedQuery = query.trim()
         val pinned = pinnedTag?.trim()?.takeIf { it.isNotEmpty() }
+        if(minLevel==null && !auraTagsOnly && pinned==null && trimmedQuery.isEmpty())return entries
         return entries.filter { entry ->
             if (minLevel != null && entry.level.priority < minLevel.priority) return@filter false
             if (auraTagsOnly && !isAuraRelatedTag(entry.tag)) return@filter false
             if (pinned != null && !entry.tag.equals(pinned, ignoreCase = true)) return@filter false
             if (trimmedQuery.isNotEmpty()) {
-                val matched = entry.tag.contains(trimmedQuery, ignoreCase = true) ||
+                val matched = entry.diagnosticGroup.contains(trimmedQuery,ignoreCase=true) ||
+                    entry.diagnosticSource.contains(trimmedQuery,ignoreCase=true) ||
+                    entry.tag.contains(trimmedQuery, ignoreCase = true) ||
                     entry.message.contains(trimmedQuery, ignoreCase = true) ||
                     entry.timestamp.contains(trimmedQuery, ignoreCase = true)
                 if (!matched) return@filter false
@@ -421,12 +426,12 @@ object AppLogManager {
 
     fun formatEntriesAsText(entries: List<AppLogEntry>, redact: Boolean): String {
         val raw = entries.joinToString("\n") { it.rawLine }
-        return if (redact) redactSensitiveText(raw) else raw
+        return if (redact) redactSensitiveText(raw) else DiagnosticPrivacy.scrub(raw)
     }
 
     internal fun redactSensitiveText(text: String): String {
         if (text.isEmpty()) return text
-        var out = text
+        var out = DiagnosticPrivacy.scrub(text)
         // Redact Bearer tokens and Authorization headers.
         out = out.replace(Regex("""(?i)(Authorization\s*[:=]\s*Bearer\s+)[^\s,;'"}\]]+"""), "$1[REDACTED]")
         out = out.replace(Regex("""(?i)(Bearer\s+)[A-Za-z0-9._\-]{12,}"""), "$1[REDACTED]")
@@ -438,7 +443,7 @@ object AppLogManager {
         // Redact OpenAI / Anthropic / Gemini style keys.
         out = out.replace(Regex("""\b(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,})\b"""), "[REDACTED_KEY]")
         // Redact email addresses.
-        out = out.replace(Regex("""\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"""), "[REDACTED_EMAIL]")
+        if ('@' in out) out = out.replace(Regex("""(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]++@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"""), "[REDACTED_EMAIL]")
         return out
     }
 
@@ -449,7 +454,7 @@ object AppLogManager {
 
     fun suggestedTxtFileName(now: Date = Date()): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(now)
-        return "听川_Logcat_$stamp.txt"
+        return "听川_诊断日志_$stamp.txt"
     }
 
     suspend fun writeExportZip(
@@ -460,13 +465,14 @@ object AppLogManager {
     ) = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val redact = options.redactSensitive
-        fun maybeRedact(input: String): String = if (redact) redactSensitiveText(input) else input
+        fun maybeRedact(input: String): String = if (redact) redactSensitiveText(input) else DiagnosticPrivacy.scrub(input)
 
         val includedEntries = mutableListOf<String>()
         val now = Date()
         val isoTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(now)
 
         ZipOutputStream(output.buffered()).use { zip ->
+            // Manual full exports run once on Dispatchers.IO. Feedback uses the bounded archive writer.
             zip.setLevel(java.util.zip.Deflater.BEST_COMPRESSION)
             fun addTextEntry(path: String, content: String) {
                 zip.putNextEntry(ZipEntry(path))
@@ -482,7 +488,7 @@ object AppLogManager {
                     exportContext.allLogEntries
                 }
                 val header = buildString {
-                    appendLine("# 听川 Logcat Export")
+                    appendLine("# 听川 诊断日志 / Timeline")
                     appendLine("# Exported: $isoTime")
                     appendLine("# Scope: ${if (options.filteredLogcatOnly) "Filtered" else "Full"} (${targetEntries.size} entries)")
                     appendLine("# Redacted: $redact")
@@ -491,14 +497,24 @@ object AppLogManager {
                 val body = formatEntriesAsText(targetEntries, redact)
                 addTextEntry("logs/app-logcat.txt", header + body + "\n")
                 if(!options.filteredLogcatOnly) {
-                    addTextEntry("logs/app-events.txt", AppJournal.read().joinToString("\n", postfix = "\n"))
+                    val flushed=AppJournal.flushForExport()
+                    val journal=AppJournal.read()
+                    val source=MusicSourceLog.read(2*1024*1024)
+                    addTextEntry("logs/app-events.txt",maybeRedact(journal.joinToString("\n",postfix="\n")))
+                    val diagnosticRows=journal.asReversed().mapNotNull(btm.m.auraplayer.ui.DiagnosticReader::parse)
+                    addTextEntry("logs/诊断日志.txt",maybeRedact(btm.m.auraplayer.ui.DiagnosticReader.render(diagnosticRows)))
+                    addTextEntry("logs/dlna.log", maybeRedact(btm.m.auraplayer.ui.DiagnosticArchive.castingReport(appContext,journal,flushed)))
+                    addTextEntry("logs/lyric-motion.log",maybeRedact(btm.m.auraplayer.ui.player.LyricMotionLog.snapshot().ifBlank { "暂无歌词动画记录" }))
+                    addTextEntry("logs/music-source.log","# 最近至多 2 MiB 的完整音源事件\n"+maybeRedact(source))
+                    addTextEntry("logs/playback-summary.txt",maybeRedact(PlaybackDiagnostics.render(
+                        journal,source,MusicSourceLog.session,AppJournal.stats(),flushed,Process.myPid())))
                     addTextEntry("logs/music-auth.txt", maybeRedact(musicLog()).ifBlank { "无授权阶段记录" } + "\n")
                 }
             }
 
             if (LogExportItem.CRASH_REPORTS in options.items && exportContext.crashRecords.isNotEmpty()) {
                 for (record in exportContext.crashRecords) {
-                    val content = runCatching { record.file.readText(Charsets.UTF_8) }.getOrDefault("")
+                    val content = runCatching { DiagnosticPrivacy.scrub(record.file.readText(Charsets.UTF_8)) }.getOrDefault("")
                     if (content.isNotEmpty()) {
                         addTextEntry("crashes/${record.fileName}", maybeRedact(content))
                     }

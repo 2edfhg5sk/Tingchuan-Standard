@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/personal_icon_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:gravity="center"
+    android:contentDescription="@string/personal_icon_widget_name">
+    <ImageView
+        android:id="@+id/personal_icon_picture"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:scaleType="fitCenter"
+        android:contentDescription="@null"
+        android:src="@mipmap/ic_launcher" />
+    <TextView
+        android:id="@+id/personal_icon_caption"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:gravity="center"
+        android:singleLine="true"
+        android:ellipsize="end"
+        android:includeFontPadding="false"
+        android:textColor="#FFFFFFFF"
+        android:shadowColor="#CC000000"
+        android:shadowDy="1"
+        android:shadowRadius="3"
+        android:textSize="12sp"
+        android:text="@string/personal_icon_default_name" />
+</LinearLayout>

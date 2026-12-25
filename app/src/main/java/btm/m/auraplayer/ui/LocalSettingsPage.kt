@@ -107,19 +107,25 @@ private object LocalProfileImages {
     suspend fun save(context: Context, prefix: String, image: PickedProfileImage): String = withContext(Dispatchers.IO) {
         val dir = directory(context)
         val ext = image.extension.ifBlank { "jpg" }
-        val target = File(dir, "$prefix-${System.currentTimeMillis()}.$ext")
+        val target = File(dir, "$prefix-${java.util.UUID.randomUUID()}.$ext")
         target.writeBytes(image.bytes)
-        dir.listFiles()?.forEach { file ->
-            if (file.name.startsWith("$prefix-") && file.absolutePath != target.absolutePath) {
-                file.delete()
-            }
-        }
+        clearUnreferenced(context,prefix,target)
         Uri.fromFile(target).toString()
     }
 
     suspend fun clear(context: Context, prefix: String) = withContext(Dispatchers.IO) {
+        clearUnreferenced(context,prefix,null)
+    }
+
+    // An independent page may still point to the snapshot it inherited from this page.
+    private fun clearUnreferenced(context:Context,prefix:String,keep:File?) {
+        val settings=(context.applicationContext as? btm.m.auraplayer.AuraApplication)?.settings?.value ?: return
+        val referenced=HomeBannerTarget.entries.mapNotNull { page ->
+            settings.bannerConfig(page).imagePath.takeIf { page.imagePrefix!=prefix && it.isNotBlank() }
+                ?.let { MotionPhotoSupport.resolveLocalFile(it)?.absolutePath }
+        }.toSet()
         directory(context).listFiles()?.forEach { file ->
-            if (file.name.startsWith("$prefix-")) file.delete()
+            if (file!=keep && file.name.startsWith("$prefix-") && file.absolutePath !in referenced) file.delete()
         }
     }
 }
@@ -152,6 +158,21 @@ fun LocalSettingsPage(model: AuraViewModel, padding: PaddingValues, open: (Strin
                     }
                 }
             } }
+        }
+        item(key="local_scan_formats") {
+            Group("本地音乐扫描") {
+                SettingRows("LocalSettingsPage.local_scan_formats") {
+                    field("scan_complex_formats", "扫描复杂音频格式") { rowTitle ->
+                        SwitchPreference(rowTitle,
+                            if (value.scanComplexFormats)
+                                "已开启：额外扫描 AIFF、CAF、DSF、MKA、WMA、WV、APE 等格式，部分文件可能无法解码"
+                            else "默认关闭：只扫描 MP3、FLAC、M4A、AAC、OGG、WAV 等音乐平台常用格式",
+                            value.scanComplexFormats) { enabled ->
+                            model.updateSettings { it.copy(scanComplexFormats = enabled) }
+                        }
+                    }
+                }
+            }
         }
         item(key="resume_progress") {
             Group("播放进度") {
@@ -298,7 +319,7 @@ internal fun HomeBannerSettings(model: AuraViewModel, pageTarget: HomeBannerTarg
     val bannerConfig = settings.bannerConfig(target)
     val followOptions = listOf(null) + HomeBannerTarget.entries.filter { it != target }
     val selectedSource = bannerConfig.followTarget?.takeIf { settings.canFollowBanner(target, it) }
-    GlassDropdownPreference(
+    if(!settings.sharedHomeBanner || selectedSource!=null) GlassDropdownPreference(
         title = tr("local_banner_follow", "跟随首页横幅"),
         items = followOptions.map { source ->
             when (source) {
@@ -307,6 +328,11 @@ internal fun HomeBannerSettings(model: AuraViewModel, pageTarget: HomeBannerTarg
                 HomeBannerTarget.NETEASE -> tr("netease", "网易云音乐")
                 HomeBannerTarget.QQ -> tr("qq_music", "QQ音乐")
                 HomeBannerTarget.KUGOU -> "酷狗概念版"
+                HomeBannerTarget.KUGOU_MUSIC -> "酷狗音乐"
+                HomeBannerTarget.BODIAN -> "波点音乐"
+                HomeBannerTarget.KUWO -> "酷我音乐"
+                HomeBannerTarget.MIXED -> "自由组合"
+                HomeBannerTarget.WORKSHOP -> "工坊音源"
                 HomeBannerTarget.SODA -> "汽水音乐"
             }
         },
@@ -321,14 +347,22 @@ internal fun HomeBannerSettings(model: AuraViewModel, pageTarget: HomeBannerTarg
             } else current
         }
     }
-    if (selectedSource != null) return
+    if (selectedSource != null) {
+        Preference(if(settings.sharedHomeBanner) "复制为共用横幅" else "复制当前横幅并独立设置",
+            "保留图片、样式和动态播放模式，解除跟随。") {
+            model.updateSettings { current ->
+                current.withBannerConfig(target) { current.effectiveBannerConfig(target).copy(followTarget=null) }
+            }
+        }
+        return
+    }
 
     val activeStyle = bannerConfig.style
     val styleConfig = bannerConfig.styleConfig(activeStyle)
     var bannerDialogOpen by remember { mutableStateOf(false) }
     var glassExpanded by rememberSaveable(target) { mutableStateOf(false) }
-    val motionInfo by produceState(MotionPhotoInfo(), bannerConfig.imagePath) {
-        value = MotionPhotoSupport.inspectAsync(bannerConfig.imagePath)
+    val motionInfo by key(bannerConfig.imagePath) {
+        produceState(MotionPhotoInfo()) { value = MotionPhotoSupport.inspectAsync(bannerConfig.imagePath) }
     }
 
     val bannerStyles = LocalBannerStyle.entries
@@ -375,7 +409,7 @@ internal fun HomeBannerSettings(model: AuraViewModel, pageTarget: HomeBannerTarg
                     bannerConfig.imagePath.isNotBlank() && motionInfo.isDynamic ->
                         "${tr("local_image_selected", "已自定义")} · ${tr("local_banner_motion_badge", "动态照片")}"
                     bannerConfig.imagePath.isNotBlank() -> tr("local_image_selected", "已自定义")
-                    else -> tr("local_banner_image_default", "未选择（使用默认渐变）")
+                    else -> "未选择 · 支持静态图片、动态照片、GIF 和动态 WebP"
                 },
             ) {
                 bannerDialogOpen = true
@@ -595,7 +629,7 @@ private fun ProfileImagePickerDialog(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                imageError = tr("tag_image_failed", "无法读取图片，请选择不超过 32 MB 的有效图片")
+                imageError = if(preserveMotion) "无法读取横幅，请选择不超过 48 MB 的原始图片。" else tr("tag_image_failed", "无法读取图片，请选择不超过 32 MB 的有效图片")
             } finally {
                 selectingImage = false
             }
@@ -630,7 +664,7 @@ private fun ProfileImagePickerDialog(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    imageError = tr("tag_image_failed", "无法读取图片，请选择不超过 32 MB 的有效图片")
+                    imageError = if(preserveMotion) "无法读取横幅，请选择不超过 48 MB 的原始图片。" else tr("tag_image_failed", "无法读取图片，请选择不超过 32 MB 的有效图片")
                 } finally {
                     selectingImage = false
                 }

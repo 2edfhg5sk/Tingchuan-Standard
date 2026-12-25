@@ -8,6 +8,19 @@
         <item name="android:colorAccent">#7962D9</item>
         <item name="android:windowBackground">#F5F4F8</item>
     </style>
+    <style name="Theme.Aura.Lock" parent="Theme.Aura">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+    <style name="Theme.Aura.Launch" parent="Theme.Aura">
+        <item name="android:windowBackground">@color/intro_window</item>
+        <item name="android:windowSplashScreenBackground">@color/intro_window</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_flow_auto</item>
+        <item name="android:windowLightStatusBar">@bool/intro_light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/intro_light_bars</item>
+    </style>
     <style name="Theme.Aura.OfficialLogin" parent="Theme.Aura">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>

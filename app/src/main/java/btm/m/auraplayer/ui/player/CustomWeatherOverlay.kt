@@ -53,8 +53,9 @@ internal fun rememberPlayerWeather(settings: WeatherSettings, animate: Boolean, 
     val source by repository.source.collectAsState()
     var report by remember(source, settings.mode) { mutableStateOf<WeatherReport?>(null) }
     var part by remember { mutableStateOf(DayPart.at(ZonedDateTime.now().hour)) }
-    LaunchedEffect(settings.mode, source, animate) {
-        if (!animate) return@LaunchedEffect
+    val running = animate && !btm.m.auraplayer.ui.LocalLowPower.current && settings.mode != WeatherMode.MANUAL
+    LaunchedEffect(settings.mode, source, running) {
+        if (!running) return@LaunchedEffect
         val live = settings.mode == WeatherMode.LIVE
         if (live && source == null) {
             repository.load()
@@ -76,7 +77,7 @@ internal fun rememberPlayerWeather(settings: WeatherSettings, animate: Boolean, 
 internal fun rememberWeatherScene(settings: WeatherSettings, animate: Boolean, isDark: Boolean, part: DayPart, surface: Color): WeatherScene {
     val motion = remember { WeatherMotion() }
     val current by rememberUpdatedState(settings)
-    val running = animate && settings.style != WeatherStyle.OFF
+    val running = animate && !btm.m.auraplayer.ui.LocalLowPower.current && settings.style != WeatherStyle.OFF
     // Integrate velocity so changing a slider never relocates the entire field.
     LaunchedEffect(running) {
         if (!running || coroutineContext[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect

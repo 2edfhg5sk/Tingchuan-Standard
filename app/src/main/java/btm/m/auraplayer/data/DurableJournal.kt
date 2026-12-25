@@ -21,7 +21,7 @@ internal class DurableJournal(private val current:File, private val segmentBytes
     private var dirty=false
     private fun store(line:String) {
         val bytes=(line+"\n").toByteArray(Charsets.UTF_8)
-        require(bytes.size<=segmentBytes && '\n' !in line && '\r' !in line)
+        require(bytes.size<=segmentBytes)
         current.parentFile?.mkdirs()
         if(current.length()+bytes.size>segmentBytes) {
             if(dirty) syncFile()
@@ -68,13 +68,34 @@ internal class DurableJournal(private val current:File, private val segmentBytes
     }
     private fun drain() {
         while(retry.isNotEmpty()) {
-            store(retry.first())
-            retry.removeFirst()
+            val count=minOf(48,retry.size)
+            if(count==1) {
+                store(retry.first())
+                retry.removeFirst()
+                continue
+            }
+            var bytes=0L
+            var used=0
+            for(i in 0 until count) {
+                val size=retry[i].toByteArray(Charsets.UTF_8).size+1
+                if(bytes+size>segmentBytes)break
+                bytes+=size;used++
+            }
+            if(used==0){retry.removeFirst();dropped++;continue}
+            store(retry.take(used).joinToString("\n"))
+            repeat(used){retry.removeFirst()}
         }
     }
-    @Synchronized fun append(line:String) {
-        if(retry.size>=4096){retry.removeFirst();dropped++}
-        retry.addLast(line)
+    @Synchronized fun append(line:String) = appendBatch(listOf(line))
+    @Synchronized fun appendBatch(lines:List<String>) {
+        if(lines.isEmpty())return
+        // Each entry is sanitized before reaching disk. Keep a retry budget in lines,
+        // not batches, even if storage is unavailable throughout a long session.
+        for(line in lines) {
+            if('\n' in line || '\r' in line || line.length+1>segmentBytes) { dropped++; continue }
+            if(retry.size>=4096){retry.removeFirst();dropped++}
+            retry.addLast(line)
+        }
         try { drain() } catch(_:Exception) { failed=true }
     }
     @Synchronized fun checkpoint():Boolean = try {

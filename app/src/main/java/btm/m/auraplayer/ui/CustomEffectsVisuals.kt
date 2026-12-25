@@ -597,11 +597,11 @@ internal fun HeadroomVisualizer(
     enabled: Boolean,
 ) {
     val colors = rememberCustomVisualColors()
-    val title = tr("effect_headroom_meter", "实时增益余量分布")
+    val title = tr("effect_headroom_meter", "峰值预算与限幅保护")
     val totalLabel = if (!enabled) {
         tr("effect_headroom_bypass", "已直通 · 0.0 dB")
     } else {
-        "${tr("effect_headroom_total", "总增益余量")} ${signedDb(breakdown.totalHeadroomDb)}"
+        "${tr("effect_preamp", "前置增益")} ${signedDb(breakdown.preampDb)}"
     }
 
     val preampMag = abs(min(0.0, breakdown.preampDb)).toFloat()
@@ -717,7 +717,7 @@ internal fun HeadroomVisualizer(
             HeadroomLegendChip(
                 modifier = Modifier.weight(1f),
                 dotColor = eqColor,
-                label = tr("effect_headroom_eq_peak", "EQ 峰值预留"),
+                label = tr("effect_headroom_eq_peak", "EQ 峰值预算"),
                 value = signedDb(-breakdown.eqPeakDb),
                 colors = colors,
             )
@@ -730,7 +730,7 @@ internal fun HeadroomVisualizer(
             HeadroomLegendChip(
                 modifier = Modifier.weight(1f),
                 dotColor = widthColor,
-                label = tr("effect_headroom_width_reserve", "声场预留"),
+                label = tr("effect_headroom_width_reserve", "声场预算"),
                 value = signedDb(-breakdown.widthReserveDb),
                 colors = colors,
             )

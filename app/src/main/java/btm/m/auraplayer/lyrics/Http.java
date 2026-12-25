@@ -22,6 +22,12 @@ import java.net.URL;
  */
 public final class Http {
 
+    static boolean interrupted(Throwable error) {
+        if (error instanceof java.net.SocketTimeoutException) return false;
+        return error instanceof InterruptedException || (error instanceof java.io.InterruptedIOException &&
+                (Thread.currentThread().isInterrupted() || "thread interrupted".equalsIgnoreCase(error.getMessage())));
+    }
+
     private Http() {
     }
 
@@ -73,7 +79,7 @@ public final class Http {
             }
             return new Reply(read(conn.getInputStream()), 200);
         } catch (Throwable t) {
-            Xp.w("[" + tag + "] request failed after "
+            if (!interrupted(t)) Xp.w("[" + tag + "] request failed after "
                     + (android.os.SystemClock.uptimeMillis() - started) + "ms: " + t);
             // Only a connection that failed is torn down; a healthy one stays pooled.
             if (conn != null) {
@@ -121,7 +127,7 @@ public final class Http {
             }
             return new Raw(bytes(conn.getInputStream()), 200);
         } catch (Throwable t) {
-            Xp.w("[" + tag + "] request failed after "
+            if (!interrupted(t)) Xp.w("[" + tag + "] request failed after "
                     + (android.os.SystemClock.uptimeMillis() - started) + "ms: " + t);
             if (conn != null) {
                 try {

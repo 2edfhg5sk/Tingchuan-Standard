@@ -5,8 +5,6 @@ import kotlinx.coroutines.ensureActive
 import androidx.activity.compose.BackHandler
 import kotlinx.coroutines.sync.withPermit
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.clickable
-import top.yukonga.miuix.kmp.basic.Text
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -34,7 +32,7 @@ import top.yukonga.miuix.kmp.symbol.toImageVector
 @Composable
 internal fun platformSongs(model: AuraViewModel, id: String, recent: Boolean): List<Song> =
     remember(id, recent, model.history.revision, model.cloudEnabled,
-        if (id == KG) model.kugouLikedSongs else emptyList(),
+        if (id == KG) model.kugouLikedSongs else if (id == KG_APP) model.kugouAppLikedSongs else emptyList(),
         if (id == PROVIDER_QQ) model.qqLikedSongs else emptyList(),
         if (id == PROVIDER_QQ) model.qqMutedLikes else emptySet(),
         if (id == PROVIDER_QQ) model.qqAccount?.userId else null) {
@@ -43,6 +41,7 @@ internal fun platformSongs(model: AuraViewModel, id: String, recent: Boolean): L
         if(recent) rows else {
             val merged = when (id) {
                 KG -> (rows + model.effectiveKugouLiked()).distinctBy { it.key }
+                KG_APP -> (rows + model.effectiveKugouAppLiked()).distinctBy { it.key }
                 PROVIDER_QQ -> (rows + model.effectiveQqLiked()).distinctBy { it.key }
                 else -> rows
             }
@@ -88,26 +87,14 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
     val recent = if (soda || id == KW) platformRecent(model, id) else platformSongs(model, id, true)
     var rankCover by remember(id) { mutableStateOf(if(id==KW) KuwoClient.charts.first().cover else "") }
     // 汽水登录态「今日推荐」：由账号推送队列（feed/song-tab）生成，匿名或未登录时为空。
-    var sodaToday by remember(id, me?.id, account.revision, account.loginEpoch) { mutableStateOf<CloudPlaylistContent?>(null) }
-    LaunchedEffect(id, me?.id, account.revision, account.loginEpoch, model.cloudEnabled) {
-        if (id != QS || me == null || !model.cloudEnabled) { sodaToday = null; return@LaunchedEffect }
-        val epoch = account.loginEpoch
-        val page = runCatching { account.sodaFeed("", emptyList(), 1) }.getOrNull()
-        if (page != null && page.status == 0 && page.songs.isNotEmpty() &&
-            account.loginEpoch == epoch && account.profile?.id == me.id && model.cloudEnabled) {
-            sodaToday = model.feedContent(PlatformPage.Feed(QS, me.id, loginEpoch = epoch), "今日推荐", page.songs)
-                .also { it.hasMore = page.hasMore }
-        }
-    }
+    val sodaToday = rememberSodaToday(model, soda && me != null && model.cloudEnabled, account.revision)
+        ?.takeIf { it.songs.isNotEmpty() }
     val cloudScope = rememberCoroutineScope()
-    val station = rememberAccountRadio(model, id, open != null && model.cloudEnabled && (id == BD || id == KG))
+    val station = rememberAccountRadio(model, id, open != null && model.cloudEnabled && (id == BD || id == KG || id == KG_APP || id == KW))
     var dailySongs by remember(id, me?.id, account.revision) { mutableStateOf(emptyList<Song>()) }
-    var kwGuess by remember(id, me?.id, account.revision) { mutableStateOf(emptyList<Song>()) }
     LaunchedEffect(id, me?.id, account.revision, model.cloudEnabled) {
-        if (id == QS || me == null || !model.cloudEnabled || open == null) { dailySongs = emptyList(); kwGuess = emptyList(); return@LaunchedEffect }
+        if (id == QS || me == null || !model.cloudEnabled || open == null) { dailySongs = emptyList(); return@LaunchedEffect }
         dailySongs = loadSection { if (id == KW) account.kuwoDaily() else account.dailyRecommendations() }
-        if (id != KW) return@LaunchedEffect
-        kwGuess = runCatching { account.kuwoGuessLike(0, 30) }.getOrNull()?.items.orEmpty()
     }
     var sodaScenes by remember(id, me?.id, account.revision) { mutableStateOf(emptyList<SodaScene>()) }
     var sodaCollections by remember(id, me?.id, account.revision) { mutableStateOf(emptyList<SodaCollection>()) }
@@ -190,11 +177,11 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
                 val recentCard = CloudQuickCardData("recent", "最近播放", recent.size,
                     recent.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
                     MiuixIcons.Symbol.Notes.toImageVector(), recent.isNotEmpty(), { open("catalog_recent:$id") },
-                    if (recent.isEmpty()) null else ({ model.playInOrder(recent, 0) }))
+                    if (recent.isEmpty()) null else ({ model.playInOrder(recent) }))
                 val savedCard = CloudQuickCardData("saved", "本机收藏", saved.size,
                     saved.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
                     MiuixIcons.Symbol.BookmarkSelected.toImageVector(), saved.isNotEmpty(), { open("catalog_saved:$id") },
-                    if (saved.isEmpty()) null else ({ model.playInOrder(saved, 0) }))
+                    if (saved.isEmpty()) null else ({ model.playInOrder(saved) }))
                 val liked = tabs.asSequence().flatMap { it.second.asSequence() }.firstOrNull { it.liked }
                 val preview = liked?.let { model.shelf(model.playlistRef(id,it.key),it.count,covers[it.key]?.takeIf(String::isNotBlank) ?: it.cover) }
                 val favorites = if (liked == null) savedCard else CloudQuickCardData("likes", model.history.playlistName(model.playlistRef(id,liked.key), "我的喜欢"), preview?.count,
@@ -212,14 +199,10 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
                     if (dailySongs.isNotEmpty()) add(CloudQuickCardData("daily:$id", dailyTitle, dailySongs.size,
                         dailySongs.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
                         MiuixIcons.Symbol.Music1.toImageVector(), true, { model.openPlatformSongs(id, dailyTitle, dailySongs) },
-                        { model.playInOrder(dailySongs, 0) }))
+                        { model.playInOrder(dailySongs) }))
                     if (station != null && station.songs.isNotEmpty()) add(CloudQuickCardData(
                         "radio:$id", station.playlist.name, null, station.songs.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
                         MiuixIcons.Symbol.Music1.toImageVector(), true, { model.openFeed(station) }, { model.playFeed(station) }))
-                    if (id == KW && kwGuess.isNotEmpty()) add(CloudQuickCardData("kw-guess", "猜你喜欢", kwGuess.size,
-                        kwGuess.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
-                        MiuixIcons.Symbol.Notes.toImageVector(), true, { model.openPlatformSongs(KW, "猜你喜欢", kwGuess) },
-                        { model.playInOrder(kwGuess, 0) }))
                     if (soda) add(CloudQuickCardData("soda-scenes", "听歌模式", sodaScenes.size.takeIf { it > 0 },
                         sodaScenes.firstOrNull { it.image.isNotBlank() }?.image.orEmpty(),
                         MiuixIcons.Symbol.Music1.toImageVector(), false, { open("soda_modes") }))
@@ -235,41 +218,12 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 HomeSectionHeader("收藏的专辑与歌单")
                 StudioCarousel("collections",sodaCollections,{it.type+":"+it.id},{it.title}) { row ->
-                    val epoch = account.loginEpoch
-                    val owner = me?.id.orEmpty()
-                    var removed by remember(row, owner, epoch) { mutableStateOf(false) }
-                    var confirm by remember(row, owner, epoch) { mutableStateOf(false) }
-                    var writing by remember(row, owner, epoch) { mutableStateOf(false) }
-                    Column(Modifier.width(142.dp)) {
-                        CloudFeatureCard(row.title + (row.count?.let { " · $it 首" } ?: ""), row.cover, Modifier.width(142.dp)) {
-                            cloudScope.launch {
-                                val songs = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                    if (row.type == "album") account.sodaAlbumTracks(row.id) else account.sodaPlaylistSongs(row.id)
-                                }
-                                if (account.loginEpoch == epoch && account.profile?.id == owner && songs.isNotEmpty()) model.openPlatformSongs(QS, row.title, songs)
+                    CloudFeatureCard(row.title + (row.count?.let { " · $it 首" } ?: ""), row.cover, Modifier.width(142.dp)) {
+                        cloudScope.launch {
+                            val songs = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                if (row.type == "album") account.sodaAlbumTracks(row.id) else account.sodaPlaylistSongs(row.id)
                             }
-                        }
-                        if (model.canEditSodaCollection(row)) {
-                            val action = if (removed) "重新收藏" else "取消收藏"
-                            Box(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(
-                                    enabled = !writing, role = androidx.compose.ui.semantics.Role.Button
-                                ) { confirm = true },
-                                contentAlignment = androidx.compose.ui.Alignment.Center
-                            ) { Text(if (writing) "同步中…" else action) }
-                            if (confirm) AuraConfirmationDialog(
-                                show = true, title = "$action「${row.title}」？",
-                                summary = "将修改汽水音乐账号中的收藏状态，不会删除原作品。",
-                                confirmLabel = action, destructive = !removed, onDismissRequest = { confirm = false }
-                            ) {
-                                confirm = false
-                                writing = true
-                                val desired = removed
-                                model.editSodaCollection(row, owner, epoch, desired) { ok ->
-                                    writing = false
-                                    if (ok) removed = !desired
-                                }
-                            }
+                            if (songs.isNotEmpty()) model.openPlatformSongs(QS, row.title, songs)
                         }
                     }
                 }
@@ -281,7 +235,7 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
                     val rows = tabs.getOrNull(page)?.second.orEmpty()
                     rows.sortedByDescending { cloudPinKey(id, me?.id.orEmpty(), it.key) in pins }.forEach { row ->
                         key(row.key) {
-                            val group = when { row.liked -> "账号喜欢"; soda -> "汽水音乐"; row.own -> "自建"; else -> "收藏" }
+                            val group = when { row.douyinFavorites -> "抖音收藏 · 汽水音乐 · 只读"; row.liked -> "账号喜欢"; soda -> "汽水音乐"; row.own -> "自建"; else -> "收藏" }
                             PinnedPlaylistRow(model, cloudPinKey(id, me?.id.orEmpty(), row.key), pins, row.name,
                                 listOf(group, model.playlistSummary(model.playlistRef(id,row.key),row.count)).joinToString(" · "), ref = model.playlistRef(id,row.key), leading = {
                                     if(id==KW && !row.liked && row.count!=0 && row.key !in covers) LaunchedEffect(id,me?.id,row.key,account.revision) {
@@ -299,7 +253,7 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
                     }
                     if (me?.more == true || account.busy) CloudPagingFooter(account.busy, false) { account.refresh(more = true) }
                 }
-                val labels = tabs.map { if(it.first=="全部") "我的歌单" else it.first+"歌单" }
+                val labels = tabs.map { when(it.first) { "全部" -> "我的歌单"; "抖音收藏" -> it.first; else -> it.first+"歌单" } }
                 key(me?.id, labels) { LibraryPager(labels, Modifier.fillMaxWidth(), content) }
             }
         }
@@ -309,6 +263,7 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
                     if (soda) Preference("打开汽水分享链接", "歌曲、歌单或歌曲 ID") { open("catalog_search:$id") }
                     else if (id == KG) Preference(if (account.automatic) "每日会员 · 已开启自动领取" else "会员中心",
                         if (me == null) "查看领取记录与自动领取设置" else account.receipt.text, onClick = login)
+                    else if (id == KG_APP) Preference("会员中心", if (me == null) "登录后查看酷狗音乐会员状态" else model.accountStatus(KG_APP), onClick = login)
                     val downloads = LocalDownloads.current
                     Preference("下载管理", "全部平台 · 已下载 ${model.downloadedSongs.size} 首", onClick = downloads)
                     if (account.saved) Preference("同步账号与歌单", if (account.busy) "正在同步…" else null, !account.busy) { account.refresh() }
@@ -332,13 +287,13 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
         if (me==null || !model.cloudEnabled || (id!=QS && id!=KW)) { remote=emptyList(); return@LaunchedEffect }
         remote=runCatching { if(id==QS) account.sodaRecent(40) else account.kuwoRecent(40) }.getOrDefault(emptyList())
     }
-    return remember(local,remote) { (local+remote).distinctBy { it.key } }
+    return remember(local, remote, me?.id, model.history.revision) { model.recentRows(id, local, remote) }
 }
 
 @Composable internal fun neteaseTimeline(model:AuraViewModel):List<Song> {
     val local=platformSongs(model,"netease",true)
-    return remember(local,model.cloudRecentSongs,model.account?.userId) {
-        (local+model.cloudRecentSongs.filter { it.netease }).distinctBy { it.key }
+    return remember(local,model.cloudRecentSongs,model.account?.userId,model.history.revision) {
+        model.recentRows("netease", local, model.cloudRecentSongs.filter { it.netease })
     }
 }
 

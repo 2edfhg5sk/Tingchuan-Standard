@@ -21,39 +21,57 @@ class HttpConsent267Test {
         assertNotEquals(source,allowed)
         assertFalse(FusionScript.permitted("http://source.example.org/song/1"))
         assertTrue(FusionScript.permitted("https://source.example.org/song/1"))
+        assertTrue(FusionScript.httpsAllowed("https://source.example.org:8443/song/1"))
+        assertTrue(FusionScript.httpsAllowed("https://88.lxmusic.xn--fiqs8s/rconfig?e=x&v=8"))
+        assertTrue(FusionScript.httpMediaAllowed("http://source.example.org:8928/audio.mp3"))
+        assertTrue(FusionScript.httpsAllowed("https://127.0.0.1:8443/song/1"))
     }
-    @Test fun neverForAccountTemplates(){
-        val wan="3035916d00df1a4c44e5cd19fb00ee7f7b3da0cca6847e2df55c152146c3b4a7"
-        val card="cc5150108b833a2e1d92a0d43cca7667e571055043c51bcfca1348cca610c681"
-        assertFalse(ok(allowed.copy(key=wan,configured=true)))
-        assertFalse(ok(allowed.copy(key=card)))
-        assertFalse(ok(allowed.copy(kind="洛雪 · 待配置")))
+    @Test fun wanTemplateNeverUsesHttp(){
+        val wan=FusionScript.Source("3035916d00df1a4c44e5cd19fb00ee7f7b3da0cca6847e2df55c152146c3b4a7","wan","洛雪 · 待配置",true,configured=true)
+        assertFalse(SourceRepair.supportsHttp(wan))
+        assertFalse(ok(allowed.copy(key=wan.key,configured=true)))
+        assertTrue(FusionScript.permitted("https://api.vsaa.cn/api/music/"))
     }
-    @Test fun noPrivateOrNonstandardEndpoint(){
+    @Test fun trustedEndpointsPermitLocalNamesAndCustomPorts(){
         for(address in listOf("http://localhost","http://127.0.0.1","http://[::1]","http://foo.local",
-            "http://host.example.org:8080","http://u:p@host.example.org","http://host.example.org/#value","https://host.example.org"))
+            "http://10.0.0.1/a","http://192.168.1.2/a")) assertTrue(address,ok(url=address))
+        for(address in listOf("http://u:p@host.example.org","http://host.example.org/#value","https://host.example.org"))
             assertFalse(address,ok(url=address))
+        assertTrue(ok(url="http://host.example.org:8080/song/1"))
+        assertTrue(ok(url="http://175.27.166.236:8928/kwstream?id=1"))
+        assertTrue(ok(url="http://103.79.184.97/api/music/url?source=kg&key=fixture"))
         assertFalse(FusionScript.client.followRedirects)
         assertFalse(FusionScript.client.followSslRedirects)
     }
-    @Test fun rejectSecretsAndBodies(){
-        for(field in listOf("authorization","cookie","x-client","x-token","x-card-key","x-license","x-request-key","x-api-key","X-Token","host"))
-            assertFalse(field,ok(headers=fields+(field to "fixture")))
-        for(key in listOf("key","token","card_key","apiKey","access_token","%6bey","signature","auth","id&token"))
-            assertFalse(key,ok(url="http://host.example.org/?$key=fixture"))
-        assertFalse(ok(method="POST"))
-        assertFalse(ok(body="content"))
+    @Test fun allMethodsBodiesQueriesAndHeadersWorkWhenEnabled(){
+        assertTrue(ok(method="POST",body="title=test"))
+        assertTrue(ok(method="POST",body="x".repeat(65536)))
+        assertFalse(ok(method="POST",body="x".repeat(65537)))
+        for(method in listOf("PUT","PATCH","DELETE","HEAD","OPTIONS","PROPFIND","REPORT")) assertTrue(method,ok(method=method))
+        assertFalse(ok(method="GET",body="x"))
+        assertFalse(ok(method="TRACE"))
+        assertTrue(ok(url="http://host.example.org/?key=fixture&token=fixture&card_key=fixture"))
+        assertFalse(ok(headers=fields+("cookie" to "x")))
+        assertFalse(ok(headers=fields+("authorization" to "x")))
+        assertFalse(ok(headers=fields+("x-card-key" to "x")))
+        val withHeaders=allowed.copy(headerConsent=true)
+        assertTrue(SourceRepair.supportsHeaders(withHeaders))
+        assertTrue(ok(item=withHeaders,headers=fields+("cookie" to "x")+("authorization" to "Bearer y")+("x-card-key" to "z")+("referer" to "https://example.org/")))
+        assertFalse(ok(item=withHeaders,headers=fields+("host" to "evil.example.org")))
+        assertFalse(ok(item=withHeaders,headers=fields+("user-agent" to "bad\nvalue")))
         assertFalse(ok(headers=fields+("user-agent" to "bad\nvalue")))
         assertFalse(ok(headers=fields+("tag" to "abc")))
     }
-    @Test fun bothAdaptersAndTwoLegacyBuilds(){
-        assertTrue(ok(allowed.copy(kind="MusicFree"),"http://host.example.org/?id=42&quality=128k",headers=emptyMap()))
-        assertFalse(ok(allowed.copy(kind="MusicFree")))
+    @Test fun bothAdaptersStayScoped(){
+        assertTrue(ok(allowed.copy(kind="MusicFree"),headers=emptyMap()))
+        val mfHeaders=allowed.copy(kind="MusicFree",headerConsent=true)
+        assertTrue(ok(mfHeaders,headers=mapOf("x-api-key" to "fixture")))
         for(id in listOf("4f677c4c655ffe353116db8921fd8b14aa06bb6c94787f317863ec33a637e2c4",
             "dfbba18d9e949a9fcfc74e4ca8a8be64ae7105524110314ed29159372307ce3f")){
             assertTrue(ok(allowed.copy(key=id)))
             assertTrue(SourceRepair.advisory(id,true)!!.contains("已开启"))
-            assertTrue(SourceRepair.advisory(id,false)!!.contains("允许 HTTP 接口"))
+            assertEquals("当前接口需要 HTTPS 地址", SourceRepair.advisory(id,false))
+            assertFalse(SourceRepair.advisory(id,false)!!.contains("允许 HTTP 接口"))
         }
     }
 }

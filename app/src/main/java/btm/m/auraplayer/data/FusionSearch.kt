@@ -5,7 +5,8 @@ import kotlinx.coroutines.*
 import java.text.Normalizer
 
 internal object Recording {
-    fun canonical(input: String) = Normalizer.normalize(input, Normalizer.Form.NFKC).lowercase().replace(Regex("[^\\p{L}\\p{N}]"), "")
+    private val separators = Regex("[^\\p{L}\\p{N}]")
+    fun canonical(input: String) = Normalizer.normalize(input, Normalizer.Form.NFKC).lowercase().replace(separators, "")
     private val versions = listOf("live", "remix", "翻唱", "现场", "伴奏", "instrumental", "加速", "降调", "纯音乐", "cover", "acoustic", "demo", "演唱会")
     fun same(a: Song, b: Song): Boolean {
         if (a.artist.isBlank() || a.title.isBlank() || a.artist.equals("unknown", true)) return false
@@ -15,6 +16,40 @@ internal object Recording {
     }
     private val byline = Regex("""\s*(?:[,，、;/；&×]|\bfeat\.?\s+)\s*""", RegexOption.IGNORE_CASE)
     private fun artists(value: String) = value.split(byline).map(::canonical).filter { it.isNotBlank() }.sorted()
+    private fun primaryArtist(value: String) = value.split(byline).map(::canonical).firstOrNull { it.isNotBlank() }
+    private fun versionCompatible(a: Song, b: Song): Boolean {
+        val left = a.title + " " + a.album
+        val right = b.title + " " + b.album
+        return (versions + extraVersions).none { token ->
+            val redundantLive = token in listOf("live", "现场") && redundantLiveLabel(a, b)
+            !redundantLive && left.contains(token, true) != right.contains(token, true)
+        }
+    }
+    // Some catalogues credit the label/producer as an extra performer (e.g. "M3mo / 浅眠社"
+    // versus "M3mo"). Accept that only when the primary credit, title, version tokens and
+    // duration/album all corroborate the same recording. Downloads stay on strict bodianScore.
+    private fun extraCreditPlaybackScore(a: Song, b: Song): Int? {
+        if (a.duration <= 0 || b.duration <= 0) return null
+        val titleA = canonical(searchTitle(a.title))
+        val titleB = canonical(searchTitle(b.title))
+        if (titleA.isBlank() || titleA != titleB) return null
+        val diff = kotlin.math.abs(a.duration - b.duration)
+        if (diff > 2000L) return null
+        val left = artists(a.artist)
+        val right = artists(b.artist)
+        if (left.isEmpty() || right.isEmpty()) return null
+        val l = left.toSet()
+        val r = right.toSet()
+        val properSubset = (l.size > r.size && l.containsAll(r)) || (r.size > l.size && r.containsAll(l))
+        if (!properSubset) return null
+        val primaryA = primaryArtist(a.artist)
+        val primaryB = primaryArtist(b.artist)
+        if (primaryA.isNullOrBlank() || primaryA != primaryB) return null
+        if (!versionCompatible(a, b)) return null
+        val album = canonical(a.album).let { it.isNotBlank() && it == canonical(b.album) }
+        if (!album && diff > 1200L) return null
+        return 2000 + (if (album) 500 else 0) - diff.toInt()
+    }
     private val extraVersions = listOf("慢速","变速","变调","升调","降速","慢版","重制","混音","清唱","串烧","伴唱","remaster","slowed","sped up")
     // A distribution label is not a new performance. Do not remove version, singer or remix names.
     private val release = Regex("""\s*[(（](?:完整版|单曲版|正式版)[)）]\s*$""")
@@ -50,6 +85,7 @@ internal object Recording {
         return bodianScore(a, b.copy(artist = a.artist))
     }
 
+    /** Strict score shared by downloads and lyric matching. */
     fun playbackScore(a: Song, b: Song): Int? {
         bodianScore(a,b)?.let { return it + 10000 }
         bandScore(a,b)?.let { return it }
@@ -63,6 +99,8 @@ internal object Recording {
         if (album.isBlank() || album!=canonical(clean(b.album))) return null
         return bodianScore(a.copy(title=title),b.copy(title=other))
     }
+    /** Playback-only score: strict first, then a corroborated extra performer/label credit. */
+    fun crossPlaybackScore(a: Song, b: Song): Int? = playbackScore(a,b) ?: extraCreditPlaybackScore(a,b)
     // 波点有时只在演出专辑名标注 Live，其他目录还在曲名末尾标注一次。
     // 仅接受同演出专辑、同歌手、近乎等长的录音；不能把普通录音室版当现场版。
     private val liveAlbum = Regex("""(?i)(?<![a-z])live(?![a-z])|演唱会|现场""")
@@ -102,41 +140,76 @@ internal object Recording {
     fun sodaId(text: String) = Regex("(?:^qs:|[?&]track_id=|https://(?:[\\w-]+\\.)*(?:qishui\\.douyin\\.com|qishui\\.com)/(?:track|song|music)/)([0-9]{10,22})(?=[/?#&\\s]|$)").find(text)?.groupValues?.get(1)
 }
 internal object FusionSearch {
-    private suspend fun <T> attempt(block: suspend () -> T): T? = try { withTimeoutOrNull(8500) { block() } }
+    // A later timeout must leave earlier rows available.
+    internal suspend fun <P,T> orderedSearch(plugins: List<P>, timeout: Long, request: suspend (P) -> List<T>): List<T> {
+        val rows = mutableListOf<T>()
+        withTimeoutOrNull(timeout) {
+            for (plugin in plugins) {
+                ensureActive()
+                val batch = withTimeoutOrNull(1400L) { request(plugin) }
+                if (batch != null) rows.addAll(batch)
+            }
+        }
+        return rows
+    }
+    private suspend fun <T> attempt(block: suspend () -> T): T? = try { withTimeoutOrNull(8500) { CatalogueCalls.query(block) } }
         catch (e: CancellationException) { throw e } catch (_:Exception) { null }
     suspend fun find(m: AuraViewModel, input: String, original: Song? = null, independentOnly: Boolean = false, targets: Set<String>? = null,
-                     onBatch: ((List<Song>)->Unit)? = null): List<Pair<String, Song>> = supervisorScope {
-        val app = m.app
+                     onBatch: ((List<Song>)->Unit)? = null): List<Pair<String, Song>> =
+        findCatalogues(m.app, input, original, independentOnly, targets, if (targets == null) m.songs else emptyList(), onBatch)
+
+    // The playback service can resolve a stored queue without instantiating any UI or account observers.
+    internal suspend fun findCatalogues(app: btm.m.auraplayer.AuraApplication, input: String, original: Song?,
+            independentOnly: Boolean, targets: Set<String>?, songs: List<Song> = emptyList(),
+            onBatch: ((List<Song>) -> Unit)? = null): List<Pair<String, Song>> = supervisorScope {
         val q = if (original != null) input else Recording.caption(input)
-        if (q.isBlank() || m.settings.value.cloudDisabled) return@supervisorScope emptyList()
+        if (q.isBlank() || app.settings.value.cloudDisabled) return@supervisorScope emptyList()
         val keywords = q.split(' ').filter(String::isNotBlank).map(Recording::canonical)
-        fun enabled(id:String) = (targets == null || id in targets) && id in m.settings.value.activePlatforms
-        val songs = if (targets == null) m.songs else emptyList()
+        fun enabled(id:String) = (targets == null || id in targets) && id in app.settings.value.activePlatforms
         val local = async(Dispatchers.Default) { songs.filter { s -> val text = Recording.canonical(s.title + s.artist); keywords.all { it in text } }.take(8).map { "本地" to it } }
         val limit = if (original == null) 6 else 50
         val netease = async { if (!enabled("netease") || original?.netease == true) emptyList() else attempt { app.api.search(q) }.orEmpty().take(limit).map { "网易云" to it } }
         val qq = async { if (!enabled("qq") || original?.isQq == true) emptyList() else attempt { app.qq.search(q) }?.items.orEmpty().take(limit).map { "QQ 音乐" to it } }
 
-        val extra = app.workshop.state.value.standaloneSources.filter {
-            targets == null && !independentOnly && (original == null || it.manifest.sourcePayload?.protocol != WorkshopSourceProtocol.QISHUI_BUILTIN) }.take(3).map { plugin -> async {
-            val name = plugin.manifest.id
-            attempt { WorkshopClient.searchSourceTracks(plugin.manifest.sourcePayload!!, app.workshop.getSourceCredentials(name), q) }.orEmpty().take(3).map { name to it.toSong(name) }
-        } }
+        val plugins = app.workshop.state.value.standaloneSources.filter {
+            targets == null && !independentOnly && (original == null || it.manifest.sourcePayload?.protocol != WorkshopSourceProtocol.QISHUI_BUILTIN)
+        }
+        val extra = async(Dispatchers.IO) {
+            orderedSearch(plugins, if (onBatch != null) 2600L else 4200L) { plugin ->
+                val name = plugin.manifest.id
+                val source = plugin.manifest.sourcePayload ?: return@orderedSearch emptyList()
+                if (plugin !in app.workshop.state.value.standaloneSources) return@orderedSearch emptyList()
+                attempt {
+                    val credentials = app.workshop.getSourceCredentials(name)
+                    val base = credentials.baseUrl.trim().ifBlank { source.defaultBaseUrl }.trim()
+                    val configured = when (source.protocol) {
+                        WorkshopSourceProtocol.KUGOU_BUILTIN -> false
+                        WorkshopSourceProtocol.QISHUI_BUILTIN -> true
+                        WorkshopSourceProtocol.ALIYUN_NAS -> credentials.token.isNotBlank() ||
+                            (base.isNotEmpty() && !base.contains("openapi.alipan.com", true))
+                        else -> base.isNotEmpty()
+                    }
+                    if (configured) WorkshopClient.searchSourceTracks(source, credentials, q) else emptyList()
+                }.orEmpty().take(3).map { name to it.toSong(name) }
+            }
+        }
         // Only opted-in services; never recurse into search() and its cross-source fallback.
         val catalogs = catalogSources.filter { id ->
-            enabled(id) && original != null && id != original.provider && (id==BD || id==KW || CatalogClient.endpoint(app,id).isNotEmpty() || id==KG || id==QS)
+            enabled(id) && id != original?.provider && (id==BD || id==KW || CatalogClient.endpoint(app,id).isNotEmpty() || id==KG || id==KG_APP || id==QS)
         }.map { id -> async(Dispatchers.IO) {
             attempt { CatalogClient.query(app, id, q, 0) }?.items.orEmpty().take(limit).map { id to it }
         } }
         val requests = listOf(local, qq, netease) + catalogs + extra
         if (original == null) {
-            val results = requests.awaitAll()
+            val results = requests.map { job -> async {
+                withTimeoutOrNull(4500L) { job.await() } ?: run { job.cancel(); emptyList() }
+            } }.awaitAll()
             return@supervisorScope (0..7).flatMap { i -> results.mapNotNull { it.getOrNull(i) } }
-                .distinctBy { it.second.key }.take(16)
+                .distinctBy { it.second.key }.take(40)
         }
         // Keep completed results when another provider times out.
         requests.map { request -> async {
-            val batch=withTimeoutOrNull(4400L) { request.await() } ?: run {
+            val batch=withTimeoutOrNull(if (onBatch != null) 2800L else 4400L) { request.await() } ?: run {
                 request.cancel()
                 emptyList()
             }
@@ -150,7 +223,7 @@ internal object FusionSearch {
         if (song.provider != QS || song.vip || !song.cloud || target == QS || target !in nativeSources) return null
         return rows.filter { row ->
             row.cloud && !row.vip && MixRank.source(row)==target && row.key!=song.key &&
-                Recording.playbackScore(song,row)!=null
+                Recording.crossPlaybackScore(song,row)!=null
         }.distinctBy { it.key }.singleOrNull()
     }
 
@@ -163,7 +236,7 @@ internal object FusionSearch {
         val normalized=song.copy(title=Recording.searchTitle(song.title))
         return rows.filter { row ->
             row.cloud && !row.vip && row.key !in skip && row.key!=song.key && MixRank.source(row)==target && versionTags(row)==tags &&
-                (Recording.playbackScore(song,row)!=null ||
+                (Recording.crossPlaybackScore(song,row)!=null ||
                     (kotlin.math.abs(row.duration-song.duration)<=1100L &&
                         Recording.bodianScore(normalized,row.copy(title=Recording.searchTitle(row.title)))!=null))
         }.distinctBy { it.key }.singleOrNull()
@@ -174,7 +247,7 @@ internal object FusionSearch {
             m.app.getSharedPreferences("fusion.tools", 0).getBoolean("match", true)
 
     suspend fun verifiedAlternative(m:AuraViewModel,original:Song):Song? {
-        if(original.provider !in setOf(BD,KG,QS) || original.vip || original.album.isBlank() || original.duration<=0) return null
+        if(original.provider !in setOf(BD,KG,KG_APP,QS) || original.vip || original.album.isBlank() || original.duration<=0) return null
         fun enabled()=allowCatalogMatch(m,original.provider,KW) &&
             m.app.getSharedPreferences("fusion.tools",0).getBoolean("match",true) &&
             FusionScript.hasInput(m.app,listOf(KW),includeGeneric=false)
@@ -188,7 +261,7 @@ internal object FusionSearch {
     private fun guestKey(song:Song,target:String)=TierWindow.Key(song.key,song.duration,target,"recording")
     private val guestTargets=listOf(BD,KW,"netease")
     internal fun guestCandidate(song:Song,rows:List<Song>,skip:Set<String>,target:String=BD):Song? {
-        if(MixRank.source(song) !in setOf(KG,"qq",QS) || !song.cloud || song.vip || song.duration<=0 ||
+        if(MixRank.source(song) !in setOf(KG,KG_APP,"qq",QS) || !song.cloud || song.vip || song.duration<=0 ||
             target !in guestTargets) return null
         val prefix=if(target=="netease") "aura://netease/" else "aura://catalog/$target/"
         return playbackCandidates(song,rows,skip).filter {
@@ -198,12 +271,13 @@ internal object FusionSearch {
     private fun guestAllowed(m:AuraViewModel,song:Song,target:String):Boolean {
         val guest=when(MixRank.source(song)){
             KG -> !m.conceptAccount.saved
+            KG_APP -> !m.regularKugouAccount.saved
             "qq" -> m.qqAccount==null
             QS -> !m.sodaAccount.saved
             else -> false
         }
         return guest && !song.vip && song.cloud && target in m.settings.value.activePlatforms &&
-            RoutePolicy.get(m.app)==RoutePolicy.SMART && matching(m,song)
+            RoutePolicy.get(m.app)==RoutePolicy.SMART && playbackMatching(m,song)
     }
     internal fun rejectGuest(song:Song,track:Song) {
         guestMatches.reject(guestKey(song,MixRank.source(track)),track,android.os.SystemClock.elapsedRealtime())
@@ -257,7 +331,7 @@ internal object FusionSearch {
         candidates.asSequence().filterNot { it.key in skip || it.key == original.key ||
             (it.cloud && original.cloud && (it.provider == original.provider ||
                 (it.isQq && original.isQq) || (it.netease && original.netease))) }
-            .mapNotNull { candidate -> Recording.playbackScore(original,candidate)?.let { candidate to it } }
+            .mapNotNull { candidate -> Recording.crossPlaybackScore(original,candidate)?.let { candidate to it } }
             .sortedByDescending { it.second }.distinctBy { it.first.key }.map { it.first }.toList()
 
     // A subscription flag describes this catalogue, not a separate source's own recording.
@@ -269,7 +343,7 @@ internal object FusionSearch {
         for (row in rows) {
             val provider = MixRank.source(row)
             if (!row.vip || !row.cloud || provider !in nativeSources || provider !in active ||
-                tried.size >= 3 || !tried.add(provider)) continue
+                !tried.add(provider)) continue
             val stream = lookup(row) ?: continue
             if (stream.provider.startsWith("script:") && !stream.cloud) return row to stream
         }
@@ -278,24 +352,32 @@ internal object FusionSearch {
 
     // Use the two search forms for manual and automatic quality matching too.
     // Always use the target platform's own track ID, never the source catalogue ID.
-    internal suspend fun qualityRows(m: AuraViewModel, original: Song, onReady: ((Song)->Unit)?=null, enabled: () -> Boolean = { matching(m,original) }): List<Song> {
-        for (query in Recording.queries(original)) {
-            if (!enabled()) break
-            val hits = find(m, query, original, independentOnly = true, onBatch=onReady?.let { notify ->
-                { batch ->
-                    if (enabled()) playbackCandidates(original,batch,emptySet()).firstOrNull {
-                        it.cloud && !it.vip && MixRank.source(it) in m.settings.value.activePlatforms
-                    }?.let(notify)
+    internal suspend fun qualityRows(m: AuraViewModel, original: Song, targets: Set<String>,
+                                     enabled: () -> Boolean): List<Song> {
+        if (targets.isEmpty()) return emptyList()
+        val hits = mutableListOf<Song>()
+        val queries = (Recording.queries(original) + listOfNotNull(downloadAlbumQuery(original))).distinct()
+        withTimeoutOrNull(3600L) {
+            for ((index,query) in queries.withIndex()) {
+                if (!enabled()) break
+                // Preserve completed batches when a different catalogue is slow.
+                val missing = targets - PlaybackInputs.exact(original,hits,targets).map(MixRank::source).toSet()
+                if (missing.isEmpty()) break
+                withTimeoutOrNull(if(index==0) 1800L else 900L) {
+                    find(m,query,original,independentOnly=true,targets=missing) { batch ->
+                        if (enabled()) hits.addAll(batch)
+                    }
                 }
-            })
-            val rows = withContext(Dispatchers.Default) {
-                playbackCandidates(original, hits.map { it.second }, emptySet())
-            }.filter { it.cloud && MixRank.source(it) in m.settings.value.activePlatforms }
-                .distinctBy(MixRank::source)
-            AppJournal.record(AppEvent.MATCH_RANKED, MixRank.source(original), rows.size)
-            if (rows.isNotEmpty()) return rows
+                if (PlaybackInputs.exact(original,hits,targets).size >= 2) break
+            }
         }
-        return emptyList()
+        val rows=withContext(Dispatchers.Default) {
+            val exact=PlaybackInputs.exact(original,hits,targets)
+            (exact+playbackCandidates(original,hits,emptySet())).filter { it.cloud && MixRank.source(it) in targets }
+                .distinctBy { FusionScript.sourcePlatform(MixRank.source(it)) }
+        }
+        AppJournal.record(AppEvent.MATCH_RANKED, MixRank.source(original), rows.size)
+        return rows
     }
 
     suspend fun lyricFallback(m:AuraViewModel,song:Song,alternate:Song?,preferred:String?) =
@@ -380,12 +462,13 @@ internal object FusionSearch {
     internal fun guestTurn(origin:String,guest:Boolean,policy:RoutePolicy,normal:Long):Long = when {
         !guest || policy!=RoutePolicy.SMART -> normal
         origin==KG -> minOf(normal,1350L)
+        origin==KG_APP -> minOf(normal,1350L)
         origin==QS -> minOf(normal,1450L)
         else -> normal
     }
     internal fun originBudget(origin:String,policy:RoutePolicy,declared:Boolean,quick:Boolean):Long =
         when {
-            origin!=QS || policy==RoutePolicy.SOURCE -> 4800L
+            origin!=QS || policy.prefersSources -> 4800L
             quick -> 1200L
             policy==RoutePolicy.SMART && !declared -> 1450L
             else -> 4800L
@@ -401,6 +484,7 @@ internal object FusionSearch {
 
     // Recovery can play another enabled platform directly, without a script.
     internal fun playbackMatching(m: AuraViewModel, song: Song): Boolean {
+        if (!RoutePolicy.get(m.app).allowsPlatform) return matching(m,song)
         val active = m.settings.value.activePlatforms
         val origin = MixRank.source(song)
         return routingAllowed(m.cloudEnabled, origin in active,
@@ -408,11 +492,107 @@ internal object FusionSearch {
             active.any { it != origin && it in nativeSources } || FusionScript.hasInput(m.app, active))
     }
 
+    // The quick path may stop at a latency budget. Only this separate pass can certify an empty result.
+    internal data class LastPass(val result:Song?=null, val track:Song?=null, val complete:Boolean=false)
+
+    internal suspend fun lastPass(m: AuraViewModel, original: Song, skipped: Set<String>, independent: Boolean): LastPass =
+        RecoveryOrder.bounded { finalCandidates(m, original, skipped, independent) }
+
+    private suspend fun finalCandidates(m: AuraViewModel, original: Song, skipped: Set<String>,
+                                        independent: Boolean): LastPass = supervisorScope {
+        val started = android.os.SystemClock.elapsedRealtime()
+        val origin = MixRank.source(original)
+        val platforms = m.settings.value.activePlatforms.intersect(nativeSources.toSet())
+        val policy = RoutePolicy.get(m.app)
+        val plugins = FusionScript.playbackPlugins(m.app)
+        val sources = FusionScript.orderedSources(m.app).filter { it.ready }.associateBy { it.key }
+        val guest = m.guestPlayback(original)
+        fun unchanged() = playbackMatching(m, original) && policy == RoutePolicy.get(m.app) &&
+            m.settings.value.activePlatforms.intersect(nativeSources.toSet()) == platforms &&
+            m.guestPlayback(original) == guest && FusionScript.playbackPlugins(m.app) == plugins
+        if (!unchanged()) return@supervisorScope LastPass()
+        var complete = !independent
+        val rows = mutableListOf<Song>()
+        if (!independent) rows.add(original)
+        val jobs = (platforms - origin).map { id -> async(Dispatchers.IO) {
+            try {
+                val candidates = mutableListOf<Song>()
+                for (q in Recording.queries(original)) {
+                    val items = withTimeoutOrNull(2200L) { CatalogueCalls.query {
+                        when (id) {
+                            "qq" -> m.app.qq.search(q).items
+                            "netease" -> m.app.api.search(q)
+                            else -> CatalogClient.query(m.app, id, q, 0).items
+                        }
+                    } } ?: return@async null
+                    candidates.addAll(playbackCandidates(original, items, emptySet()))
+                    if (candidates.isNotEmpty()) break
+                }
+                candidates.distinctBy { it.key }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        } }
+        try {
+            for (job in jobs) {
+                val found = job.await()
+                if (found == null) complete = false else rows.addAll(found)
+            }
+            val probes = RecoveryOrder.probes(original, rows, platforms, plugins, skipped,
+                policy.tryInput(plugins.isNotEmpty(), false, guest), independent, scriptsOnly = !policy.allowsPlatform)
+            val attempted = linkedSetOf<String>()
+            for ((index, probe) in probes.withIndex()) {
+                ensureActive()
+                if (!unchanged()) return@supervisorScope LastPass()
+                val remaining = RecoveryOrder.FINAL_MS - (android.os.SystemClock.elapsedRealtime() - started)
+                if (remaining < 250L) return@supervisorScope LastPass()
+                val budget = sourceWindowMs(remaining, probes.size - index)
+                val row = probe.row
+                val plugin = probe.plugin
+                if (plugin == null) {
+                    val url = try {
+                        withTimeoutOrNull(budget) { CatalogueCalls.query {
+                            when {
+                                row.isQq -> m.app.qq.resolveAudioBlocking(row.qqMid()).let { if (it.info.isTrial) "" else it.url }
+                                row.netease -> m.app.api.resolveAudioBlocking(row.id).let { if (it.info.isTrial) "" else it.url }
+                                else -> CatalogClient.resolve(m.app, android.net.Uri.parse(row.uri))
+                            }
+                        } }
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { if (definitiveMiss(e)) "" else null }
+                    ensureActive()
+                    if (!unchanged()) return@supervisorScope LastPass()
+                    if (url == null) complete = false else if (url.isNotBlank()) return@supervisorScope LastPass(row)
+                    continue
+                }
+                val source = sources[plugin.id] ?: return@supervisorScope LastPass()
+                var empty = false
+                attempted += plugin.tag
+                MusicSourceLog.resolve("lastPass attempt id=" + plugin.id + " provider=" + MixRank.source(row) + " budgetMs=" + budget)
+                val stream = FusionScript.resolve(m.app, row, only = source, budgetMs = budget,
+                    origin = original, onEmpty = { empty = true })
+                ensureActive()
+                if (!unchanged()) return@supervisorScope LastPass()
+                if (stream != null && stream.provider == plugin.tag)
+                    return@supervisorScope LastPass(stream.copy(sourceAttempts = attempted.toList()), row)
+                if (!empty) complete = false
+            }
+            MusicSourceLog.resolve("lastPass platforms=" + platforms.size + " sources=" + sources.size +
+                " recordings=" + rows.size + " complete=" + complete)
+            LastPass(complete = complete && unchanged())
+        } finally { jobs.forEach { it.cancel() } }
+    }
+
     suspend fun fallback(m: AuraViewModel, song: Song, skip: Set<String> = emptySet(), independentOnly: Boolean = false,
                          otherFirst: Boolean = false, onSource: (Song) -> Unit = {}): Song? {
         if (!song.cloud || !playbackMatching(m,song)) return null
         if (!m.app.getSharedPreferences("fusion.tools",0).getBoolean("match",true)) return null
         if (song.isCatalog && song.provider !in m.settings.value.activePlatforms) return null
+        if (!RoutePolicy.get(m.app).allowsPlatform) {
+            if (independentOnly) return null
+            val hit = PlaybackInputs.resolve(m.app, song, RoutePolicy.SOURCE_ONLY, 8500L, skip) ?: return null
+            if (RoutePolicy.get(m.app).allowsPlatform || !playbackMatching(m,song)) return null
+            onSource(hit.track)
+            return hit.stream
+        }
         val local = m.downloadedSongs + m.songs
         warmed?.takeIf { it.first==song.key }?.second?.let {
             if(it.key !in skip && Recording.same(song,it) && it in local) return it
@@ -441,7 +621,7 @@ internal object FusionSearch {
             // Never delay an already prepared track or run searches on metered networks.
             if(skip.isEmpty() && guestTargets.any { guestAllowed(m,song,it) } &&
                 preparedGuest(m,song,skip)==null) {
-                withTimeoutOrNull(1250L) { prepareGuest(m,song) }
+                withTimeoutOrNull(if (FusionScript.hasDeclaredInput(m.app,song)) 450L else 1250L) { prepareGuest(m,song) }
             }
             preparedGuest(m,song,skip)?.let {
                 AppJournal.record(AppEvent.MATCH_FOUND,MixRank.source(it))
@@ -457,37 +637,39 @@ internal object FusionSearch {
                 // starve the verified same-recording path.
                 val origin=MixRank.source(song)
                 val normal=if(origin==QS && nativeInput) originBudget(origin,RoutePolicy.get(m.app),
-                    FusionScript.hasDeclaredInput(m.app,song),RoutePolicy.fast(m.app,song)) else 4800L
+                    FusionScript.hasDeclaredInput(m.app,song),RoutePolicy.fast(m.app,song)) else 8500L
                 val policy=RoutePolicy.get(m.app)
                 val quickFallback=origin==QS && !song.vip && nativeInput &&
-                    !ScheduleStore.explicit(m.app,song) && policy!=RoutePolicy.SOURCE &&
+                    !policy.prefersSources &&
                     m.app.getSharedPreferences("fusion.tools",0).getBoolean("match",true)
                 val first=if(quickFallback) minOf(normal,1250L) else guestTurn(origin,guestTurnEnabled,policy,normal)
                 if(nativeInput) deferredOrigin=SourceRoute.deferredBudget(quickFallback,first)
                 (if (nativeInput) input(song, first) else null)
                     // Verified public Kuwo recordings can use their own player. Do not
                     // query the same catalogue twice or wait for a second adapter round.
-                    ?: if(guestTurnEnabled && origin in setOf(QS,KG)) null
+                    ?: if(guestTurnEnabled && origin in setOf(QS,KG,KG_APP)) null
                        else verifiedAlternative(m,song)?.let { input(it, 3500L) }
             }?.let { return it }
         }
         // Playback only: the original subscription is unrelated to a different
         // provider explicitly offering a free recording. Do not query scripts
         // with the denied ID, and never extend this decision to downloads.
-        if (song.provider in setOf(BD,QS,KG) && allowCatalogMatch(m,song.provider,KW) &&
-            song.duration > 0 && song.album.isNotBlank() && song.artist.isNotBlank() &&
-            FusionScript.hasInput(m.app,listOf(KW),includeGeneric=false)) {
+        fun allowFreeMatch() = playbackMatching(m,song) && KW in m.settings.value.activePlatforms &&
+            (song.isQq || allowCatalogMatch(m,song.provider,KW))
+        if ((song.isQq || song.provider in setOf(BD,QS,KG,KG_APP)) && allowFreeMatch() &&
+            song.duration > 0 && song.album.isNotBlank() && song.artist.isNotBlank()) {
             val free = if(guestTurnEnabled && guestMatches.cooling(guestKey(song,KW),android.os.SystemClock.elapsedRealtime())) null
                 else withTimeoutOrNull(3500L) { attempt { runInterruptible(Dispatchers.IO) { KuwoClient.freePlaybackMatch(song) } } }
-            if (free != null && playbackMatching(m,song) && allowCatalogMatch(m,song.provider,KW)) {
+            if (free != null && allowFreeMatch()) {
                 // Retry a verified public recording through an enabled source only after its own transport fails.
                 if (free.key !in skip) return free
                 if (!independentOnly && skip.size == 1) input(free, 4000L)
                     ?.takeIf { allowCatalogMatch(m,song.provider,KW) }?.let { return it }
             }
         }
-        val tried = mutableSetOf<String>()
-        val inputs = FusionScript.candidates(FusionScript.sources(m.app), skip)
+        val tried = mutableMapOf<String, MutableSet<String>>()
+        val inputs = FusionScript.playbackPlugins(m.app)
+        val policyAtSearch = RoutePolicy.get(m.app)
         for ((round, query) in Recording.queries(song).withIndex()) {
             if (!playbackMatching(m,song)) return null
             val hits = find(m, query, song, independentOnly)
@@ -518,11 +700,12 @@ internal object FusionSearch {
                     candidate.isQq -> m.qqAccount != null && m.qqVipInfo.active
                     candidate.netease -> m.account != null && m.cloudVipInfo.active
                     candidate.provider==KG -> m.conceptAccount.profile?.member==true || m.conceptAccount.receipt==Receipt.ACTIVE
+                    candidate.provider==KG_APP -> m.regularKugouAccount.profile?.member==true
                     candidate.provider in catalogSources -> m.catalogAccount(candidate.provider).profile?.member==true
                     else -> false
                 })
                 if (permitted) {
-                    if (direct == null && (provider!=KG || m.conceptAccount.saved)) direct = candidate
+                    if (direct == null) direct = candidate
                 } else {
                     AppJournal.record(AppEvent.MATCH_RESTRICTED, provider)
                     viaSource += candidate
@@ -537,10 +720,9 @@ internal object FusionSearch {
                     (MixRank.source(song) !in nativeSources || MixRank.source(song) in enabled) &&
                     m.app.getSharedPreferences("fusion.tools",0).getBoolean("match",true)
             }
-            // Prefer an independent, playable non-subscription match. An unsigned
-            // Kugou entry has no direct transport here; it must not consume a retry.
+            // The public Kugou transport also serves eligible guest recordings.
             val publicMatch=ranked.firstOrNull {
-                it.cloud && !it.vip && it.provider in setOf(KW,BD,QS) && stillEnabled(it.provider)
+                it.cloud && !it.vip && it.provider in setOf(KW,BD,QS,KG,KG_APP) && stillEnabled(it.provider)
             }
             if (publicMatch!=null && !(guestTurnEnabled && guestMatches.cooling(
                 guestKey(song,MixRank.source(publicMatch)),android.os.SystemClock.elapsedRealtime()))) return publicMatch
@@ -549,26 +731,33 @@ internal object FusionSearch {
                 !direct.vip && MixRank.source(direct) in setOf("qq","netease") &&
                 stillEnabled(MixRank.source(direct))) return direct
             if (inputs.isNotEmpty() && viaSource.isNotEmpty()) {
+                val probes = RecoveryOrder.probes(song, viaSource, active, inputs, skip,
+                    sourceFirst = true, independent = independentOnly, scriptsOnly = true)
+                val sources = FusionScript.orderedSources(m.app).filter { it.ready }.associateBy { it.key }
+                fun valid(id: String) = stillEnabled(id) && policyAtSearch == RoutePolicy.get(m.app) &&
+                    inputs == FusionScript.playbackPlugins(m.app)
                 val hit = withTimeoutOrNull(8500L) {
-                    // Preserve match quality within each group. Unknown integrations
-                    // remain a fallback, without consuming the first three attempts.
-                    val order=if(RoutePolicy.get(m.app)!=RoutePolicy.SMART ||
-                        ScheduleStore.explicit(m.app,song)) viaSource else {
-                        val known=mutableMapOf<String,Boolean>()
-                        viaSource.sortedBy { candidate ->
-                            !known.getOrPut(MixRank.source(candidate)) { FusionScript.hasDeclaredInput(m.app,candidate) }
+                    val start = android.os.SystemClock.elapsedRealtime()
+                    val attempts = linkedSetOf<String>()
+                    for ((index, probe) in probes.withIndex()) {
+                        ensureActive()
+                        val plugin = probe.plugin ?: continue
+                        val source = sources[plugin.id] ?: continue
+                        val remaining = 8500L - (android.os.SystemClock.elapsedRealtime() - start)
+                        if (remaining < 250L) break
+                        val budget = sourceWindowMs(remaining, probes.size - index)
+                        val result = sourceForVip(listOf(probe.row), active, tried.getOrPut(plugin.tag) { mutableSetOf() }) { row ->
+                            val id = MixRank.source(row)
+                            if (!valid(id)) return@sourceForVip null
+                            AppJournal.record(AppEvent.MATCH_INPUT, id)
+                            attempts += plugin.tag
+                            val stream = FusionScript.resolve(m.app, row, only = source, budgetMs = budget, origin = song)
+                            AppJournal.record(if (stream == null) AppEvent.MATCH_MISS else AppEvent.MATCH_AUDIO, id)
+                            stream?.takeIf { valid(id) && it.provider == plugin.tag }?.copy(sourceAttempts = attempts.toList())
                         }
+                        if (result != null) return@withTimeoutOrNull result
                     }
-                    sourceForVip(order, active, tried) { row ->
-                        val id = MixRank.source(row)
-                        if (!stillEnabled(id)) return@sourceForVip null
-                        AppJournal.record(AppEvent.MATCH_INPUT, id)
-                        val budget=if(RoutePolicy.get(m.app)==RoutePolicy.SMART &&
-                            !FusionScript.hasDeclaredInput(m.app,row) && !ScheduleStore.explicit(m.app,song)) 1250L else 4000L
-                        val stream = FusionScript.resolve(m.app, row, skip, budgetMs=budget,origin=song)
-                        AppJournal.record(if (stream == null) AppEvent.MATCH_MISS else AppEvent.MATCH_AUDIO, id)
-                        stream?.takeIf { stillEnabled(id) }
-                    }
+                    null
                 }
                 if (hit != null) {
                     onSource(hit.first)

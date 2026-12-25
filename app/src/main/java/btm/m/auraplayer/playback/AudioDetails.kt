@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.playback
 
 import android.content.Context
@@ -14,12 +15,12 @@ data class AudioDetails(val codec: String = "", val sampleRate: Int = 0, val bit
     fun withFormat(format: Format?): AudioDetails {
         if (format == null) return this
         val mime = format.sampleMimeType
-        val extractedBits = pcmBits(format.pcmEncoding).takeIf { it > 0 }
-            ?: when (mime) {
-                "audio/flac" -> format.initializationData.firstNotNullOfOrNull { flacBits(it).takeIf { depth -> depth > 0 } }
+        // A decoder can output 16-bit PCM for a 24-bit file (or upconvert to float).
+        val extractedBits = when (mime) {
+                "audio/flac", "audio/x-flac" -> format.initializationData.firstNotNullOfOrNull { flacBits(it).takeIf { depth -> depth > 0 } }
                 "audio/alac" -> format.initializationData.firstNotNullOfOrNull { alacBits(it).takeIf { depth -> depth > 0 } }
                 else -> null
-            }
+            } ?: pcmBits(format.pcmEncoding).takeIf { it > 0 }
         return copy(
             codec = codecFor(mime).ifBlank { codec },
             sampleRate = format.sampleRate.takeIf { it > 0 } ?: sampleRate,
@@ -52,7 +53,7 @@ data class AudioDetails(val codec: String = "", val sampleRate: Int = 0, val bit
             else -> 0
         }
         fun codecFor(mime: String?) = when (mime) {
-            "audio/flac" -> "FLAC"
+            "audio/flac", "audio/x-flac" -> "FLAC"
             "audio/mpeg" -> "MP3"
             "audio/mpeg-L1" -> "MP1"
             "audio/mpeg-L2" -> "MP2"
@@ -91,7 +92,7 @@ data class AudioDetails(val codec: String = "", val sampleRate: Int = 0, val bit
                         val bytes = ByteArray(buffer.remaining()); buffer.get(bytes)
                         if (bits == 0) {
                             bits = when (mime) {
-                                "audio/flac" -> flacBits(bytes)
+                                "audio/flac", "audio/x-flac" -> flacBits(bytes)
                                 "audio/alac" -> alacBits(bytes)
                                 else -> 0
                             }

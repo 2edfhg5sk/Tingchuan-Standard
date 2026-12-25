@@ -79,6 +79,23 @@ object AuraSingQualcommNpu {
     fun socManufacturerName(): String =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else ""
 
+    fun isMediaTekSoC(
+        manufacturer: String = socManufacturerName(),
+        socModel: String = socModelName(),
+        hardware: String = Build.HARDWARE.orEmpty(),
+        board: String = Build.BOARD.orEmpty(),
+    ): Boolean {
+        val tokens = listOf(manufacturer, socModel, hardware, board).map { it.trim().lowercase() }
+        return tokens.any { it.contains("mediatek") || it.contains("dimensity") || it.contains("天玑") ||
+            it == "mtk" || Regex("(^|[^a-z0-9])(?:mt|k)6[0-9]{3}").containsMatchIn(it) }
+    }
+
+    internal fun mediaTekThreads(cores: Int, constrained: Boolean): Int =
+        if (constrained) cores.coerceIn(1, 2) else (cores - 1).coerceIn(1, 6)
+
+    internal fun trySystemAccelerator(mediaTek: Boolean, enabled: Boolean, constrained: Boolean) =
+        mediaTek && enabled && !constrained
+
     fun isQualcommSoC(
         manufacturer: String = socManufacturerName(),
         socModel: String = socModelName(),
@@ -153,10 +170,34 @@ object AuraSingQualcommNpu {
     }
 
     class AcceleratedSessionHandle(
-        val session: OrtSession,
-        val backendLabel: String,
+        session: OrtSession,
+        backendLabel: String,
         val runOptions: RunOptions? = null,
+        private var cpuFallback: (() -> AcceleratedSessionHandle)? = null,
     ) : AutoCloseable {
+        var session: OrtSession = session
+            private set
+        var backendLabel: String = backendLabel
+            private set
+        var reportBackend: ((String) -> Unit)? = null
+
+        fun infer(name: String, tensor: OnnxTensor): OrtSession.Result {
+            val inputs = mapOf(name to tensor)
+            return try {
+                runOptions?.let { session.run(inputs, it) } ?: session.run(inputs)
+            } catch (error: ai.onnxruntime.OrtException) {
+                val fallback = cpuFallback ?: throw error
+                cpuFallback = null
+                Log.w(TAG, "NNAPI rejected model input, retrying on CPU", error)
+                runCatching { session.close() }
+                val cpu = fallback()
+                session = cpu.session
+                backendLabel = cpu.backendLabel
+                reportBackend?.invoke(backendLabel)
+                session.run(inputs)
+            }
+        }
+
         override fun close() {
             kotlin.runCatching { runOptions?.close() }
             kotlin.runCatching { session.close() }
@@ -168,6 +209,7 @@ object AuraSingQualcommNpu {
     private const val BACKEND_QNN_GPU = "QNN_GPU"
     private const val BACKEND_XNNPACK = "XNNPACK"
     private const val BACKEND_CPU = "CPU"
+    private const val BACKEND_NNAPI = "MTK_NNAPI"
     private const val FAST_ENOUGH_MS = 250L
 
     /**
@@ -190,13 +232,21 @@ object AuraSingQualcommNpu {
         val env = OrtEnvironment.getEnvironment()
         val isElitePlus = isSnapdragon8EliteOrAbove()
         val cores = Runtime.getRuntime().availableProcessors()
-        val fastThreads = if (isElitePlus) cores.coerceIn(6, 8) else cores.coerceIn(4, 6)
+        val constrained = appContext.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true ||
+            appContext.getSystemService(android.os.PowerManager::class.java)?.isPowerSaveMode == true
+        val isMediaTek = isMediaTekSoC()
+        val nnapi = trySystemAccelerator(isMediaTek, useXnnpack, constrained)
+        val fastThreads = if (isMediaTek) mediaTekThreads(cores, constrained) else cores.coerceIn(1, when {
+            constrained -> 2
+            isElitePlus -> 8
+            else -> 6
+        })
         val socTag = socModelName().ifBlank { Build.HARDWARE.orEmpty().ifBlank { "arm64" } }
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
 
-        val qnnDir = if (preferQnn) ensureQnnRegistered(appContext) else null
+        val qnnDir = if (preferQnn && !isMediaTek) ensureQnnRegistered(appContext) else null
         val benchPrefs = appContext.getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
-        val benchKey = "${cacheTag}|${socTag}|${if (qnnDir != null) 1 else 0}|${if (useXnnpack) 1 else 0}|${if (isInt8Quantized) 1 else 0}"
+        val benchKey = "v3|$isMediaTek|$nnapi|${Build.VERSION.SDK_INT}|${Build.VERSION.INCREMENTAL}|$fastThreads|${cacheTag}|${socTag}|${if (qnnDir != null) 1 else 0}|${if (useXnnpack) 1 else 0}|${if (isInt8Quantized) 1 else 0}"
         val cachedWinner = benchPrefs.getString(benchKey, null)
 
         val allEpDevices = if (qnnDir != null) runCatching { env.epDevices }.getOrDefault(emptyList()) else emptyList()
@@ -205,6 +255,10 @@ object AuraSingQualcommNpu {
         val gpuDevices = qnnEpDevices.filter { it.device.type == OrtHardwareDevice.OrtHardwareDeviceType.GPU }
 
         fun openCandidate(tag: String): AcceleratedSessionHandle? = when (tag) {
+            BACKEND_NNAPI -> if (nnapi) tryCreateMediaTekSession(env, modelPath, fastThreads) {
+                benchPrefs.edit().putString(benchKey, BACKEND_CPU).apply()
+                createCpuSession(env, modelPath, false, fastThreads)
+            } else null
             BACKEND_QNN_HTP_STRICT -> if (qnnDir != null && npuDevices.isNotEmpty()) {
                 tryCreateQnnHtpSession(
                     appContext = appContext,
@@ -235,9 +289,10 @@ object AuraSingQualcommNpu {
 
         // First-run probe: measure candidate latency cleanly (only 1 session alive at a time).
         val candidates = buildList {
+            if (nnapi) add(BACKEND_NNAPI)
             if (qnnDir != null && npuDevices.isNotEmpty()) add(BACKEND_QNN_HTP_STRICT)
             if (qnnDir != null && gpuDevices.isNotEmpty()) add(BACKEND_QNN_GPU)
-            if (useXnnpack && !isInt8Quantized) add(BACKEND_XNNPACK)
+            if (useXnnpack && !isInt8Quantized && !constrained) add(BACKEND_XNNPACK)
             add(BACKEND_CPU)
         }
 
@@ -248,30 +303,28 @@ object AuraSingQualcommNpu {
             return handle
         }
 
-        var bestTag: String? = null
-        var bestHandle: AcceleratedSessionHandle? = null
+        var bestTag = BACKEND_CPU
         var bestMs = Long.MAX_VALUE
-
         for (tag in candidates) {
             val candidate = openCandidate(tag) ?: continue
-            val ms = measureSingleInferenceMs(env, candidate)
-            Log.i(TAG, "Backend benchmark [$cacheTag / $tag / ${candidate.backendLabel}]: ${ms}ms")
-            if (ms < bestMs) {
-                bestHandle?.close()
-                bestHandle = candidate
-                bestMs = ms
-                bestTag = tag
-                if (ms <= FAST_ENOUGH_MS && (tag == BACKEND_QNN_HTP_STRICT || tag == BACKEND_QNN_GPU)) {
-                    break
-                }
-            } else {
+            val ms = try {
+                measureSingleInferenceMs(env, candidate)
+            } finally {
                 candidate.close()
             }
+            Log.i(TAG, "Backend benchmark [$cacheTag / $tag]: ${ms}ms")
+            if (ms < bestMs) {
+                bestMs = ms
+                bestTag = tag
+                if (ms <= FAST_ENOUGH_MS && tag in setOf(BACKEND_QNN_HTP_STRICT, BACKEND_QNN_GPU)) break
+            }
         }
-
-        val finalTag = bestTag ?: BACKEND_CPU
-        val finalHandle = bestHandle ?: createCpuSession(env, modelPath, isElitePlus, fastThreads)
-        benchPrefs.edit().putString(benchKey, finalTag).apply()
+        // The driver can become unavailable between probing and opening the model.
+        val finalHandle = openCandidate(bestTag) ?: run {
+            bestTag = BACKEND_CPU
+            createCpuSession(env, modelPath, isElitePlus, fastThreads)
+        }
+        benchPrefs.edit().putString(benchKey, bestTag).apply()
         return finalHandle
     }
 
@@ -317,6 +370,23 @@ object AuraSingQualcommNpu {
         }.getOrDefault(Long.MAX_VALUE)
     }
 
+    // Exclude the Android reference CPU driver. ORT still handles unsupported ops
+    // on its own CPU backend. NNAPI can route to GPU or NPU, so do not label it NPU.
+    private fun tryCreateMediaTekSession(
+        env: OrtEnvironment, modelPath: String, threads: Int,
+        fallback: () -> AcceleratedSessionHandle,
+    ): AcceleratedSessionHandle? = runCatching {
+        OrtSession.SessionOptions().use { options ->
+            options.setIntraOpNumThreads(threads)
+            options.setInterOpNumThreads(1)
+            options.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            options.addConfigEntry("session.intra_op.allow_spinning", "0")
+            options.addNnapi(java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.CPU_DISABLED))
+            AcceleratedSessionHandle(env.createSession(modelPath, options), "联发科 NNAPI + CPU", cpuFallback = fallback)
+        }
+    }.onFailure { Log.w(TAG, "MediaTek NNAPI unavailable, trying CPU backends", it) }.getOrNull()
+
     private fun tryCreateXnnpackSession(
         env: OrtEnvironment,
         modelPath: String,
@@ -340,7 +410,7 @@ object AuraSingQualcommNpu {
                 options.close()
             }
         }.getOrNull() ?: return null
-        val label = if (isElitePlus) "XNNPACK (Oryon ${fastThreads}T)" else "XNNPACK (${fastThreads}T)"
+        val label = if (isMediaTekSoC()) "联发科 XNNPACK (${fastThreads}T)" else if (isElitePlus) "XNNPACK (Oryon ${fastThreads}T)" else "XNNPACK (${fastThreads}T)"
         return AcceleratedSessionHandle(xnnSession, label)
     }
 
@@ -364,7 +434,7 @@ object AuraSingQualcommNpu {
         } finally {
             cpuOptions.close()
         }
-        val label = if (isElitePlus) "Oryon CPU (${fastThreads}T)" else "CPU (${fastThreads}T)"
+        val label = if (isMediaTekSoC()) "联发科 CPU (${fastThreads}T)" else if (isElitePlus) "Oryon CPU (${fastThreads}T)" else "CPU (${fastThreads}T)"
         return AcceleratedSessionHandle(cpuSession, label)
     }
 

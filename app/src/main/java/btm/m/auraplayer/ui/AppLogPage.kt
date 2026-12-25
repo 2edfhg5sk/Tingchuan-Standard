@@ -91,7 +91,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private const val TAB_LIVE_LOGS = 0
+private const val TAB_LOGS = 0
 private const val TAB_CRASH_LOGS = 1
 private const val AUTO_REFRESH_INTERVAL_MS = 2000L
 
@@ -114,7 +114,10 @@ internal fun AppLogPage(
     val advancedMaterial = LocalAdvancedMaterialEnabled.current
     val runtimeShaderSupported = remember { isRuntimeShaderSupported() }
 
-    var activeTab by rememberSaveable { mutableIntStateOf(TAB_LIVE_LOGS) }
+    var activeTab by rememberSaveable { mutableIntStateOf(TAB_LOGS) }
+    var category by rememberSaveable { mutableIntStateOf(0) }
+    var platform by rememberSaveable { mutableIntStateOf(0) }
+    var filterDialog by remember { mutableIntStateOf(0) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var minLevelOrdinal by rememberSaveable { mutableIntStateOf(-1) }
@@ -149,18 +152,19 @@ internal fun AppLogPage(
         if (!isActive) return@LaunchedEffect
         loadingLogs = true
         if (refreshTick == 0) btm.m.auraplayer.data.AppJournal.record(btm.m.auraplayer.data.AppEvent.OPEN_LOGS)
-        val logs = AppLogManager.collectLogcat()
+        val logs = LogTimeline.collect()
         val crashes = AppLogManager.listCrashReports(context)
         logEntries = logs
         crashRecords = crashes
         loadingLogs = false
     }
 
-    LaunchedEffect(isActive, autoRefresh, activeTab) {
-        if (!isActive || !autoRefresh || activeTab != TAB_LIVE_LOGS) return@LaunchedEffect
+    val visible by app.visualChanges.collectAsState()
+    LaunchedEffect(isActive,autoRefresh,activeTab,visible,loadingLogs,refreshTick,exporting,exportSheetOpen) {
+        if (!visible || !isActive || loadingLogs || exporting || exportSheetOpen || !autoRefresh || activeTab != TAB_LOGS) return@LaunchedEffect
         while (true) {
             delay(AUTO_REFRESH_INTERVAL_MS)
-            logEntries = AppLogManager.collectLogcat()
+            logEntries = LogTimeline.collect(logEntries)
         }
     }
 
@@ -180,16 +184,15 @@ internal fun AppLogPage(
         AppLogLevel.entries.getOrNull(minLevelOrdinal)
     }
 
-    val filteredLogs = remember(logEntries, minLevel, searchQuery, auraTagsOnly, pinnedTag, newestFirst) {
-        val list = AppLogManager.filterEntries(
-            entries = logEntries,
-            minLevel = minLevel,
-            query = searchQuery,
-            auraTagsOnly = auraTagsOnly,
-            pinnedTag = pinnedTag,
-        )
-        if (newestFirst) list.asReversed() else list
+    val filters=LogFilters(minLevel,searchQuery,auraTagsOnly,pinnedTag,newestFirst,category,platform)
+    val entries=logEntries
+    val filtered by produceState<FilteredTimeline?>(null,entries,filters) {
+        value=withContext(Dispatchers.Default) { FilteredTimeline(entries,filters) }
     }
+    // Never export a previous query's result under a newly selected filter.
+    val view=filtered?.takeIf { it.filters==filters }
+    val filteredLogs=view?.rows.orEmpty()
+    val exportReady=!loadingLogs && view?.entries===entries
 
     val filteredCrashes = remember(crashRecords, searchQuery) {
         val q = searchQuery.trim()
@@ -199,13 +202,9 @@ internal fun AppLogPage(
         }
     }
 
-    val hasActiveFilter = minLevel != null || searchQuery.isNotBlank() || auraTagsOnly || !pinnedTag.isNullOrBlank()
-    val errorCount = remember(logEntries) {
-        logEntries.count { it.level == AppLogLevel.ERROR || it.level == AppLogLevel.ASSERT }
-    }
-    val warnCount = remember(logEntries) {
-        logEntries.count { it.level == AppLogLevel.WARN }
-    }
+    val hasActiveFilter = category!=0 || platform!=0 || minLevel != null || searchQuery.isNotBlank() || auraTagsOnly || !pinnedTag.isNullOrBlank()
+    val errorCount=filtered?.errors ?: 0
+    val warnCount=filtered?.warnings ?: 0
 
     val uiSummaryText = remember(uiStyle, settings.appGlassMaterial, advancedMaterial, runtimeShaderSupported) {
         val styleLabel = when (uiStyle) {
@@ -315,7 +314,7 @@ internal fun AppLogPage(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         exporting = true
-        val snapshotOptions = exportOptions
+        val snapshotOptions = exportOptions.copy(filteredLogcatOnly=hasActiveFilter && exportOptions.filteredLogcatOnly)
         val exportContext = buildExportContext()
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
@@ -364,7 +363,7 @@ internal fun AppLogPage(
     fun shareZipBundle() {
         if (exporting) return
         exporting = true
-        val snapshotOptions = exportOptions
+        val snapshotOptions = exportOptions.copy(filteredLogcatOnly=hasActiveFilter && exportOptions.filteredLogcatOnly)
         val exportContext = buildExportContext()
         scope.launch {
             val sharedFile = withContext(Dispatchers.IO) {
@@ -401,7 +400,7 @@ internal fun AppLogPage(
     }
 
     AppPage(
-        title = tr("app_logs", "运行日志"),
+        title = "诊断日志",
         onBack = back,
         actions = {
             MochiToolbarMenu(
@@ -441,9 +440,18 @@ internal fun AppLogPage(
                                 if (list.isEmpty()) {
                                     Toast.makeText(context, tr("app_logs_empty_copy", "当前没有可复制的日志"), Toast.LENGTH_SHORT).show()
                                 } else {
-                                    val text = AppLogManager.formatEntriesAsText(list, exportOptions.redactSensitive)
-                                    copyToClipboard(context, "听川 Logs", text)
-                                    Toast.makeText(context, tr("copied", "已复制"), Toast.LENGTH_SHORT).show()
+                                    val redact=exportOptions.redactSensitive
+                                    scope.launch {
+                                        val text=withContext(Dispatchers.Default) {
+                                            AppLogManager.formatEntriesAsText(list,redact).takeIf { it.toByteArray().size<=400_000 }
+                                        }
+                                        if(text==null) {
+                                            Toast.makeText(context,"内容过多，请缩小筛选范围或导出文本",Toast.LENGTH_LONG).show()
+                                        } else {
+                                            copyToClipboard(context,"听川日志",text)
+                                            Toast.makeText(context,tr("copied","已复制"),Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
                                 }
                             },
                         ),
@@ -468,28 +476,25 @@ internal fun AppLogPage(
         header = {
             Column(Modifier.fillMaxWidth()) {
                 SoftGlassHeaderTabs(
-                    tabs = listOf(
-                        tr("app_logs_tab_live", "实时日志"),
-                        crashTabLabel,
-                    ),
+                    tabs = listOf(tr("app_logs_tab_all", "全部日志"),crashTabLabel),
                     selected = activeTab,
-                    onSelected = { activeTab = it },
+                    onSelected = { if(activeTab!=it) { searchQuery=""; searchExpanded=false; activeTab=it } },
                 )
                 PlaylistHeaderSearchBar(
-                    query = searchQuery,
-                    expanded = searchExpanded,
-                    onQueryChange = { searchQuery = it },
-                    onExpandedChange = { expanded ->
-                        searchExpanded = expanded
-                        if (!expanded) searchQuery = ""
-                    },
-                    onSearch = { keyboard?.hide() },
-                    placeholder = if (activeTab == TAB_LIVE_LOGS) {
-                        tr("app_logs_search_hint", "搜索日志内容、标签或时间")
-                    } else {
-                        tr("app_logs_crash_search_hint", "搜索崩溃异常或文件名")
-                    },
-                )
+                        query = searchQuery,
+                        expanded = searchExpanded,
+                        onQueryChange = { searchQuery = it },
+                        onExpandedChange = { expanded ->
+                            searchExpanded = expanded
+                            if (!expanded) searchQuery = ""
+                        },
+                        onSearch = { keyboard?.hide() },
+                        placeholder = if (activeTab == TAB_LOGS) {
+                            tr("app_logs_search_hint", "搜索日志内容、标签或时间")
+                        } else {
+                            tr("app_logs_crash_search_hint", "搜索崩溃异常或文件名")
+                        },
+                    )
             }
         },
     ) { padding, scroll ->
@@ -508,7 +513,7 @@ internal fun AppLogPage(
             contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (activeTab == TAB_LIVE_LOGS) {
+            if (activeTab == TAB_LOGS) {
                 item("log_overview") {
                     LogOverviewCard(
                         totalCount = logEntries.size,
@@ -527,6 +532,19 @@ internal fun AppLogPage(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            if(hasActiveFilter)item("clear_filters") {
+                                MochiChip(label="清除筛选",selected=false,onClick={
+                                    category=0; platform=0; minLevelOrdinal= -1; searchQuery=""; auraTagsOnly=false; pinnedTag=null
+                                })
+                            }
+                            item("category") {
+                                MochiChip(label=if(category==0)"全部分类" else DiagnosticReader.groups[category],
+                                    selected=category!=0,onClick={ filterDialog=1 })
+                            }
+                            item("provider") {
+                                MochiChip(label=if(platform==0)"全部平台" else DiagnosticReader.names[platform],
+                                    selected=platform!=0,onClick={ filterDialog=2 })
+                            }
                             item("lvl_all") {
                                 MochiChip(
                                     label = tr("app_logs_level_all", "全部级别"),
@@ -591,7 +609,7 @@ internal fun AppLogPage(
                         ) {
                             Text(
                                 text = when {
-                                    loadingLogs -> tr("app_logs_loading", "正在读取进程日志…")
+                                    loadingLogs || view==null -> tr("app_logs_loading", "正在读取日志…")
                                     hasActiveFilter && logEntries.isNotEmpty() -> tr("app_logs_no_match", "没有符合当前筛选条件的日志")
                                     else -> tr("app_logs_empty", "暂无可显示的运行日志")
                                 },
@@ -670,7 +688,7 @@ internal fun AppLogPage(
         hasActiveFilter = hasActiveFilter,
         crashRecords = crashRecords,
         llmHistoryCount = llmHistoryCount,
-        exporting = exporting,
+        exporting = exporting || !exportReady,
         onDismiss = { exportSheetOpen = false },
         onSaveZip = {
             zipSaver.launch(AppLogManager.suggestedZipFileName())
@@ -678,6 +696,16 @@ internal fun AppLogPage(
         onShareZip = ::shareZipBundle,
     )
 
+    if(filterDialog!=0)AuraActionSheet(show=true,onDismissRequest={filterDialog=0},
+        title=if(filterDialog==1)"事件分类" else "音乐平台",initiallyExpanded=true) {
+        val groups=filterDialog==1
+        (if(groups)DiagnosticReader.groups else DiagnosticReader.names).forEachIndexed { index,label ->
+            Preference(label,if(index==(if(groups)category else platform))"已选中" else null) {
+                if(groups)category=index else platform=index
+                filterDialog=0
+            }
+        }
+    }
     // Mochi Sheet: Inspect single log entry
     selectedLogEntry?.let { entry ->
         val levelName = entry.level.name
@@ -726,11 +754,7 @@ internal fun AppLogPage(
                     ) { MochiText(tr("app_logs_filter_by_tag", "仅看此标签")) }
                     MochiButton(
                         onClick = {
-                            val text = if (exportOptions.redactSensitive) {
-                                AppLogManager.redactSensitiveText(entry.rawLine)
-                            } else {
-                                entry.rawLine
-                            }
+                            val text=AppLogManager.formatEntriesAsText(listOf(entry),exportOptions.redactSensitive)
                             copyToClipboard(context, entry.tag, text)
                             Toast.makeText(context, tr("copied", "已复制"), Toast.LENGTH_SHORT).show()
                         },
@@ -901,7 +925,7 @@ private fun LogOverviewCard(
                     text = when {
                         loading && totalCount == 0 -> tr("app_logs_loading", "正在读取进程日志…")
                         autoRefresh -> tr("app_logs_status_live", "实时跟踪中")
-                        else -> tr("app_logs_status_snapshot", "进程日志快照")
+                        else -> tr("app_logs_status_snapshot", "日志快照")
                     },
                     style = MiuixTheme.textStyles.body1,
                     fontWeight = FontWeight.SemiBold,
@@ -985,7 +1009,7 @@ private fun LogEntryCard(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = entry.tag.ifBlank { "logcat" },
+                text = entry.diagnosticGroup.ifBlank { entry.tag.ifBlank { "logcat" } },
                 modifier = Modifier.weight(1f),
                 style = MiuixTheme.textStyles.body2,
                 fontWeight = FontWeight.SemiBold,
@@ -1150,7 +1174,7 @@ private fun LogExportSheet(
             AuraSheetListCard {
                 val logcatLines = if (options.filteredLogcatOnly && hasActiveFilter) filteredLogCount else totalLogCount
                 ExportContentRow(
-                    title = tr("app_logs_item_logcat", "应用运行日志"),
+                    title = tr("app_logs_item_logcat", "诊断日志"),
                     subtitle = tr("app_logs_item_logcat_sub", "logs/app-logcat.txt · %d 条记录").format(logcatLines),
                     checked = LogExportItem.APP_LOGCAT in effectiveSelected,
                     enabled = !exporting,
@@ -1236,7 +1260,7 @@ private fun LogExportSheet(
                 if (hasActiveFilter && LogExportItem.APP_LOGCAT in effectiveSelected) {
                     MochiSheetListRow(
                         title = tr("app_logs_export_filtered_only", "仅包含当前筛选结果"),
-                        subtitle = tr("app_logs_export_filtered_only_sub", "仅导出符合当前搜索与级别条件的 %d 条日志").format(filteredLogCount),
+                        subtitle = tr("app_logs_export_filtered_only_sub", "仅导出符合当前筛选条件的 %d 条日志").format(filteredLogCount),
                         enabled = !exporting,
                         onClick = { onOptionsChange(options.copy(filteredLogcatOnly = !options.filteredLogcatOnly)) },
                         trailing = {

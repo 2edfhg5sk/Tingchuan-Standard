@@ -287,7 +287,7 @@ internal fun NeteaseListenReportPage(
                             ReportTopTrackCard(
                                 period = report.period,
                                 stat = top,
-                                onPlay = { model.play(queue, 0) },
+                                onPlay = { model.play(queue) },
                             )
                         }
                     }

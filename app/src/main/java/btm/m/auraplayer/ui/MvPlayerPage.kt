@@ -364,7 +364,7 @@ fun MvPlayerPage(key: String, model: AuraViewModel, back: () -> Unit) {
             song == null && hitTarget == null -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                 EmptyState(
                     title = tr("mv_unsupported_title", "该歌曲暂不支持 MV"),
-                    summary = tr("mv_unsupported_summary", "仅支持 QQ 音乐、网易云音乐、酷我、波点与酷狗概念版的在线歌曲"),
+                    summary = tr("mv_unsupported_summary", "仅支持 QQ 音乐、网易云音乐、酷我、波点与酷狗（概念版/音乐）的在线歌曲"),
                     action = tr("back", "返回"),
                     onAction = back,
                 )
@@ -490,7 +490,7 @@ private fun MvStage(
     val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
     val buffered = if (durationMs > 0L) (bufferedMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             MvVideoSurface(
                 controller = controller,

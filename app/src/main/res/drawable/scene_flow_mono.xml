@@ -1,0 +1,9 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="768" android:viewportHeight="768">
+    <group android:translateX="128" android:translateY="128">
+        <path android:pathData="@string/tc_flow_0" android:fillColor="#FFFFFF"/>
+        <path android:pathData="@string/tc_flow_1" android:fillColor="#FFFFFF"/>
+        <path android:pathData="@string/tc_flow_2" android:fillColor="#FFFFFF"/>
+        <path android:pathData="@string/tc_flow_3" android:fillColor="#FFFFFF"/>
+    </group>
+</vector>

@@ -16,6 +16,9 @@ enum class AuraSingPrimaryStem {
     INSTRUMENTAL,
 }
 
+internal fun AuraSingModel.readyOrFallback(ready: (AuraSingModel) -> Boolean): AuraSingModel? =
+    if (ready(this)) this else AuraSingModel.entries.firstOrNull { it != this && ready(it) }
+
 enum class AuraSingModel(
     val id: String,
     val labelKey: String,

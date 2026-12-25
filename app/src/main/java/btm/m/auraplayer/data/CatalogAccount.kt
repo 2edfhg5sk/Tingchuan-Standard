@@ -14,7 +14,7 @@ internal class LoginCode(val image:String,val url:String,val poll:suspend ()->Ku
 internal class CatalogAccount(private val app:AuraApplication, val id:String, private val scope:CoroutineScope) {
     private val vault=catalogVault(app,id)
     private val prefs=CatalogClient.prefs(app)
-    private val enabled get() = !app.settings.value.cloudDisabled
+    private val enabled get() = !app.settings.value.cloudDisabled && (id!=KG_APP || app.workshop.state.value.kugouPluginEnabled && KG_APP in app.settings.value.activePlatforms)
     private var task:Job?=null
     private var lastSync=0L
     private var page=0
@@ -23,8 +23,28 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
     var loginEpoch by mutableIntStateOf(0); private set
     private var dayKey = ""
     private var daySongs = emptyList<Song>()
-    var profile by mutableStateOf<MemberProfile?>(null); private set
+    private fun cachedProfile(): MemberProfile? {
+        if (!prefs.getBoolean("$id.saved", false)) return null
+        val uid = prefs.getString("$id.uid", "").orEmpty().trim().takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val name = prefs.getString("$id.name", "").orEmpty().trim().takeIf { it.isNotBlank() && it != "null" } ?: "用户"
+        val avatar = prefs.getString("$id.avatar", "").orEmpty()
+        val member = prefs.getString("$id.member", "").orEmpty().let {
+            when (it) { "true" -> true; "false" -> false; else -> null }
+        }
+        val expires = prefs.getString("$id.expires", "").orEmpty()
+        return MemberProfile(uid, name, null, member = member, avatar = avatar, expires = expires)
+    }
+    private fun persistProfile(next: MemberProfile?) {
+        val edit = prefs.edit()
+        if (next == null) {
+            edit.remove("$id.uid").remove("$id.name").remove("$id.avatar").remove("$id.member").remove("$id.expires").apply()
+        } else {
+            edit.putString("$id.uid", next.id).putString("$id.name", next.name).putString("$id.avatar", next.avatar)
+                .putString("$id.member", next.member?.toString().orEmpty()).putString("$id.expires", next.expires).apply()
+        }
+    }
     var saved by mutableStateOf(prefs.getBoolean("$id.saved",false)); private set
+    var profile by mutableStateOf(cachedProfile()); private set
     var busy by mutableStateOf(false); private set
     var message by mutableStateOf(""); private set
     var receipt by mutableStateOf(Receipt.UNKNOWN); private set
@@ -116,12 +136,12 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         modeHistory.clear()
         modeCovers.clear()
         loginEpoch++; dayKey = ""; daySongs = emptyList(); directory = null
-        task?.cancel();task=null;busy=false;profile=null;lastSync=0L;page=0
+        task?.cancel();task=null;busy=false;profile=cachedProfile();lastSync=0L;page=0
         receipt=Receipt.UNKNOWN;benefitOnly=false;automatic=false;message="";verify=null;verifyRetryDay="";unavailableCode=0;signedDays=emptySet();revision++
     }
     fun logout() {
         AppJournal.activity("ACCOUNT_LOGOUT", id)
-        stop(); vault.clear();saved=false
+        stop(); vault.clear();saved=false;profile=null;persistProfile(null)
         prefs.edit().remove("$id.saved").remove("$id.auto").apply()
     }
     fun resume() {
@@ -156,14 +176,14 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
             original==app.workshop.getSourceCredentials(SODA_PLUGIN_ID))
         acceptVerifiedLogin(original.cookie,verified)
     }
-    suspend fun conceptCode():LoginCode {
-        check(id==KG && enabled && !busy)
+    suspend fun kugouCode():LoginCode {
+        check((id==KG || id==KG_APP) && enabled && !busy)
         val api=app.concept
         val qr=api.qrCreate() ?: throw LoginIssue("未获取到二维码，请稍后重试或改用官网")
         return LoginCode(qr.imageBase64,qr.url) { api.qrCheck(qr.key) }
     }
-    suspend fun verifyConcept(result:KugouLoginResult,expectedRevision:Int) {
-        require(id==KG && enabled && !busy && result.ok && result.userId>0L && revision==expectedRevision)
+    suspend fun verifyConcept(result:KugouLoginResult,expectedRevision:Int, regular:Boolean=false) {
+        require(id==(if(regular) KG_APP else KG) && enabled && !busy && result.ok && result.userId>0L && revision==expectedRevision)
         val grant=musicWebSession(KG,result.cookie) ?: throw LoginIssue("授权信息不完整")
         check(grant.accountId==result.userId.toString())
         loginTrace(KG, "verify_start", "uid=${result.userId}")
@@ -173,7 +193,7 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         } catch(e:CancellationException){ throw e }
         catch(e:ProfileFailure){
             AppLogManager.traceMusicStage(e.stage); loginTrace(KG,"verify_failed","stage=${e.stage}")
-            if(e.stage=="verify_required") throw LoginIssue("酷狗要求安全验证，请打开酷狗概念版完成验证后重试")
+            if(e.stage=="verify_required") throw LoginIssue("酷狗要求安全验证，请到扫码的酷狗客户端完成验证后重试")
             throw e
         }
         catch(e:java.io.IOException){ AppLogManager.traceMusicStage("network_error"); loginTrace(KG,"verify_failed","network ${e.javaClass.simpleName}"); throw e }
@@ -182,7 +202,7 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         currentCoroutineContext().ensureActive()
         if(profile.id!=grant.accountId) { AppLogManager.traceMusicStage("account_mismatch"); loginTrace(KG,"verify_failed","account_mismatch"); throw LoginIssue("账号不一致，原账号未更改") }
         check(!busy && revision==expectedRevision)
-        acceptVerifiedLogin(grant.value,profile)
+        acceptVerifiedLogin(grant.value,profile,autoReceive = !regular)
         AppLogManager.traceMusicStage("saved")
     }
     suspend fun bodianCode():LoginCode {
@@ -278,29 +298,45 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         val (dev,iid)=sodaDevice()
         return runCatching { withContext(Dispatchers.IO) { SodaClient.recentlyPlayed(session,limit,dev,iid) } }.getOrDefault(emptyList())
     }
-    /** 汽水收藏的专辑/歌单（需登录）；空或失败返回空列表。 */
-    suspend fun sodaCollections():List<SodaCollection> {
-        if (id!=QS || !enabled || !saved) return emptyList()
-        val session=runCatching { withContext(Dispatchers.IO) { vault.read() } }.getOrDefault("")
-        if (session.isBlank()) return emptyList()
-        val (dev,iid)=sodaDevice()
-        return runCatching { withContext(Dispatchers.IO) { SodaClient.collections(session,dev,iid) } }.getOrDefault(emptyList())
+    /** Keep all pages in the account that started the request, including fallback reads. */
+    private suspend fun <T> sodaLibrary(read:(String,String,String,()->Unit)->List<T>):List<T> {
+        val epoch=loginEpoch
+        fun current()=id==QS && enabled && saved && epoch==loginEpoch
+        if (!current()) return emptyList()
+        return try {
+            val rows=withContext(Dispatchers.IO) {
+                val session=vault.read()
+                if (session.isBlank() || !current()) return@withContext emptyList<T>()
+                val (dev,iid)=sodaDevice()
+                val job=currentCoroutineContext()
+                read(session,dev,iid) {
+                    job.ensureActive()
+                    if (!current()) throw CancellationException("Account changed")
+                }
+            }
+            rows.takeIf { current() }.orEmpty()
+        } catch (e:CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (current()) throw e
+            emptyList()
+        } catch (_:Exception) { emptyList() }
     }
-    /** 汽水专辑曲目。 */
-    suspend fun sodaAlbumTracks(albumId:String):List<Song> {
-        if (id!=QS || !enabled || !saved) return emptyList()
-        val session=runCatching { withContext(Dispatchers.IO) { vault.read() } }.getOrDefault("")
-        if (session.isBlank()) return emptyList()
-        val (dev,iid)=sodaDevice()
-        return runCatching { withContext(Dispatchers.IO) { SodaClient.albumTracks(session,albumId,dev,iid) } }.getOrDefault(emptyList())
+    suspend fun sodaCollections():List<SodaCollection> = sodaLibrary { session,dev,iid,check ->
+        SodaClient.collections(session,dev,iid,check)
     }
-    /** 汽水歌单曲目（收藏的歌单等非账号歌单也走 /luna/playlist/detail）。 */
-    suspend fun sodaPlaylistSongs(playlistId:String):List<Song> {
-        if (id!=QS || !enabled || !saved) return emptyList()
-        val session=runCatching { withContext(Dispatchers.IO) { vault.read() } }.getOrDefault("")
-        if (session.isBlank()) return emptyList()
-        val (dev,iid)=sodaDevice()
-        return runCatching { withContext(Dispatchers.IO) { SodaClient.playlistDetail(session,playlistId,0,dev,iid).items } }.getOrDefault(emptyList())
+    suspend fun sodaAlbumTracks(albumId:String):List<Song> = sodaLibrary { session,dev,iid,check ->
+        check()
+        SodaClient.albumTracks(session,albumId,dev,iid)
+    }
+    suspend fun sodaPlaylistSongs(playlistId:String):List<Song> = sodaLibrary { session,dev,iid,check ->
+        try { SodaClient.playlistTracks(playlistId,session,dev,iid,check) }
+        catch (e:CancellationException) { throw e }
+        catch (_:Exception) {
+            SodaLists.collect(Song::key) { cursor ->
+                check()
+                SodaClient.playlistDetail(session,playlistId,cursor,dev,iid)
+            }
+        }
     }
     /** 酷我账号最近播放（/api/music/recentlisten/list）；失败或未登录返回空列表，由页面退回本机记录。 */
     suspend fun kuwoRecent(limit:Int = 40):List<Song> {
@@ -389,24 +425,25 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         }
         return out.distinctBy { it.key }
     }
-    fun acceptVerifiedLogin(session:String, next:MemberProfile) {
+    fun acceptVerifiedLogin(session:String, next:MemberProfile, autoReceive:Boolean=true) {
         require(enabled && session.isNotBlank() && next.id.isNotBlank())
         AppJournal.activity("ACCOUNT_LOGIN", id)
         loginTrace(id, "success", "uid=${next.id}")
         vault.save(session)
         stop(); saved=true; profile=next; checkedDay=""
-        // 酷狗登录后默认开启自动领取每日会员（仅对当前账号生效）；其它平台不写自动领取。
+        // 概念版登录后默认开启自动领取每日会员（仅对当前账号生效）；其它平台不写自动领取。
         prefs.edit().putBoolean("$id.saved",true).apply {
-            if (id==KG) putString("$id.auto",key(next.id)).remove("attempt.${key(next.id)}") else remove("$id.auto")
+            if (id==KG && autoReceive) putString("$id.auto",key(next.id)).remove("attempt.${key(next.id)}") else remove("$id.auto")
         }.apply()
+        persistProfile(next)
         refresh()
     }
-    private suspend fun kugouPage(session:String,me:MemberProfile,number:Int):MemberProfile {
+    private suspend fun kugouPage(session:String,me:MemberProfile,number:Int):MemberProfile = withContext(Dispatchers.IO) {
         val j=checkNotNull(app.concept.read(session,"/user/playlist",mapOf("page" to "$number","pagesize" to "50")))
         val rows=AccountWire.rows(j,"info","list","lists")
         val all=(me.lists.orEmpty()+AccountWire.kugouLists(rows)).distinctBy { it.key }.sortedByDescending { it.liked }
         val more=rows.length()>=50 && all.size>me.lists.orEmpty().size
-        return me.copy(lists=all,more=more)
+        me.copy(lists=all,more=more)
     }
     /** 云端歌单 CRUD 成功后同步本地账号歌单列表（不重新登录/不改登录态）。 */
     fun updateLists(lists: List<AccountList>, newMessage: String? = null) {
@@ -426,7 +463,7 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
                 val session=withContext(Dispatchers.IO) { vault.read() }.also { check(it.isNotBlank()) }
                 if (more) {
                     stage="下一页读取失败，请重试"
-                    profile=kugouPage(session,checkNotNull(profile),page+1);page++;return@launch
+                    profile=kugouPage(session,checkNotNull(profile),page+1);page++;persistProfile(profile);return@launch
                 }
                 val me=retryLoginRead {
                     when (id) {
@@ -440,6 +477,16 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
                 check(previous==null || me.id==previous.id)
                 if (id==BD || id==KW) {
                     profile=me;message="已同步 ${me.lists?.size ?: 0} 个歌单"
+                } else if (id==KG_APP) {
+                    val info = app.concept.read(session,"/user/vip/detail")
+                    val vip = AccountWire.kugouMembership(info)
+                    ensureActive()
+                    val enriched = if (vip.first == null) me else me.copy(member=vip.first,expires=vip.second)
+                    profile=enriched
+                    stage="酷狗歌单读取失败，请重试"
+                    profile=kugouPage(session,enriched,1)
+                    page=1
+                    message="已同步 ${profile?.lists?.size ?: 0} 个歌单"
                 } else if (id==QS) {
                     profile=me;message=if (me.lists==null) "资料已更新，平台未返回账号歌单" else "已同步 ${me.lists.size} 个歌单"
                 } else {
@@ -544,14 +591,21 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
                         else -> ""
                     }
                 }
+                persistProfile(profile)
                 lastSync=System.currentTimeMillis();revision++
             } catch (e:CancellationException) { throw e }
-            catch (_:LinkageError) { profile=null;receipt=Receipt.UNKNOWN;message="无法加载酷狗组件，已停止同步" }
+            catch (_:LinkageError) { profile=cachedProfile();receipt=Receipt.UNKNOWN;message="无法加载酷狗组件，已停止同步" }
             catch (e:Exception) {
                 if (e is ProfileFailure && e.stage=="verify_required")
-                    stage="酷狗要求安全验证，请打开酷狗概念版完成验证后重试"
+                    stage="酷狗要求安全验证，请到扫码的酷狗客户端完成验证后重试"
+                else if (e is ProfileFailure && e.stage=="provider_rejected")
+                    stage="账号验证暂时未通过，请稍后重试或重新登录"
                 loginTrace(id, "refresh_failed", "stage=$stage | ${e.javaClass.simpleName}")
-                if (stage.startsWith("账号") || stage.contains("安全验证")) { profile=null;receipt=Receipt.UNKNOWN;revision++ }
+                // Network/upstream failures must not look like a logout. Keep the encrypted
+                // session and the cached profile so the next resume can retry transparently.
+                if (profile == null) profile = cachedProfile()
+                if (stage.contains("安全验证")) receipt = Receipt.VERIFY
+                revision++
                 message=stage
             } finally { if (task===owner) busy=false }
         }
@@ -616,7 +670,7 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         val key = "$owner:$loginEpoch:$day"
         if (dayKey == key) return daySongs
         val rows = when (id) {
-            KG -> conceptFeed("/everyday/recommend", RecommendationRequest.conceptDay)
+            KG, KG_APP -> conceptFeed("/everyday/recommend", RecommendationRequest.conceptDay)
             BD -> (group?.let { listOf(it) } ?: run {
                 bodianHome()
                 bodianGroups()
@@ -635,19 +689,19 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         return if (dayKey == key) daySongs else emptyList()
     }
 
-    private suspend fun conceptFeed(path: String, params: Map<String, String>): List<Song> {
+    private suspend fun conceptFeed(path: String, params: Map<String, String>): List<Song> = withContext(Dispatchers.IO) {
         val owner = checkNotNull(profile).id
         val version = loginEpoch
-        check(enabled && id == KG && id in app.settings.value.activePlatforms)
-        val session = withContext(Dispatchers.IO) { vault.read() }
+        check(enabled && (id == KG || id == KG_APP) && id in app.settings.value.activePlatforms)
+        val session = vault.read()
         val response = checkNotNull(app.concept.read(session, path, params))
         check(enabled && profile?.id == owner && version == loginEpoch && id in app.settings.value.activePlatforms)
-        return conceptSongs(response, 0, daily=true).items
+        conceptSongs(response, 0, daily=true).items.map { it.forKugou(id) }
     }
 
     /** The account feed is not a daily list. Never fill missing entries from charts. */
     suspend fun suggestions(page: Int = 1): List<Song> {
-        if (id == KG) return conceptFeed("/personal/fm", RecommendationRequest.conceptRadio(page))
+        if (id == KG || id == KG_APP) return conceptFeed("/personal/fm", RecommendationRequest.conceptRadio(page))
         return bodianRead { BodianClient.suggestions(app, it, page) }
     }
     /** 波点相似歌曲：以已展示曲目为种子调 /rec/music/ip/relation；offset 为已载入条数，页号从 1 起。 */
@@ -733,8 +787,18 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
             val session=runCatching { vault.read() }.getOrDefault("")
             if (session.isNotBlank() && Regex("[0-9]{10,22}").matches(list.id)) {
                 val (dev,iid)=sodaDevice()
-                runCatching { SodaClient.playlistDetail(session,list.id,offset,dev,iid) }.getOrNull()
-                    ?: CatalogClient.query(app,QS,"playlist:${list.id}",offset)
+                try {
+                    var page=SodaClient.playlistDetail(session,list.id,offset,dev,iid)
+                    var empty=0
+                    while(page.items.isEmpty() && page.hasMore && empty++<4) {
+                        page=SodaClient.playlistDetail(session,list.id,page.nextOffset,dev,iid)
+                    }
+                    page
+                } catch (e:java.io.IOException) {
+                    if (offset!=0) throw e
+                    val tracks=CatalogClient.sodaDirectory("playlist:${list.id}")
+                    CloudPage(tracks,tracks.size,false,tracks.size)
+                }
             } else CatalogClient.query(app,QS,"playlist:${list.id}",offset)
         }
         val session=withContext(Dispatchers.IO) { vault.read() }
@@ -746,14 +810,17 @@ internal class CatalogAccount(private val app:AuraApplication, val id:String, pr
         val path=if (list.own) "/playlist/track/all/new" else "/playlist/track/all"
         val args=mapOf((if (list.own) "listid" else "global_collection_id") to list.id,
             "page" to (1+offset/CatalogClient.SIZE).toString(),"pagesize" to CatalogClient.SIZE.toString())
-        val j=checkNotNull(app.concept.read(session,path,args))
-        val rows=AccountWire.rows(j,"info","songs","list","tracks","songlist","song_list")
-        val page=CatalogClient.decode(JSONObject().put("lists",rows),KG,offset)
-        check(rows.length()==0 || page.items.isNotEmpty())
-        val data = j.optJSONObject("data") ?: j
-        val total = listOf(data.optInt("total"), data.optInt("total_count"), data.optInt("song_count"), j.optInt("total"))
-            .firstOrNull { it > 0 }
-        return if (total == null) page else page.copy(total = total, hasMore = rows.length() > 0 && page.nextOffset < total)
+        return withContext(Dispatchers.IO) {
+            val j=checkNotNull(app.concept.read(session,path,args))
+            val rows=AccountWire.rows(j,"info","songs","list","tracks","songlist","song_list")
+            val raw=CatalogClient.decode(JSONObject().put("lists",rows),KG,offset)
+            val page=raw.copy(items=raw.items.map { it.forKugou(id) })
+            check(rows.length()==0 || page.items.isNotEmpty())
+            val data = j.optJSONObject("data") ?: j
+            val total = listOf(data.optInt("total"), data.optInt("total_count"), data.optInt("song_count"), j.optInt("total"))
+                .firstOrNull { it > 0 }
+            if (total == null) page else page.copy(total = total, hasMore = rows.length() > 0 && page.nextOffset < total)
+        }
     }
 }
 

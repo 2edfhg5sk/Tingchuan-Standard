@@ -26,12 +26,7 @@ import kotlinx.coroutines.*
 import top.yukonga.miuix.kmp.basic.DropdownEntry
 import top.yukonga.miuix.kmp.basic.DropdownItem
 
-internal fun Appearance.mixBannerTarget() = when {
-    "netease" in mixSources || BD in mixSources -> HomeBannerTarget.NETEASE
-    "qq" in mixSources || KG in mixSources || KW in mixSources -> HomeBannerTarget.QQ
-    QS in mixSources -> HomeBannerTarget.NETEASE
-    else -> HomeBannerTarget.LOCAL
-}
+internal fun Appearance.mixBannerTarget() = mixBannerParent()
 
 internal fun Appearance.mixProfile() = HomeBannerProfile(localAvatarPath,
     localUserName.ifBlank { "全部平台" }, localHomeSignature)
@@ -44,6 +39,7 @@ internal fun ProviderSignIn(id: String, ready: Boolean = true, user: String? = n
         user != null -> "已登录：$user"
         !ready -> "正在验证账号…"
         id == QS -> sodaAccessSummary()
+        id == KG_APP -> "用酷狗音乐 App 扫码并在手机上确认"
         id == KG -> tr("kugou_login_summary", "用酷狗概念版 App 扫码并在手机上确认")
         id == BD -> tr("bodian_login_summary", "用波点音乐 App 扫码并在手机上确认")
         id == KW -> tr("kuwo_login_summary", "用酷我音乐 App 扫码并在手机上确认")
@@ -53,6 +49,7 @@ internal fun ProviderSignIn(id: String, ready: Boolean = true, user: String? = n
         "netease" -> tr("official_login", "网易云音乐官方登录")
         "qq" -> tr("qq_official_login", "QQ音乐官方登录")
         QS -> tr("qs_login", "汽水音乐登录")
+        KG_APP -> "酷狗音乐 App 扫码登录"
         KG -> tr("kugou_login", "酷狗概念版扫码登录")
         else -> "${sourceLabel(id)}登录"
     }, summary, ready, onClick = launch)
@@ -65,18 +62,24 @@ private fun MixStrip(songs: List<Song>, model: AuraViewModel) {
     }) { index -> model.playInOrder(songs, index) }
 }
 
+internal fun dailyCardTitle(id:String) = when (id) {
+    BD -> "潮趣日听"
+    QS -> "今日推荐"
+    else -> "每日推荐"
+}
+
 @Composable
 internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open: (String) -> Unit) {
-    val chosen=model.settings.value.mixSources
+    val chosen=model.settings.value.activeMixSources
     val platforms=nativeSources.filter { it in chosen }
     val kg = model.catalogAccount(KG)
     val qs = model.catalogAccount(QS)
-    val extra=listOf(BD,KW).map { model.catalogAccount(it) }
+    val extra=listOf(BD,KW,KG_APP).map { model.catalogAccount(it) }
     val library by rememberHomeLibrary(model)
     val qqRecent = platformSongs(model,"qq",true)
-    val kgRecent = platformSongs(model, KG, true)
+    val kgRecent = platformSongs(model, KG, true)+platformSongs(model,KG_APP,true)
     val qsRecent = platformSongs(model, QS, true)+platformSongs(model,BD,true)+platformSongs(model,KW,true)
-    val saved = if (model.settings.value.localTaste) library.favorites + platformSongs(model, KG, false) + platformSongs(model, QS, false)+platformSongs(model,BD,false)+platformSongs(model,KW,false) else emptyList()
+    val saved = if (model.settings.value.localTaste) library.favorites + platformSongs(model, KG, false) + platformSongs(model,KG_APP,false) + platformSongs(model, QS, false)+platformSongs(model,BD,false)+platformSongs(model,KW,false) else emptyList()
     val wyRecent=neteaseTimeline(model)
     val recent = remember(library.history, wyRecent, qqRecent, kgRecent, qsRecent,chosen,model.history.revision) {
         MixRank.timeline(library.history+wyRecent+qqRecent+kgRecent+qsRecent,chosen,model.history::recent).take(24)
@@ -84,26 +87,47 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
     val accounts = listOf(model.account?.userId, model.qqAccount?.userId, kg.profile?.id, qs.profile?.id)+extra.map { it.profile?.id }
     val personalized = model.settings.value.localTaste
     LaunchedEffect(chosen) { platforms.filter { it in catalogSources }.forEach { model.catalogAccount(it).resume() } }
-    val scope = listOf(chosen, accounts, model.app.qqEndpoint, AccountWire.today(), (extra + kg).map { it.loginEpoch })
+    val scope = listOf(chosen, accounts, model.app.qqEndpoint, AccountWire.today(), (extra + kg + qs).map { it.loginEpoch })
     val singles = remember(scope) { CloudSinglesState().apply { tracks=model.mixEdition.current(scope) } }
     val round = singles.refresh
-    val results = remember(scope, round) { mutableStateMapOf<String, List<Song>>() }
-    val labels = remember(scope, round) { mutableStateMapOf<String, String>() }
-    LaunchedEffect(scope, round) {
-        if ("netease" in chosen) model.refreshCloudHome(force = round > 0)
+    // A new batch belongs to the selected section, never to the whole home screen.
+    val pending = remember(scope, round) { mutableStateMapOf<String, List<Song>>() }
+    val results = remember(scope) { mutableStateMapOf<String, List<Song>>() }
+    val dailyRows = remember(scope) { mutableStateMapOf<String, List<Song>>() }
+    var retry by remember(scope) { mutableIntStateOf(0) }
+    val settings = model.settings.value
+    val target = settings.mixBannerTarget()
+    val layout = settings.homeLayout(if (target==HomeBannerTarget.NETEASE) HomeSectionTarget.NETEASE else HomeSectionTarget.QQ)
+    val sections = layout.order.filterNot { it in layout.hidden }
+    val sodaToday = rememberSodaToday(model, QS in platforms && model.cloudEnabled && qs.profile != null &&
+        "daily_radar" in sections, retry)
+    LaunchedEffect(scope, retry) {
+        for (id in platforms.filter { it != QS && it in catalogSources && dailyRows[it].isNullOrEmpty() }) launch {
+            val account=model.catalogAccount(id)
+            if (account.profile == null) return@launch
+            val rows=withTimeoutOrNull(18000) { loadSection {
+                when (id) {
+                    KW -> account.kuwoDaily()
+                    else -> account.dailyRecommendations()
+                }
+            } }.orEmpty()
+            ensureActive()
+            dailyRows[id]=rows
+        }
+    }
+    LaunchedEffect(scope) {
+        if ("netease" in chosen) model.refreshCloudHome(force = false)
         if ("qq" in chosen) model.refreshQqSpotlight()
         if ("qq" in chosen && model.qqRecommended.isEmpty()) model.refreshQq()
+    }
+    LaunchedEffect(scope,round) {
+        val newSongs = async(start=CoroutineStart.LAZY) { withTimeoutOrNull(17000) { loadSection { model.app.concept.newSongs(round) } }.orEmpty() }
+        if (platforms.none { it==KG || it==KG_APP }) newSongs.cancel()
         for (id in platforms) launch {
             val tracks = withTimeoutOrNull(18000) { loadSection {
                 when (id) {
-                    KG, BD -> {
-                        val account = model.catalogAccount(id)
-                        val daily = account.profile?.let { loadSection { account.dailyRecommendations() } }.orEmpty()
-                        if (daily.isNotEmpty()) {
-                            labels[id] = if (id == BD) "潮趣日推" else "每日推荐"
-                            daily
-                        } else if (id == KG) model.app.concept.newSongs(round) else extraDiscovery(model, id, round)
-                    }
+                    KG, KG_APP -> newSongs.await().map { it.forKugou(id) }
+                    BD -> extraDiscovery(model,id,round)
                     KW -> extraDiscovery(model,id,round)
                     QS -> withContext(Dispatchers.IO) { CatalogClient.sodaDirectory("") }
                     "qq" -> model.loadQqRecommendedSingles(round, emptySet())
@@ -111,42 +135,46 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
                 }
             } }.orEmpty()
             ensureActive()
-            results[id] = tracks
+            if(round==0 || id !in results)results[id]=tracks
+            pending[id]=tracks
         }
     }
-    val local = model.songs.take(60)
+    val local = remember(model.songs, round) {
+        val songs = model.songs
+        val first = if (songs.isEmpty()) 0 else (round * 25) % songs.size
+        List(minOf(60, songs.size)) { songs[(first + it) % songs.size] }
+    }
     val pools = listOf(local.filter { MixRank.source(it) in chosen }, results["netease"].orEmpty().ifEmpty { model.cloudDailySongs },
-        results["qq"].orEmpty().ifEmpty { model.qqDailySongs + model.qqNewSongs }, results[KG].orEmpty(), results[QS].orEmpty(),results[BD].orEmpty(),results[KW].orEmpty()).mapIndexed { i, tracks -> if ((listOf("local")+nativeSources)[i] in chosen) tracks else emptyList() }
+        results["qq"].orEmpty().ifEmpty { model.qqDailySongs + model.qqNewSongs }, results[KG].orEmpty(), results[QS].orEmpty(),results[BD].orEmpty(),results[KW].orEmpty(), results[KG_APP].orEmpty()).mapIndexed { i, tracks -> if ((listOf("local")+nativeSources)[i] in chosen) tracks else emptyList() }
     val mix = singles.tracks
+    val mixSource = model.singlesSource((listOf("local") + nativeSources).filter { it in chosen }, round,
+        mixed = true, reserve = remember(pools) { pools.flatten() })
     val margin = LocalAuraLayout.current.pageMargin
-    val settings = model.settings.value
-    val target = settings.mixBannerTarget()
-    val banner = settings.displayBanner(target)
+    val banner = settings.displayBanner(HomeBannerTarget.MIXED)
     val profile = settings.mixProfile()
     val bgStyle=banner.styleConfig().backgroundStyle
     val theme=if(top>0.dp && bgStyle!=HomeBackgroundStyle.DEFAULT) rememberHomeBannerTheme(banner.imagePath) else null
     val pull = rememberImmersiveHomePullState(enabled = top > 0.dp)
     val inset = if (top > 0.dp) margin else 0.dp
-    val layout = settings.homeLayout(if (target==HomeBannerTarget.NETEASE) HomeSectionTarget.NETEASE else HomeSectionTarget.QQ)
-    val sections = layout.order.filterNot { it in layout.hidden }
     val rowPadding = PaddingValues(horizontal = inset)
     val radios = listOfNotNull(
         rememberAccountRadio(model, KG, KG in platforms && "daily_radar" in sections),
+        rememberAccountRadio(model, KG_APP, KG_APP in platforms && "daily_radar" in sections),
         rememberAccountRadio(model, BD, BD in platforms && "daily_radar" in sections),
     )
     val showKuwo = KW in platforms && sections.any { it == "recommend" || it == "playlists" }
     var editorial by remember(showKuwo) { mutableStateOf(emptyList<CatalogShelf>()) }
-    LaunchedEffect(showKuwo, round) {
+    LaunchedEffect(showKuwo, scope) {
         if (showKuwo) editorial = loadSection { withContext(Dispatchers.IO) { KuwoClient.editorialLists() } }
     }
-    val loading = results.size < platforms.size
+    val loading = pending.size < platforms.size
     // Publish after all selected providers finish. Never reorder an active edition on history updates.
     var published by remember(scope,round) { mutableStateOf(round==0 && mix.isNotEmpty()) }
     LaunchedEffect(scope,round,loading,pools.any { it.isNotEmpty() }) {
         singles.loading=loading && !published
         if(!loading && !published) {
-            val ranked = HomeSingles.mixed(pools, null, emptyList(), emptyList())
-            singles.tracks=model.mixEdition.publish(scope,ranked)
+            singles.tracks=if(round==0)model.mixEdition.publish(scope,HomeSingles.mixed(pools,null,emptyList(),emptyList()))
+                else model.mixEdition.refresh(scope,pools,pending)
             published=singles.tracks.isNotEmpty()
             singles.loading=false
         }
@@ -155,28 +183,51 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
         model.openCollection(MusicCollection("mix:batch:$name",name,"",songs,pickerCover("",songs)))
     }
     val cards = buildList {
-        if(mix.isNotEmpty()) add(CloudSpotlightCard("mix", "为你合选", "推荐合辑", mix.first().artwork,
-            { openBatch("为你合选",mix) }, { model.playInOrder(mix,0) }))
+        val covers = mutableSetOf<String>()
+        fun cover(songs:List<Song>) = songs.firstOrNull { it.artwork.isNotBlank() && covers.add(it.artwork.substringBefore('?')) }?.artwork
+            ?: songs.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty()
+        val combined=mix.ifEmpty { HomeSingles.mixed(pools,null,emptyList(),emptyList()) }
+        if(combined.isNotEmpty()) add(CloudSpotlightCard("mix", "为你合选", "推荐合集", cover(combined),
+            { model.openRecommendations(MusicCollection("mix:batch:推荐合集", "推荐合集", "", combined,
+                pickerCover("", combined)), mixSource) }, { model.playRecommendations(combined, -1, mixSource) }))
         for (id in platforms) {
-            val tracks=pools[nativeSources.indexOf(id)+1]
-            if (tracks.isEmpty()) continue
+            val tracks=when(id) {
+                "netease" -> model.cloudDailySongs
+                "qq" -> model.qqDailySongs
+                QS -> sodaToday?.songs.orEmpty()
+                else -> dailyRows[id].orEmpty()
+            }
+            val title=dailyCardTitle(id)
             val name=sourceLabel(id)
-            add(CloudSpotlightCard(id,name,labels[id] ?: when(id){ KW, BD -> "曲库精选"; KG->"新歌速递"; QS->"随心听"; "qq"->"猜你喜欢"; else->"推荐单曲" },tracks.first().artwork,
-                { openBatch(labels[id] ?: name, tracks) }, { model.playInOrder(tracks, 0) }))
+            val loggedIn=when(id) {
+                "netease" -> model.account!=null
+                "qq" -> model.qqAccount!=null
+                else -> model.catalogAccount(id).profile!=null
+            }
+            if (id == QS && sodaToday != null && tracks.isNotEmpty() && loggedIn) {
+                add(CloudSpotlightCard("daily:$id", name, title, cover(tracks),
+                    { model.openFeed(sodaToday) }, { model.playFeed(sodaToday) }))
+            } else if (tracks.isNotEmpty() && loggedIn) {
+                add(CloudSpotlightCard("daily:$id",name,title,cover(tracks),
+                    { openBatch("$name · $title",tracks) }, { model.playInOrder(tracks) }))
+            } else {
+                val action:()->Unit = {
+                    if(!loggedIn) open(when(id) { "netease"->"login"; "qq"->"qq_login"; else->"catalog_login:$id" })
+                    else when(id) {
+                        "netease" -> model.refreshCloudHome(force=true)
+                        "qq" -> model.refreshQqSpotlight(force=true)
+                        else -> { retry++ }
+                    }
+                }
+                add(CloudSpotlightCard("daily:$id",name,title,cover(pools[nativeSources.indexOf(id)+1]),
+                    action, action, if(!loggedIn) "登录" else "重试"))
+            }
         }
-        for (radio in radios) {
-            val first = radio.songs.firstOrNull() ?: continue
-            val id = radio.playlist.provider
-            add(CloudSpotlightCard("radio:$id", sourceLabel(id), radio.playlist.name, first.artwork,
-                { model.openFeed(radio) }, { model.playFeed(radio) }))
-        }
-        if (recent.isNotEmpty() && "recent" !in layout.order) add(CloudSpotlightCard("recent","最近播放","继续听",recent.first().artwork,
-            { openBatch("最近播放",recent) }, { model.play(recent) }))
     }
     val playlists=MixRank.shelves(listOf(
         if("netease" in chosen) model.cloudRecommendedPlaylists.filter { it.section=="recommended" }.map { item -> MixFeature(item.title,item.artwork) { model.openCloudHomeItem(item) } } else emptyList(),
         if("qq" in chosen) model.qqRecommended.map { row -> MixFeature(row.name,row.artwork) { model.openCloudPlaylist(row) } } else emptyList(),
-        if(KG in chosen) listOf(MixFeature("酷狗频道",results[KG]?.firstOrNull()?.artwork.orEmpty()) { open("platform_explore:$KG:1") }) else emptyList(),
+        listOf(KG,KG_APP).filter { it in chosen }.map { id -> MixFeature(sourceLabel(id)+"频道",results[id]?.firstOrNull()?.artwork.orEmpty()) { open("platform_explore:$id:1") } },
         if(BD in chosen) listOf(MixFeature("波点歌单广场",results[BD]?.firstOrNull()?.artwork.orEmpty()) { open("platform_explore:$BD:1") }) else emptyList(),
         if(KW in chosen) editorial.take(4).map { row -> MixFeature(row.title, row.cover) { model.openDiscovery(KW, row, false) } }
             .ifEmpty { listOf(MixFeature("酷我分类频道", results[KW]?.firstOrNull()?.artwork.orEmpty()) { open("platform_explore:$KW:1") }) } else emptyList(),
@@ -199,9 +250,9 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
                     }
                 }
                 "singles" -> item(section) {
-                    CloudSinglesSection(model, singles, horizontalPadding = inset, accentOverride = theme?.takeIf { it.isCustom }?.accent,
+                    CloudSinglesSection(model, singles, source = mixSource, horizontalPadding = inset, accentOverride = theme?.takeIf { it.isCustom }?.accent,
                         sectionTitle = "跨平台精选", showSources = true)
-                    if (personalized && !loading && published) LocalEditionSection(model,
+                    if (personalized && mix.isNotEmpty()) LocalEditionSection(model,
                         (listOf("local") + nativeSources).filter { it in chosen }, pools.flatten() + mix + radios.flatMap { it.songs },
                         inset, recent = recent, saved = saved, combined = true)
                 }
@@ -251,7 +302,7 @@ private fun rememberMixLists(model: AuraViewModel): List<MixList> {
     val enabled = model.settings.value.mixSources
     val kg = model.catalogAccount(KG)
     val qs = model.catalogAccount(QS)
-    val extra=listOf(BD,KW).map { model.catalogAccount(it) }
+    val extra=listOf(BD,KW,KG_APP).map { model.catalogAccount(it) }
     val owners = listOf(model.account?.userId, model.qqAccount?.userId, kg.profile?.id, qs.profile?.id)+extra.map { it.profile?.id }
     val pins = remember(model.history.revision) { model.history.pins() }
     fun pinKey(row: MixList): String = cloudPinKey(row.source, owners[nativeSources.indexOf(row.source)].toString(), (row.cloud?.id ?: row.list?.key).toString())
@@ -274,7 +325,7 @@ internal fun rememberMixedLikes(model: AuraViewModel, full: Boolean, refresh: In
     val enabled = model.settings.value.mixSources
     val kg = model.catalogAccount(KG)
     val qs = model.catalogAccount(QS)
-    val extra=listOf(BD,KW).map { model.catalogAccount(it) }
+    val extra=listOf(BD,KW,KG_APP).map { model.catalogAccount(it) }
     val owners = listOf(model.account?.userId, model.qqAccount?.userId, kg.profile?.id, qs.profile?.id)+extra.map { it.profile?.id }
     val library = previewLibrary ?: rememberHomeLibrary(model).value
     val deviceLikes=remember(library.favorites,enabled,model.history.revision) {
@@ -391,13 +442,13 @@ internal fun MixCloud(model: AuraViewModel, padding: PaddingValues, open: (Strin
     val providers = nativeSources.filter { it in enabled }
     val kg = model.catalogAccount(KG)
     val qs = model.catalogAccount(QS)
-    val extra=listOf(BD,KW).map { model.catalogAccount(it) }
+    val extra=listOf(BD,KW,KG_APP).map { model.catalogAccount(it) }
     val users = listOf(model.account?.nickname, model.qqAccount?.nickname, kg.profile?.name, qs.profile?.name)+extra.map { it.profile?.name }
     val owners = listOf(model.account?.userId, model.qqAccount?.userId, kg.profile?.id, qs.profile?.id)+extra.map { it.profile?.id }
     val library by rememberHomeLibrary(model)
     val wy=neteaseTimeline(model)
     val qq=platformSongs(model,"qq",true)
-    val concept=platformSongs(model,KG,true)
+    val concept=platformSongs(model,KG,true)+platformSongs(model,KG_APP,true)
     val soda=platformSongs(model,QS,true)+platformSongs(model,BD,true)+platformSongs(model,KW,true)
     val history=remember(library.history,wy,qq,concept,soda,enabled,model.history.revision) {
         MixRank.timeline(library.history+wy+qq+concept+soda,enabled,model.history::recent)
@@ -476,7 +527,7 @@ internal fun MixCloud(model: AuraViewModel, padding: PaddingValues, open: (Strin
                         model.playCollection(model.playlistSortOrder(MIXED_LIKES).applyToPlaylist(favorites),content=null)
                     }),partial=merged.partial, origin="本机与云端"),
                 CloudQuickCardData("history","最近播放",history.size,history.firstOrNull()?.artwork.orEmpty(),MiuixIcons.Symbol.Notes.toImageVector(),history.isNotEmpty(),{ model.openCollection(MusicCollection("mix:recent","最近播放","",history,pickerCover("",history))) },if (history.isEmpty()) null else ({ model.play(history) })),
-                CloudQuickCardData("downloads","已下载",downloads.size,downloads.firstOrNull()?.artwork.orEmpty(),MiuixIcons.Symbol.Music1.toImageVector(),downloads.isNotEmpty(),manageDownloads,{ if(downloads.isNotEmpty()) model.playInOrder(downloads, 0) else manageDownloads() }),
+                CloudQuickCardData("downloads","已下载",downloads.size,downloads.firstOrNull()?.artwork.orEmpty(),MiuixIcons.Symbol.Music1.toImageVector(),downloads.isNotEmpty(),manageDownloads,{ if(downloads.isNotEmpty()) model.playInOrder(downloads) else manageDownloads() }),
                 CloudQuickCardData("lyrics","歌词收藏",fallbackIcon=MiuixIcons.Symbol.BookmarkSelected.toImageVector(),onClick={ open("lyric_bookmarks") }),
                 CloudQuickCardData("sources","平台组合",fallbackIcon=MiuixIcons.Symbol.Music1.toImageVector(),onClick={ open("cloud_settings") })
             ))
@@ -498,6 +549,7 @@ internal fun MixCloud(model: AuraViewModel, padding: PaddingValues, open: (Strin
                         Preference("排行榜","QQ音乐") { open("qq_charts") }
                     }
                     if(KG in enabled) Preference("会员中心","酷狗概念版") { open("catalog_login:$KG") }
+                    if(KG_APP in enabled) Preference("会员中心","酷狗音乐") { open("catalog_login:$KG_APP") }
                     if(QS in enabled) Preference("打开分享链接","汽水音乐") { open("catalog_search:$QS") }
                     Preference("管理平台组合") { open("cloud_settings") }
                 } else if(page==3) {
@@ -525,6 +577,7 @@ internal fun MixCloud(model: AuraViewModel, padding: PaddingValues, open: (Strin
                     if(rows.size>limit) Preference("查看更多歌单", "余下 ${rows.size-limit} 个") { limit+=24 }
                     else if(page!=2) {
                         if("netease" in enabled && model.cloudPlaylistsHasMore) Preference("加载更多 · 网易云音乐",enabled=!model.cloudPlaylistsLoading) {model.loadMoreCloudPlaylists()}
+                        if(KG_APP in enabled && model.regularKugouAccount.profile?.more==true) Preference("加载更多 · 酷狗音乐",enabled=!model.regularKugouAccount.busy) {model.regularKugouAccount.refresh(more=true)}
                         if(KG in enabled && kg.profile?.more==true) Preference("加载更多 · 酷狗概念版",enabled=!kg.busy) {kg.refresh(more=true)}
                     }
                 }

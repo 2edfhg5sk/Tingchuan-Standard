@@ -173,27 +173,37 @@ class PlatformScrobbleTrackerTest {
         for (field in listOf("kugouCloudWriteEnabled", "sodaCloudWriteEnabled", "bodianCloudWriteEnabled", "qqCloudWriteEnabled")) {
             assertTrue("缺少门控 $field", vm.contains("s.$field"))
         }
-        assertTrue(vm.contains("private suspend fun syncCatalogLike(song: Song, source: String, liked: Boolean)"))
-        assertTrue(vm.contains("restoreCatalogLike(source, key, snapshot)"))
+        assertTrue(vm.contains("syncCatalogLike(song, source, want) { sameAccount() && catalogCloudWriteAllowed(source) }"))
+        assertTrue(vm.contains("if (sameAccount()) restoreCatalogLike(source, key, snapshot)"))
         assertTrue(vm.contains("noteCloudWriteFailure(catalogWriteFailure(source, e))"))
-        val syncBody = vm.substringAfter("private suspend fun syncCatalogLike(").substringBefore("private fun sodaDeviceId(")
-        assertTrue(vm.contains("KW -> s.kuwoCloudWriteEnabled && catalogAccount(KW).saved"))
-        assertTrue(syncBody.contains("KuwoClient.setFavorite(app, cookie, id, liked)"))
+        val syncBody = vm.substringAfter("private suspend fun syncCatalogLike(").substringBefore("private fun kugouIdentity(")
+        assertTrue(syncBody.contains("valid: () -> Boolean"))
+        for (provider in listOf("KG, KG_APP", "QS", "BD", "KW", "PROVIDER_QQ")) {
+            val branch = syncBody.substringAfter("$provider -> {").substringBefore(10.toChar().toString() + "            }")
+            assertTrue(provider,branch.contains("verifyAccount()"))
+        }
+        assertTrue(syncBody.contains("requireCloudAck(KuwoClient.setFavorite(app, cookie, id, liked))"))
+        assertFalse(syncBody.contains("if (cookie.isBlank()) return"))
     }
 
-    @Test fun homeAutoRefreshTriggersOnceAndOnPlayback() {
+    @Test fun homeBatchesAdvanceOnExplicitRefreshOrAnotherEndSwipe() {
         val row = File("src/main/java/btm/m/auraplayer/ui/CatalogDetails.kt").readText(Charsets.UTF_8)
-        assertTrue(row.contains("endTriggeredBatch"))
-        assertTrue(row.contains("firstVisible>=columns-1"))
-        assertTrue(row.contains("requestMore?.invoke()"))
+        assertTrue(row.contains("recommendationSwipe(keys,onNearEnd"))
+        assertTrue(row.contains("!scroll.canScrollForward"))
+        val gesture=File("src/main/java/btm/m/auraplayer/ui/RecommendationSwipe.kt").readText()
+        assertTrue(gesture.contains("guard.begin(edge,scrolling"))
+        assertTrue(gesture.contains("guard.finish(endNow())"))
         val cloud = File("src/main/java/btm/m/auraplayer/ui/CloudHomePage.kt").readText(Charsets.UTF_8)
-        assertTrue(cloud.contains("val trackKeys = remember(tracks)"))
-        assertTrue(cloud.contains("lastPlaybackTrigger != currentKey"))
-        assertTrue(cloud.contains("snapshotFlow { model.current?.key }"))
+        val section=cloud.substringAfter("internal fun CloudSinglesSection(").substringBefore("internal fun QqHomePage(")
+        assertTrue(section.contains("state.requestRefresh()"))
+        assertTrue(section.contains("onNearEnd = refreshAction"))
+        assertTrue(section.contains("model.playRecommendations(tracks, it, source)"))
+        assertFalse(section.contains("model.current"))
         val local = File("src/main/java/btm/m/auraplayer/ui/LocalHomePage.kt").readText(Charsets.UTF_8)
-        assertTrue(local.contains("val mixKeys = remember(mix)"))
+        assertFalse(local.contains("snapshotFlow { model.current?.key }"))
+        assertTrue(local.contains("onClick = advanceMix"))
         val radio = File("src/main/java/btm/m/auraplayer/ui/ExtraHome.kt").readText(Charsets.UTF_8)
-        assertTrue(radio.contains("lastRadioPlay"))
+        assertFalse(radio.contains("lastRadioPlay"))
     }
 
     @Test fun liveUpdatesPermissionFallsBackToAppOp() {
@@ -222,8 +232,8 @@ class PlatformScrobbleTrackerTest {
         val kugou = File("src/main/java/btm/m/auraplayer/data/KugouGateway.kt").readText(Charsets.UTF_8)
         assertTrue(kugou.contains("private fun playlistListJson("))
         assertTrue(kugou.contains("conceptRequest") && kugou.contains("v7/get_all_list"))
-        assertTrue(kugou.contains("val listVer = playlistVersion(auth, device, dfid, listId) ?: 0L"))
-        assertTrue(kugou.contains("val dfid = ensureConceptDfid(session)\n        val cleanHash"))
+        assertTrue(kugou.contains("val listVer = playlistVersion(auth, device, dfid, listId, regular) ?: 0L"))
+        assertTrue(kugou.contains("val dfid = if (regular) ensureStandardDfid(session) else ensureConceptDfid(session)"))
 
         val tracker = File("src/main/java/btm/m/auraplayer/playback/PlatformScrobbleTracker.kt").readText(Charsets.UTF_8)
         assertTrue(tracker.contains("THRESHOLD(\"threshold\")"))
@@ -243,11 +253,12 @@ class PlatformScrobbleTrackerTest {
         assertTrue(vm.contains("playerQueueKeys"))
 
         val ui = File("src/main/java/btm/m/auraplayer/ui/CloudHomePage.kt").readText(Charsets.UTF_8)
-        assertTrue(ui.contains("val knownKeys = remember(state)"))
-        assertTrue(ui.contains("val triggeredKeys = remember(state)"))
-        assertTrue(ui.contains("if (currentKey == null || previous == null) return@collect"))
+        assertFalse(ui.contains("lastPlaybackTrigger"))
+        assertTrue(ui.contains("state.publish(candidates,limit)"))
+        assertTrue(ui.contains("if (singles.tracks.isNotEmpty() || !singles.loading) LocalEditionSection"))
         val radio = File("src/main/java/btm/m/auraplayer/ui/ExtraHome.kt").readText(Charsets.UTF_8)
-        assertTrue(radio.contains("triggeredRadioKeys"))
+        assertFalse(radio.contains("triggeredRadioKeys"))
+        assertTrue(radio.contains("model.playFeed(content, index)"))
         val cloudNames = File("src/main/java/btm/m/auraplayer/ui/CloudPlaylistWriteUi.kt").readText(Charsets.UTF_8)
         assertTrue(cloudNames.contains("KW -> \"酷我音乐\""))
         val support = File("src/main/java/btm/m/auraplayer/ui/SystemIslandSupport.kt").readText(Charsets.UTF_8)
@@ -260,7 +271,7 @@ class PlatformScrobbleTrackerTest {
         assertTrue(resolver.contains("resolveQishui(app, song)"))
         assertTrue(resolver.contains("BodianClient.mvInfoStrict"))
         val models = File("src/main/java/btm/m/auraplayer/data/MvModels.kt").readText(Charsets.UTF_8)
-        assertTrue(models.contains("provider == KG || provider == KW || provider == BD || provider == QS"))
+        assertTrue(models.contains("provider == KG || provider == KG_APP || provider == KW || provider == BD || provider == QS"))
         assertTrue(models.contains("parseSodaMvInfo"))
         val vm = File("src/main/java/btm/m/auraplayer/AuraViewModel.kt").readText(Charsets.UTF_8)
         assertTrue(vm.contains("cloudLikedConfirmed"))
@@ -288,3 +299,4 @@ class PlatformScrobbleTrackerTest {
         }
     }
 }
+

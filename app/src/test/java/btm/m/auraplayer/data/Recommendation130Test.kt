@@ -74,7 +74,11 @@ class Recommendation130Test {
         assertEquals("https://cdn.example.net/t.mp3?q=1",next.url.toString())
         assertNull(next.header("Cookie"));assertEquals("bytes=10-",next.header("Range"))
         assertEquals("https://example.org/b",FusionScript.audioRedirect(req,"/b").url.toString())
-        listOf("http://example.org/a","http://127.0.0.1/file","http://example.net:8080/","https://u@example.org/").forEach {
+        val local=FusionScript.audioRedirect(req,"http://127.0.0.1/file")
+        assertTrue(local.url.isHttps)
+        assertNull(local.header("Cookie"))
+        assertEquals("bytes=10-",local.header("Range"))
+        listOf("http://example.org/a","http://example.net:8080/","https://u@example.org/").forEach {
             assertTrue(runCatching { FusionScript.audioRedirect(req,it) }.isFailure)
         }
     }

@@ -96,6 +96,8 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
     var shizukuReady by remember { mutableStateOf(false) }
     var pendingEnableAfterPerm by remember { mutableStateOf(false) }
     var sendingTest by remember { mutableStateOf(false) }
+    var channelEnabled by remember { mutableStateOf(controller.channelEnabled()) }
+    var testStatus by remember(provider) { mutableStateOf("") }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -116,7 +118,8 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
         hasNotifPerm = controller.hasNotificationPermission()
         canPostLiveUpdates = controller.canPostLiveUpdates()
         runCatching { systemIslandLog(context, "lyrics_island_page", "provider=${provider.name} enabled=${config.enabled} canPostLive=$canPostLiveUpdates") }
-        controller.notifyPlaybackChanged()
+        controller.refreshNotificationAccess()
+        channelEnabled=controller.channelEnabled()
         if (!isAuraProvider) return
         protocolVersion = queryHyperFocusProtocolVersion(context)
         shizukuBinder = HyperIslandXmsfBypass.hasShizukuBinder()
@@ -243,11 +246,11 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
                         )
                         }
                         HyperIslandLyricsProvider.LIVE_UPDATE -> if (hasNotifPerm) {
-                            if (canPostLiveUpdates) liveUpdateLyricsSummary()
-                            else tr(
-                                "island_lyrics_live_update_needs_promotion",
-                                "已允许通知，但系统实时通知（Live Updates）权限未开放；已暂停单独歌词通知以避免与系统媒体卡片重复，封面与播放控制仍显示在系统媒体卡片/原子岛",
-                            )
+                            when {
+                                !channelEnabled -> "歌词通知类别已关闭，请在下方开启"
+                                canPostLiveUpdates -> liveUpdateLyricsSummary()
+                                else -> "逐句显示在通知栏。系统未开放实时通知，状态栏胶囊由系统决定。"
+                            }
                         } else {
                             tr("island_lyrics_live_update_needs_permission", "允许 听川 发送通知后，歌词才会显示")
                         }
@@ -275,7 +278,7 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
             }
         }
 
-        // Lyricon Provider connection state is shown only in HyperLyrics Enhanced mode.
+        // This is the same connection as the independent Lyricon settings page.
         item("island_lyrics_status_group") {
             BlurAnimatedVisibility(
                 visible = config.enabled && provider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED,
@@ -286,7 +289,7 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
                         LyriconProviderConnection.DISABLED -> tr("lyricon_provider_disabled", "未启用")
                         LyriconProviderConnection.CONNECTING -> tr("lyricon_provider_connecting", "正在连接 Lyricon Central")
                         LyriconProviderConnection.CONNECTED -> tr("lyricon_provider_connected", "已注册为 Lyricon Provider")
-                        LyriconProviderConnection.DISCONNECTED -> tr("lyricon_provider_disconnected", "等待 Lyricon Central，正在自动重试")
+                        LyriconProviderConnection.DISCONNECTED -> "未连接词幕，点此重试"
                     }
                     SettingRows("HyperIslandLyricsSettingsPage.lyricon_provider_group") {
                         field("lyricon_provider_status", tr("lyricon_provider_status", "Lyricon Provider 连接")) { rowTitle ->
@@ -321,13 +324,21 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
                         title = tr("island_lyrics_provider_live_update", "Android 实时通知（Live Updates）"),
                         summary = when {
                             !supportsPromotion -> tr("island_lyrics_live_update_legacy", "歌词显示在通知栏。状态栏歌词需要 Android 16 或更高版本")
-                            !canPostLiveUpdates -> tr(
-                                "island_lyrics_live_update_disabled",
-                                "当前系统未开放实时通知（Live Updates）权限，歌词通知已暂停以避免重复卡片；系统媒体卡片/原子岛仍可控制播放。通知分类里的“优先显示”只是渠道优先级，不等于实时通知权限",
-                            )
+                            !canPostLiveUpdates -> tr("island_lyrics_live_update_disabled",
+                                "系统未开放实时通知。普通歌词通知仍可用，点按管理显示权限。")
                             else -> tr("island_lyrics_live_update_allowed", "系统已允许实时通知。点击管理显示权限")
                         },
                     ) { openNotificationSettings(context, promotion = supportsPromotion) }
+                    Preference("歌词通知类别", when {
+                        !hasNotifPerm -> "请先开启应用通知"
+                        !channelEnabled -> "已关闭，点按开启歌词通知"
+                        else -> "管理通知栏、锁屏和静音显示"
+                    }) {
+                        val settings=Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            .putExtra(Settings.EXTRA_CHANNEL_ID, btm.m.auraplayer.playback.HyperIslandLyricsController.CHANNEL_ID)
+                        if(!hasNotifPerm || runCatching { context.startActivity(settings) }.isFailure)openNotificationSettings(context)
+                    }
                 }
 
                 if (!hasNotifPerm) {
@@ -349,8 +360,8 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
                         Preference(
                             title = rowTitle,
                             summary = if (sendingTest) {
-                                tr("island_lyrics_test_sending", "正在发送测试歌词通知…")
-                            } else {
+                                "正在核对系统通知…"
+                            } else if(testStatus.isNotBlank())testStatus else {
                                 tr(
                                     "island_lyrics_test_send_summary",
                                     "发送一条测试通知，查看当前的歌词显示效果",
@@ -368,16 +379,23 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
                             }
                             sendingTest = true
                             scope.launch {
-                                val result = controller.sendTestIsland()
-                                sendingTest = false
+                                val result = try { controller.sendTestIsland() }
+                                    catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+                                    catch(_:Exception){ HyperIslandPostResult.FAILED }
+                                    finally { sendingTest = false }
+                                channelEnabled=controller.channelEnabled()
                                 val message = when (result) {
+                                    HyperIslandPostResult.NOTIFICATION_ACTIVE -> "系统已保留普通歌词通知，请下拉通知栏查看"
+                                    HyperIslandPostResult.LIVE_ACTIVE -> "系统已将歌词设为实时通知"
+                                    HyperIslandPostResult.NOT_CONFIRMED -> "暂未在系统中查到歌词通知，请检查歌词通知类别"
                                     HyperIslandPostResult.POSTED -> tr("island_lyrics_test_sent", "已发送测试歌词通知")
                                     HyperIslandPostResult.POSTED_WITH_BYPASS -> tr("island_lyrics_test_sent_bypass", "已触发 Shizuku 绕过并投放超级岛歌词")
                                     HyperIslandPostResult.NO_NOTIFICATION_PERMISSION -> tr("island_lyrics_test_no_perm", "请先授予通知权限")
                                     HyperIslandPostResult.CHANNEL_DISABLED -> tr("island_lyrics_test_channel_disabled", "歌词通知渠道已关闭，请在系统通知设置中开启")
                                     HyperIslandPostResult.FAILED -> tr("island_lyrics_test_failed", "投放失败，请检查通知权限与通道状态")
                                 }
-                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                testStatus="上次测试 · $message"
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                             }
                         }
         
@@ -387,9 +405,9 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
                         ) {
                             Preference(
                                 title = tr("island_lyrics_dismiss_now", "撤下当前歌词通知"),
-                                summary = tr("island_lyrics_dismiss_now_summary", "清除当前显示的歌词通知"),
+                                summary = tr("island_lyrics_dismiss_now_summary", "本曲暂时隐藏，切歌后自动恢复"),
                             ) {
-                                controller.dismissCurrentIsland()
+                                controller.dismissForCurrentTrack()
                                 Toast.makeText(
                                     context,
                                     tr("island_lyrics_dismissed", "已撤下当前歌词通知"),
@@ -734,32 +752,8 @@ private fun IslandTranslationPreferences(config: HyperIslandLyricsConfig, store:
     }
 }
 
-private fun openNotificationSettings(context: Context, promotion: Boolean = false) {
-    runCatching { btm.m.auraplayer.data.AppJournal.activity("LIVE_UPDATES", "open_settings promotion=$promotion " + promotedPermissionDiagnostics(context)) }
-    if (promotion && Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
-        val promotionIntent = Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS)
-            .setData(Uri.parse("package:${context.packageName}"))
-            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (runCatching { context.startActivity(promotionIntent) }.isSuccess) {
-            btm.m.auraplayer.data.AppJournal.activity("LIVE_UPDATES_SETTINGS", "opened promotion page")
-            return
-        }
-        btm.m.auraplayer.data.AppJournal.activity("LIVE_UPDATES_SETTINGS", "promotion page unavailable; fallback app notifications")
-    }
-    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    if (runCatching { context.startActivity(intent) }.isFailure) {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }
-    }
-}
+private fun openNotificationSettings(context: Context, promotion: Boolean = false) =
+    openSystemNotificationSettings(context,promotion)
 
 private fun openShizukuApp(context: Context): Boolean {
     val candidates = listOf(

@@ -49,7 +49,7 @@ android {
         buildConfigField("String", "DOUYIN_CLIENT_KEY", "\"$douyinKey\"")
         // Optional client parameters are supplied locally. Never put server secrets in an APK.
         listOf("TING_UPDATE_CODE", "KG_SIGN_KEY", "KG_CODE", "KG_MID",
-            "KG_CONCEPT_KEY", "KG_RF", "KW_Q36").forEach { field ->
+            "KG_CONCEPT_KEY", "KG_RF", "KG_AUDIO_KEY", "KW_Q36").forEach { field ->
             val value = localProps.getProperty(field).orEmpty()
             require(value.matches(Regex("[A-Za-z0-9_-]{0,128}"))) { "Invalid local setting: $field" }
             buildConfigField("String", field, "\"$value\"")
@@ -57,9 +57,11 @@ android {
         applicationId = "app.tingchuan.player"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1021018
-        versionName = "1.4.46"
+        versionCode = 1021044
+        versionName = "1.4.72"
         buildConfigField("String", "BUILD_DATE", "\"$buildDate\"")
+        val updateChannelOverride = (project.findProperty("updateChannel") as String?).orEmpty().trim()
+        buildConfigField("String", "UPDATE_CHANNEL", "\"$updateChannelOverride\"")
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -94,6 +96,7 @@ android {
         }
     }
     buildTypes {
+        getByName("debug") { applicationIdSuffix = ".debug" }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -118,6 +121,7 @@ dependencies {
             implementation("com.bytedance.ies.ugc.aweme:$it:0.2.0.11")
         }
     }
+    implementation("io.github.dokar3:quickjs-kt-android:1.1.3")
     implementation("io.github.proify.lyricon:provider:0.1.85")
     implementation("com.github.Adonai:jaudiotagger:2.3.15")
     implementation("com.google.zxing:core:3.5.3")

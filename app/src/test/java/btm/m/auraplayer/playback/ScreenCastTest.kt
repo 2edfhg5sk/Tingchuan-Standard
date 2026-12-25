@@ -23,6 +23,21 @@ class ScreenCastTest {
         assertFalse(finishedRemotely(180000,2000,3000))
         assertTrue(finishedRemotely(180000,179000,0))
     }
+    @Test fun unexpectedStopRetainsOnlyTheInterruptedQueueOccurrence(){
+        val mark=CastInterruption(4,"same",14350L)
+        assertEquals(14350L,mark.forItem(4,"same",false))
+        assertNull(mark.forItem(4,"same",true))
+        assertNull(mark.forItem(5,"same",false))
+        assertNull(mark.forItem(4,"new",false))
+    }
+    @Test fun stoppedClockCanBeZeroStaleOrMovedByTheUser(){
+        assertEquals(13000L,castResumeAt(60000,0,13000))
+        assertEquals(3000L,castResumeAt(60000,3000,13000))
+        assertEquals(14000L,castResumeAt(60000,62000,14000))
+        assertEquals(11000L,castResumeAt(-1,11000,3000))
+        assertNull(castResumeAt(60000,0,-1))
+        assertNull(castResumeAt(60000,60000,62000))
+    }
     @Test fun supportsHourAndFractionalSeconds(){
         assertEquals(3612500L,transportMillis("01:00:12.500"))
         assertEquals(-1L,transportMillis("01:60:00"))

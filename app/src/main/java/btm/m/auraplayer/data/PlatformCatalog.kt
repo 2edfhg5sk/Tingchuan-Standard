@@ -88,10 +88,23 @@ internal data class PlatformCatalog(val seed: Song, val artistPage: Boolean) {
         }
         val source = request.seed
         if (!artistPage && provider == QS && offset == 0 && source.releaseId().matches(Regex("[0-9]{10,22}"))) {
-            val album = albumTracks(source.releaseId()).filter { it.isCatalog && it.provider == QS }
+            val album = cloudSection { albumTracks(source.releaseId()) }.orEmpty().filter { it.isCatalog && it.provider == QS }
                 .distinctBy { it.key }
             if (album.any { it.key == source.key }) {
                 return request.resolve(album) to CloudPage(album, album.size, false, album.size)
+            }
+        }
+        // KG albums are addressed by their own album id; a text search cannot list every
+        // track of an album whose name is not in the song titles. Fall back to search only
+        // when the album endpoint has nothing (or the seed is not in it).
+        if (!artistPage && (provider == KG || provider == KG_APP) && offset == 0 && source.releaseId().matches(Regex("[0-9]{1,18}"))) {
+            val album = try { albumTracks(source.releaseId()) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { emptyList() }
+                .filter { it.isCatalog && it.provider == provider }.distinctBy { it.key }
+            if (album.any { it.key == source.key }) {
+                val resolved = request.resolve(album)
+                val cover = album.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty()
+                return resolved.copy(seed = resolved.seed.copy(artwork = resolved.seed.artwork.ifBlank { cover })) to
+                    CloudPage(album, album.size, false, album.size)
             }
         }
         if (request.name.isBlank()) return request to CloudPage(emptyList(), 0, false)
@@ -108,8 +121,16 @@ internal data class PlatformCatalog(val seed: Song, val artistPage: Boolean) {
             if (result.nextOffset > cursor) cursor = result.nextOffset
             if (!more || batch.isNotEmpty()) break
         }
+        // Retry only once, keeping the primary cursor and strict release checks.
+        if (offset == 0 && !artistPage && term != request.name && batch.none { it.key != source.key }) {
+            val alternate = cloudSection { query(request.name, 0) }
+            batch += alternate?.items.orEmpty().filter { request.matches(it) && seen.add(it.key) }
+        }
         if (offset == 0) batch += (listOf(source) + local).filter { request.matches(it) && seen.add(it.key) }
         // Sparse pages can be followed by matches. Cap the scan even if a provider repeats forever.
-        return request to CloudPage(batch, cursor, more && cursor < 2000)
+        val cover = if (artistPage) "" else (batch + existing).firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty()
+        if (cover.isBlank()) return request to CloudPage(batch, cursor, more && cursor < 2000)
+        fun covered(row: Song) = if (row.artwork.isBlank()) row.copy(artwork = cover) else row
+        return request.copy(seed = covered(source)) to CloudPage(batch.map(::covered), cursor, more && cursor < 2000)
     }
 }

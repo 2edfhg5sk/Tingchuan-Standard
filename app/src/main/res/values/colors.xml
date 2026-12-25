@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <color name="intro_window">#F8F9FC</color>
+    <bool name="intro_light_bars">true</bool>
     <color name="widget_bg_fallback">#FF181822</color>
     <color name="widget_cover_placeholder_bg">#FF2B2A38</color>
     <color name="widget_title_color">#FFFFFFFF</color>

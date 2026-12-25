@@ -27,7 +27,7 @@ data class DspConfig(
     }
 }
 
-data class DspPreset(val id: String, val name: String, val description: String, val config: DspConfig, val core: Boolean = false)
+data class DspPreset(val id: String, val name: String, val description: String, val config: DspConfig, val core: Boolean = false, val referenceKey: String? = null)
 data class EqBandPreset(val id: String, val name: String, val band: EqBand)
 enum class SoundStyle { CLASSIC, BALANCED, ORIGINAL }
 
@@ -70,24 +70,24 @@ object BuiltInPresets {
     val all = listOf(
         DspPreset("reference", "Reference", "", DspConfig(bypass = true, preampDb = 0.0), true),
         // Deliberately different tonal/dynamic profiles; boosts stay within +5 dB per band.
-        DspPreset("warmth", "Warmth", "", DspConfig(bands = listOf(low(180.0, 3.2), peak(600.0, 1.0), high(4200.0, -2.8)), preampDb = -1.0, width = .94, crossfeed = .10, saturation = .14), true),
-        DspPreset("clarity", "Clarity", "", DspConfig(bands = listOf(low(120.0, -1.0), peak(320.0, -2.8), peak(2800.0, 3.0), high(9000.0, 2.0)), preampDb = -1.0, width = 1.04), true),
-        DspPreset("deep_bass", "Deep Bass", "", DspConfig(bands = listOf(low(65.0, 5.0), peak(180.0, 1.2), peak(400.0, -2.0), high(6500.0, -1.2)), preampDb = -1.5, thresholdDb = -18.0, ratio = 1.6, attackMs = 30.0, releaseMs = 180.0), true),
+        DspPreset("warmth", "Warmth", "", DspConfig(bands = listOf(low(180.0, 3.2), peak(600.0, 1.0), high(4200.0, -2.8)), preampDb = -1.5, width = .94, crossfeed = .10, saturation = .14), true),
+        DspPreset("clarity", "Clarity", "", DspConfig(bands = listOf(low(120.0, -1.0), peak(320.0, -2.8), peak(2800.0, 3.0), high(9000.0, 2.0)), preampDb = 0.0, width = 1.04), true),
+        DspPreset("deep_bass", "Deep Bass", "", DspConfig(bands = listOf(low(65.0, 5.0), peak(180.0, 1.2), peak(400.0, -2.0), high(6500.0, -1.2)), preampDb = -0.8, thresholdDb = -10.0, ratio = 1.6, attackMs = 30.0, releaseMs = 180.0), true),
         DspPreset("wide_stage", "Wide Stage", "", DspConfig(bands = listOf(low(150.0, .8), peak(700.0, -1.4), high(6500.0, 1.8)), preampDb = -1.0, width = 1.4), true),
-        DspPreset("j_pop", "J-Pop", "", DspConfig(bands = listOf(low(110.0, 2.2), peak(450.0, -2.0), peak(2200.0, 2.7), peak(6500.0, -.8), high(10000.0, 1.0)), preampDb = -1.0, width = 1.10, thresholdDb = -18.0, ratio = 1.35, attackMs = 18.0, releaseMs = 130.0)),
-        DspPreset("vocaloid", "Vocaloid", "", DspConfig(bands = listOf(low(75.0, 2.6), peak(700.0, -2.2), peak(1800.0, 1.2), peak(3800.0, -3.0, 1.2), high(10000.0, 2.4)), preampDb = -1.0, width = 1.24, saturation = .08, thresholdDb = -18.0, ratio = 1.25, attackMs = 12.0, releaseMs = 100.0)),
-        DspPreset("anime", "Anime Soundtrack", "", DspConfig(bands = listOf(low(80.0, 3.6), peak(400.0, -.8), peak(1600.0, 1.9), high(7500.0, 1.6)), preampDb = -1.0, width = 1.30)),
-        DspPreset("electronic", "Electronic", "", DspConfig(bands = listOf(low(60.0, 4.4), peak(140.0, 1.5), peak(400.0, -2.8), high(7500.0, 2.4)), preampDb = -1.5, width = 1.22, ratio = 1.8, thresholdDb = -18.0, attackMs = 28.0, releaseMs = 120.0)),
-        DspPreset("rock", "Rock", "", DspConfig(bands = listOf(low(110.0, 2.0), peak(350.0, 1.0), peak(1700.0, 2.8), peak(4500.0, -2.4), high(10000.0, -1.2)), preampDb = -1.0, width = 1.05, saturation = .18, ratio = 1.65, thresholdDb = -17.0, attackMs = 10.0, releaseMs = 110.0)),
-        DspPreset("acoustic", "Acoustic", "", DspConfig(bands = listOf(low(100.0, -1.2), peak(250.0, -2.2), peak(2400.0, 2.4), high(8500.0, 1.2)), preampDb = -1.0, width = .96, crossfeed = .12)),
-        DspPreset("classical", "Classical", "", DspConfig(bands = listOf(low(70.0, 1.0), peak(450.0, -.8), high(6000.0, .4)), preampDb = -1.0, width = 1.20, crossfeed = .04)),
-        DspPreset("jazz", "Jazz Lounge", "", DspConfig(bands = listOf(low(180.0, 2.2), peak(1000.0, 2.4), peak(3200.0, -1.0), high(6000.0, -2.8)), preampDb = -1.0, width = .90, crossfeed = .20, saturation = .10)),
-        DspPreset("piano", "Piano Solo", "", DspConfig(bands = listOf(low(90.0, -1.2), peak(320.0, -1.5), peak(1000.0, 1.6), peak(3000.0, -1.0), high(9000.0, 1.4)), preampDb = -1.0, width = 1.04, crossfeed = .08)),
-        DspPreset("live", "Live Recording", "", DspConfig(bands = listOf(low(90.0, 1.4), peak(350.0, -2.4), peak(2200.0, 2.1), high(8000.0, -2.4)), preampDb = -1.0, width = 1.36, crossfeed = .02)),
-        DspPreset("drums", "Drums", "", DspConfig(bands = listOf(low(70.0, 3.4), peak(260.0, -2.8), peak(1100.0, -1.4), peak(3200.0, 2.6, 1.0), high(9500.0, 1.4)), preampDb = -1.5, width = 1.12, saturation = .08, thresholdDb = -16.0, ratio = 1.7, attackMs = 35.0, releaseMs = 110.0)),
-        DspPreset("bass", "Bass Guitar", "", DspConfig(bands = listOf(low(65.0, 2.0), peak(140.0, 2.6, .9), peak(420.0, -2.2), peak(900.0, 2.4, 1.0), high(7500.0, -2.2)), preampDb = -1.5, width = .92, crossfeed = .06, saturation = .12, thresholdDb = -18.0, ratio = 1.8, attackMs = 22.0, releaseMs = 150.0)),
-        DspPreset("acoustic_guitar", "Acoustic Guitar", "", DspConfig(bands = listOf(low(80.0, -1.8), peak(210.0, -2.0, 1.1), peak(1200.0, 1.2, .9), peak(4200.0, 2.8, .9), high(11000.0, 2.0)), preampDb = -1.0, width = 1.08, crossfeed = .08)),
-        DspPreset("electric_guitar", "Electric Guitar", "", DspConfig(bands = listOf(low(95.0, -2.2), peak(280.0, 2.2, .9), peak(1400.0, 3.2, .85), peak(3200.0, 1.4, 1.0), high(6000.0, -3.4)), preampDb = -1.0, width = 1.02, crossfeed = .05, saturation = .20, thresholdDb = -17.0, ratio = 1.55, attackMs = 14.0, releaseMs = 120.0)),
+        DspPreset("j_pop", "J-Pop", "", DspConfig(bands = listOf(low(110.0, 2.2), peak(450.0, -2.0), peak(2200.0, 2.7), peak(6500.0, -.8), high(10000.0, 1.0)), preampDb = -0.6, width = 1.10, thresholdDb = -10.0, ratio = 1.35, attackMs = 18.0, releaseMs = 130.0)),
+        DspPreset("vocaloid", "Vocaloid", "", DspConfig(bands = listOf(low(75.0, 2.6), peak(700.0, -2.2), peak(1800.0, 1.2), peak(3800.0, -3.0, 1.2), high(10000.0, 2.4)), preampDb = -0.8, width = 1.24, saturation = .08, thresholdDb = -14.0, ratio = 1.25, attackMs = 12.0, releaseMs = 100.0)),
+        DspPreset("anime", "Anime Soundtrack", "", DspConfig(bands = listOf(low(80.0, 3.6), peak(400.0, -.8), peak(1600.0, 1.9), high(7500.0, 1.6)), preampDb = -1.5, width = 1.30)),
+        DspPreset("electronic", "Electronic", "", DspConfig(bands = listOf(low(60.0, 4.4), peak(140.0, 1.5), peak(400.0, -2.8), high(7500.0, 2.4)), preampDb = -1.5, width = 1.22, ratio = 1.8, thresholdDb = -10.0, attackMs = 28.0, releaseMs = 120.0)),
+        DspPreset("rock", "Rock", "", DspConfig(bands = listOf(low(110.0, 2.0), peak(350.0, 1.0), peak(1700.0, 2.8), peak(4500.0, -2.4), high(10000.0, -1.2)), preampDb = 0.0, width = 1.05, saturation = .18, ratio = 1.65, thresholdDb = -10.0, attackMs = 10.0, releaseMs = 110.0)),
+        DspPreset("acoustic", "Acoustic", "", DspConfig(bands = listOf(low(100.0, -1.2), peak(250.0, -2.2), peak(2400.0, 2.4), high(8500.0, 1.2)), preampDb = 0.0, width = .96, crossfeed = .12)),
+        DspPreset("classical", "Classical", "", DspConfig(bands = listOf(low(70.0, 1.0), peak(450.0, -.8), high(6000.0, .4)), preampDb = 0.0, width = 1.20, crossfeed = .04)),
+        DspPreset("jazz", "Jazz Lounge", "", DspConfig(bands = listOf(low(180.0, 2.2), peak(1000.0, 2.4), peak(3200.0, -1.0), high(6000.0, -2.8)), preampDb = 0.0, width = .90, crossfeed = .20, saturation = .10)),
+        DspPreset("piano", "Piano Solo", "", DspConfig(bands = listOf(low(90.0, -1.2), peak(320.0, -1.5), peak(1000.0, 1.6), peak(3000.0, -1.0), high(9000.0, 1.4)), preampDb = 0.0, width = 1.04, crossfeed = .08)),
+        DspPreset("live", "Live Recording", "", DspConfig(bands = listOf(low(90.0, 1.4), peak(350.0, -2.4), peak(2200.0, 2.1), high(8000.0, -2.4)), preampDb = -0.7, width = 1.36, crossfeed = .02)),
+        DspPreset("drums", "Drums", "", DspConfig(bands = listOf(low(70.0, 3.4), peak(260.0, -2.8), peak(1100.0, -1.4), peak(3200.0, 2.6, 1.0), high(9500.0, 1.4)), preampDb = -0.8, width = 1.12, saturation = .08, thresholdDb = -10.0, ratio = 1.7, attackMs = 35.0, releaseMs = 110.0)),
+        DspPreset("bass", "Bass Guitar", "", DspConfig(bands = listOf(low(65.0, 2.0), peak(140.0, 2.6, .9), peak(420.0, -2.2), peak(900.0, 2.4, 1.0), high(7500.0, -2.2)), preampDb = 0.0, width = .92, crossfeed = .06, saturation = .12, thresholdDb = -10.0, ratio = 1.8, attackMs = 22.0, releaseMs = 150.0)),
+        DspPreset("acoustic_guitar", "Acoustic Guitar", "", DspConfig(bands = listOf(low(80.0, -1.8), peak(210.0, -2.0, 1.1), peak(1200.0, 1.2, .9), peak(4200.0, 2.8, .9), high(11000.0, 2.0)), preampDb = 0.0, width = 1.08, crossfeed = .08)),
+        DspPreset("electric_guitar", "Electric Guitar", "", DspConfig(bands = listOf(low(95.0, -2.2), peak(280.0, 2.2, .9), peak(1400.0, 3.2, .85), peak(3200.0, 1.4, 1.0), high(6000.0, -3.4)), preampDb = 0.0, width = 1.02, crossfeed = .05, saturation = .20, thresholdDb = -10.0, ratio = 1.55, attackMs = 14.0, releaseMs = 120.0)),
     ).also { list -> list.forEach { it.config.validate() } }
 
     fun styled(config: DspConfig, style: SoundStyle): DspConfig {

@@ -20,13 +20,13 @@ import java.util.Locale;
  * Every by-name source used to carry a matcher of its own, and they drifted: NetEase and KuGou
  * gated on a duration window and ranked the rest, QQ and Kuwo had none. This is HyperLyrics
  * Enhanced's, so that the two modules agree on what a match is when they run side by side, and
- * it scores rather than gates:
+ * includes title, performer and version checks before ranking:
  *
- *   title  +50  one cleaned title equal to or containing the other
- *   artist +30  a credited name in common, either containing the other
+ *   title  +50  the same normalized title
+ *   artist +30  a credited name or explicit alias in common
  *   length +15 within 1.5s, +10 within 5s, -30 beyond - the live take is 25s off its studio one
  *   album  +10  the same album, +5 the same once edition words are stripped from the end
- *   tag    +20  "live" / "remastered" / "cover" / 翻唱 on both sides
+ *   tag    +20  matching performance tags, with timing or album evidence
  *
  * and a candidate is the song at 85. A right title by the right artist is 80 on its own: it has
  * to be the right length or on the right album as well. Another singer's song of the same name is
@@ -92,7 +92,7 @@ final class LyricMatch {
         private final int credits;
 
         Wanted(NcmLyrics.Query q) {
-            title = clean(q.title);
+            title = cleanTitle(q.title);
             artists = new ArrayList<>();
             int n = 0;
             for (String a : splitArtists(q.artist)) {
@@ -132,26 +132,13 @@ final class LyricMatch {
     }
 
     static int score(Candidate c, Wanted w) {
-        int score = 0;
-        if (w.durationMs > 0 && c.durationMs > 0) score += durationScore(w.durationMs, c.durationMs);
-        String t = clean(c.title);
-        // Both sides non-empty: a result whose title was all brackets cleans to "", and every
-        // title contains "".
-        if (!w.title.isEmpty() && !t.isEmpty()
-                && (w.title.equals(t) || t.contains(w.title) || w.title.contains(t))) {
-            score += 50;
-        }
-        if (hasCommonArtist(w.artists, cleanedArtists(c.artist))) score += 30;
-        score += albumScore(w.album, normalizeAlbum(c.album));
-        if (!w.features.isEmpty()) {
-            for (String f : features(c.title)) {
-                if (w.features.contains(f)) {
-                    score += 20;
-                    break;
-                }
-            }
-        }
-        return score;
+        if (w.title.isEmpty() || !w.title.equals(cleanTitle(c.title))) return 0;
+        if (!hasCommonArtist(w.artists, cleanedArtists(c.artist))) return 0;
+        if (!w.features.equals(features(c.title))) return 0;
+        int duration = w.durationMs > 0 && c.durationMs > 0 ? durationScore(w.durationMs, c.durationMs) : 0;
+        int album = albumScore(w.album, normalizeAlbum(c.album));
+        if (duration < 0 || (duration == 0 && album == 0)) return 0;
+        return 80 + duration + album + (w.features.isEmpty() ? 0 : 20);
     }
 
     private static int durationScore(long local, long remote) {
@@ -161,27 +148,42 @@ final class LyricMatch {
         return 10;
     }
 
-    private static final String[] FEATURES = {"live", "remastered", "翻唱", "cover"};
-
+    // Keep version markers separate from the base name. Whole English words avoid "Alive" -> "Live".
+    private static final java.util.regex.Pattern[] PERFORMANCE = {
+        marker("live", "现场(?:版)?|現場(?:版)?|演唱会|演唱會"),
+        marker("instrumental|karaoke|off vocal", "伴奏|纯音乐|純音樂"),
+        marker("cover", "翻唱"), marker("remix|mix", "混音"), marker("acoustic", "不插电"),
+        marker("demo", "样带"), marker("sped up", "加速"), marker("slowed", "降速|慢速"),
+        marker("remaster(?:ed)?", "重制版|重製版")
+    };
+    private static java.util.regex.Pattern marker(String english, String chinese) {
+        return java.util.regex.Pattern.compile("(?i)(?<![a-z])(?:" + english + ")(?![a-z])|" + chinese);
+    }
     private static List<String> features(String title) {
         List<String> out = new ArrayList<>();
-        String t = title == null ? "" : title.toLowerCase(Locale.ROOT);
-        for (String f : FEATURES) if (t.contains(f)) out.add(f);
+        String t = title == null ? "" : Normalizer.normalize(title, Normalizer.Form.NFKC);
+        for (int i = 0; i < PERFORMANCE.length; i++) {
+            if (PERFORMANCE[i].matcher(t).find()) out.add(String.valueOf(i));
+        }
         return out;
     }
 
     private static List<String> cleanedArtists(String artist) {
         List<String> out = new ArrayList<>();
-        for (String a : splitArtists(artist)) out.add(clean(a));
+        for (String a : splitArtists(artist)) {
+            out.add(clean(a));
+            String[] alias = TrackName.aliased(a);
+            if (alias != null) out.add(clean(alias[1]));
+        }
         return out;
     }
 
     private static boolean hasCommonArtist(List<String> local, List<String> remote) {
         for (String l : local) {
-            if (l.isEmpty()) continue;
+            if (l.isEmpty() || l.equals("unknown") || l.equals("<unknown>") || l.equals("未知歌手") || l.equals("未知艺术家")) continue;
             for (String r : remote) {
                 if (r.isEmpty()) continue;
-                if (l.equals(r) || r.contains(l) || l.contains(r)) return true;
+                if (l.equals(r)) return true;
             }
         }
         return false;
@@ -189,18 +191,31 @@ final class LyricMatch {
 
     static List<String> splitArtists(String value) {
         if (value == null) return new ArrayList<>();
-        return new ArrayList<>(Arrays.asList(value.split("[&,，、/／]")));
+        String text = Normalizer.normalize(value, Normalizer.Form.NFKC);
+        return new ArrayList<>(Arrays.asList(text.split("(?i)[&,、/;×]|\\s+(?:feat\\.?|ft\\.?|featuring)\\s+")));
     }
 
     private static final java.util.regex.Pattern BRACKETS =
-            java.util.regex.Pattern.compile("\\(.*?\\)|\\[.*?]|\\{.*?\\}");
+            java.util.regex.Pattern.compile("\\(.*?\\)|\\[.*?]|\\{.*?\\}|【.*?】");
     private static final java.util.regex.Pattern SPACE = java.util.regex.Pattern.compile("\\s+");
 
     /** Brackets out, lower case, simplified script, no whitespace at all. */
     static String clean(String input) {
         if (input == null) return "";
-        String s = BRACKETS.matcher(input).replaceAll("").trim().toLowerCase(Locale.ROOT);
+        String normalized = Normalizer.normalize(input, Normalizer.Form.NFKC);
+        String s = BRACKETS.matcher(normalized).replaceAll("").trim().toLowerCase(Locale.ROOT);
         return SPACE.matcher(NcmLyrics.folded(s)).replaceAll("");
+    }
+
+    private static final java.util.regex.Pattern TITLE_SUFFIX = java.util.regex.Pattern.compile(
+            "(?i)\\s+(?:feat\\.?|ft\\.?|featuring)\\s+.+$|\\s+[-–—]\\s+(?:live|acoustic|instrumental|remix|demo|完整版|单曲版|正式版)$");
+    private static final java.util.regex.Pattern TITLE_SPACING = java.util.regex.Pattern.compile("[·・’'‘“”「」《》]");
+    private static String cleanTitle(String input) {
+        if (input == null) return "";
+        String title = Normalizer.normalize(input, Normalizer.Form.NFKC);
+        String compact = clean(TITLE_SUFFIX.matcher(title).replaceAll(""));
+        String key = TITLE_SPACING.matcher(compact).replaceAll("");
+        return key.isEmpty() ? compact : key;
     }
 
     /** The album the same way, but word boundaries kept until the scoring strips suffixes. */
@@ -213,7 +228,7 @@ final class LyricMatch {
 
     private static int albumScore(String local, String remote) {
         String le = compact(local), re = compact(remote);
-        if (le.isEmpty() || re.isEmpty()) return 0;
+        if (le.isEmpty() || re.isEmpty() || le.equals("<unknown>") || le.equals("unknown") || le.equals("未知专辑")) return 0;
         if (le.equals(re)) return 10;
         String lb = compact(stripVersionSuffixes(local)), rb = compact(stripVersionSuffixes(remote));
         return !lb.isEmpty() && lb.equals(rb) ? 5 : 0;

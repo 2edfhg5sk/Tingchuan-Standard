@@ -1,5 +1,8 @@
 package btm.m.auraplayer.data
 
+import btm.m.auraplayer.playback.PlaybackStreams
+import btm.m.auraplayer.playback.ResolvedAudio
+
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -1061,8 +1064,8 @@ class NeteaseApi(
         }
         return parseSongs(songs).map { it.copy(playCount = counts[it.id] ?: 0) }.distinctBy { it.id }
     }
-    private fun parseAlbums(items: JSONArray, defaultArtistId: Long = 0L): List<CatalogAlbum> = List(items.length()) { i ->
-        val album = items.getJSONObject(i)
+    private fun parseAlbums(items: JSONArray, defaultArtistId: Long = 0L): List<CatalogAlbum> = (0 until items.length()).mapNotNull { i ->
+        val album = items.optJSONObject(i)?.takeIf { it.optLong("id") > 0L } ?: return@mapNotNull null
         val artist = album.optJSONObject("artist") ?: album.optJSONArray("artists")?.optJSONObject(0)
         val embeddedTracks = album.optJSONArray("songs")?.let(::parseSongs).orEmpty()
         CatalogAlbum(
@@ -1105,12 +1108,13 @@ class NeteaseApi(
         if (category == SearchCategory.ALL) {
             val pages = kotlinx.coroutines.coroutineScope {
                 val metadata = listOf(SearchCategory.SONG, SearchCategory.ALBUM, SearchCategory.ARTIST).map { type ->
-                    async { searchCategory(query, type) }
+                    async { cloudSection { searchCategory(query, type) } }
                 }
                 val lyrics = if (searchLyrics) async { cloudSection { searchCategory(query, SearchCategory.LYRICS) } } else null
                 metadata.map { it.await() } + listOfNotNull(lyrics?.await())
             }
-            return searchPreviews(pages)
+            if (pages.all { it == null }) throw IOException("NETEASE_SEARCH_FAILED")
+            return searchPreviews(pages.filterNotNull())
         }
         val response = request(if (category == SearchCategory.VOICE) "search" else "cloudsearch",
             mapOf("keywords" to query, "type" to "${category.apiType}", "limit" to "50", "offset" to "$offset"))
@@ -1123,28 +1127,44 @@ class NeteaseApi(
                 MusicSearchHit(it.id, category, it.title, it.artist, it.artwork, artistId = it.artistId) }
             SearchCategory.ARTIST -> {
                 val items = result.optJSONArray("artists") ?: JSONArray()
-                List(items.length()) { i -> val a = items.getJSONObject(i)
-                    MusicSearchHit(a.getLong("id"), category, a.optString("name"), "", a.optString("picUrl")) }
+                (0 until items.length()).mapNotNull { i ->
+                    val a = items.optJSONObject(i)?.takeIf { it.optLong("id") > 0L } ?: return@mapNotNull null
+                    MusicSearchHit(a.optLong("id"), category, a.optString("name"), "", a.optString("picUrl")) }
             }
             SearchCategory.PLAYLIST -> playlistHits(result.optJSONArray("playlists") ?: JSONArray(), "netease")
             SearchCategory.MV -> parseNeteaseMvSearch(response).let { (mvHits, total) ->
-                return CloudPage(mvHits.sortedByDescending { mvSearchScore(it, needle) }, offset + mvHits.size,
-                    mvHits.isNotEmpty() && (total == 0 || offset + mvHits.size < total), total.takeIf { it > 0 })
+                val count = result.optJSONArray("mvs")?.length() ?: 0
+                return CloudPage(mvHits.sortedByDescending { mvSearchScore(it, needle) }, offset + count,
+                    searchWindowHasMore(count, offset + count, 50, total, result.opt("hasMore") as? Boolean), total.takeIf { it > 0 })
             }
             SearchCategory.BLOG -> {
                 val items = result.optJSONArray("djRadios") ?: JSONArray()
-                List(items.length()) { i -> val a = items.getJSONObject(i)
-                    MusicSearchHit(a.getLong("id"), category, a.optString("name"), a.optJSONObject("dj")?.optString("nickname").orEmpty(), a.optString("picUrl")) }
+                (0 until items.length()).mapNotNull { i ->
+                    val a = items.optJSONObject(i)?.takeIf { it.optLong("id") > 0L } ?: return@mapNotNull null
+                    MusicSearchHit(a.optLong("id"), category, a.optString("name"), a.optJSONObject("dj")?.optString("nickname").orEmpty(), a.optString("picUrl")) }
             }
             SearchCategory.VOICE -> {
                 val items = result.optJSONArray("resources") ?: JSONArray()
-                List(items.length()) { i -> val a = items.getJSONObject(i); val b = a.optJSONObject("baseInfo") ?: a
+                (0 until items.length()).mapNotNull { i ->
+                    val a = items.optJSONObject(i) ?: return@mapNotNull null
+                    val b = a.optJSONObject("baseInfo") ?: a
                     MusicSearchHit(b.optLong("id", a.optLong("resourceId")), category, b.optString("name"),
                         b.optJSONObject("dj")?.optString("nickname").orEmpty(), b.optString("coverUrl")) }
             }
             else -> emptyList()
         }
-        return CloudPage(hits, offset + hits.size, hits.isNotEmpty() && result.optBoolean("hasMore", hits.size == 50))
+        val (items, countField) = when (category) {
+            SearchCategory.ALBUM -> "albums" to "albumCount"
+            SearchCategory.ARTIST -> "artists" to "artistCount"
+            SearchCategory.PLAYLIST -> "playlists" to "playlistCount"
+            SearchCategory.BLOG -> "djRadios" to "djRadiosCount"
+            SearchCategory.VOICE -> "resources" to "totalCount"
+            else -> "songs" to "songCount"
+        }
+        val count = result.optJSONArray(items)?.length() ?: 0
+        val total = result.optInt(countField, result.optInt("total")).takeIf { it > 0 }
+        return CloudPage(hits, offset + count,
+            searchWindowHasMore(count, offset + count, 50, total, result.opt("hasMore") as? Boolean), total)
     }
     private fun programSong(program: JSONObject): Song? {
         val song = program.optJSONObject("mainSong") ?: return null
@@ -1336,20 +1356,38 @@ class NeteaseApi(
         return trial != JSONObject.NULL && trial.toString().isNotBlank() && trial.toString() != "null"
     }
 
+    // Some servers return several rows. Permit a missing id only for a single legacy row.
+    private fun audioRow(response: JSONObject, id: Long): JSONObject? {
+        val rows = response.optJSONArray("data") ?: return null
+        if (rows.length() == 1) return rows.optJSONObject(0)?.takeIf { !it.has("id") || it.optLong("id") == id }
+        return (0 until rows.length()).asSequence().mapNotNull(rows::optJSONObject).singleOrNull { it.optLong("id") == id }
+    }
+
     private fun usableSongUrl(song: JSONObject?): String? =
         song?.optString("url")?.takeIf { it.isNotBlank() && it != "null" }
 
-    fun resolveBlocking(id: Long, level: String = "standard"): String {
-        val urlKey = "${cacheScope()}:$id:$level"
+    fun resolveBlocking(id: Long, level: String = "standard"): String =
+        resolveAudioBlocking(id, level).also { PlaybackStreams.records[id] = it.info }.url
+
+    internal fun forgetAudioUrl(id: Long, level: String, failedUrl: String) {
+        val key = "${cacheScope()}:$id:$level"
+        synchronized(resolvedUrlCache) {
+            // Another player or a quality probe may already have renewed this exact key.
+            if (resolvedUrlCache[key]?.url == failedUrl) resolvedUrlCache.remove(key)
+        }
+    }
+
+    internal fun resolveAudioBlocking(id: Long, level: String = "standard"): ResolvedAudio {
+        val scope = cacheScope()
+        val urlKey = "$scope:$id:$level"
         val now = System.currentTimeMillis()
         synchronized(resolvedUrlCache) {
             resolvedUrlCache[urlKey]?.takeIf { it.expiresAtMs > now }?.let { cached ->
-                btm.m.auraplayer.playback.PlaybackStreams.records[id] = cached.info
-                return cached.url
+                return ResolvedAudio(cached.url, cached.info)
             }
         }
         val response = requestBlocking("song/url/v1", mapOf("id" to "$id", "level" to level, "unblock" to "false"))
-        val primarySong = response.optJSONArray("data")?.optJSONObject(0) ?: throw IOException("UNAVAILABLE_SONG")
+        val primarySong = audioRow(response, id) ?: throw IOException("UNAVAILABLE_SONG")
         var selectedSong = primarySong
         var selectedLevel = level
 
@@ -1364,8 +1402,7 @@ class NeteaseApi(
             }
             for (fallbackLevel in fallbacks) {
                 val candidate = runCatching {
-                    requestBlocking("song/url/v1", mapOf("id" to "$id", "level" to fallbackLevel, "unblock" to "false"))
-                        .optJSONArray("data")?.optJSONObject(0)
+                    audioRow(requestBlocking("song/url/v1", mapOf("id" to "$id", "level" to fallbackLevel, "unblock" to "false")), id)
                 }.getOrNull() ?: continue
                 if (usableSongUrl(candidate) != null && !isTrialSong(candidate)) {
                     selectedSong = candidate
@@ -1388,21 +1425,21 @@ class NeteaseApi(
             selectedSong.optInt("bitDepth", selectedSong.optInt("bits")),
             isTrial = isTrial,
         )
-        btm.m.auraplayer.playback.PlaybackStreams.records[id] = streamInfo
         val url = usableSongUrl(selectedSong) ?: throw IOException("UNAVAILABLE_SONG")
         val parsed = url.toHttpUrl()
         // NetEase occasionally returns HTTP CDN URLs. HTTPS is supported by its CDN.
         val resolved = parsed.newBuilder().scheme("https").build().toString()
-        synchronized(resolvedUrlCache) {
+        if (scope != cacheScope()) throw IOException("ACCOUNT_CHANGED")
+        if (!isTrial && streamInfo.level == level) synchronized(resolvedUrlCache) {
             resolvedUrlCache[urlKey] = CachedStreamUrl(resolved, streamInfo, now + STREAM_URL_CACHE_MS)
         }
-        return resolved
+        return ResolvedAudio(resolved, streamInfo)
     }
     private fun parseAccount(profile: JSONObject) = CloudAccount(profile.getLong("userId"), profile.optString("nickname"), profile.optString("avatarUrl"))
-    internal fun parseSongs(array: JSONArray): List<Song> = List(array.length()) { i ->
-        val o = array.getJSONObject(i)
+    internal fun parseSongs(array: JSONArray): List<Song> = (0 until array.length()).mapNotNull { i ->
+        val o = array.optJSONObject(i)?.takeIf { it.optLong("id") > 0L } ?: return@mapNotNull null
         val artistData = o.optJSONArray("ar") ?: o.optJSONArray("artists") ?: JSONArray()
-        val artists = List(artistData.length()) { index -> artistData.getJSONObject(index).let {
+        val artists = (0 until artistData.length()).mapNotNull { index -> artistData.optJSONObject(index)?.let {
             SongArtist(it.optLong("id"), it.optString("name"), it.optString("picUrl").takeUnless { url -> url == "null" }.orEmpty())
         } }.filter { it.name.isNotBlank() }
         val album = o.optJSONObject("al") ?: o.optJSONObject("album") ?: JSONObject()

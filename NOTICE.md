@@ -1,10 +1,12 @@
-# 听川独立版 1.4.46 · 源码声明
+# 听川 1.4.72 · 源码声明
 
 本仓库基于 btm_m / ColdP 的 Aura Player，保留以下历史署名和许可。当前 Android 客户端使用应用 ID `app.tingchuan.player`。本次公开整理将部分服务参数移至本地配置，加入独立测试数据，保留 JNI 声明并排除缺少对应源码的第三方酷狗预编译库。历史记录中的版本名称、二进制分发说明和功能列表仅适用于各自对应版本。当前构建范围见 [构建说明](BUILD-TINGCHUAN.md)。
 
-本版修改涉及播放器、平台接入、云端歌单与收藏、构建配置及法律文档。网易云音乐、QQ 音乐、酷狗、汽水、波点、酷我等名称与标识归相应权利人。兼容性说明不代表授权或合作。
+本版修改涉及播放器、歌词与锁屏、动态横幅、局域网投放、平台接入、音源调度、缓存、构建配置及法律文档。网易云音乐、QQ 音乐、酷狗、汽水、波点、酷我等名称与标识归相应权利人。兼容性说明不代表授权或合作。
 
 [知识产权与侵权反馈](COPYRIGHT.md) · [隐私政策](PRIVACY.md) · [免责声明](DISCLAIMER.md)
+
+字体及其许可文件见 [faces](app/src/main/assets/faces)。音乐源适配、React 和其他组件的署名见[应用内声明](app/src/main/assets/NOTICE)，CryptoJS 的许可见 [LICENSE-crypto-js.txt](app/src/main/assets/LICENSE-crypto-js.txt)。赞赏码由本版维护者提供，用于项目支持说明。
 
 ---
 

@@ -837,6 +837,16 @@ internal object WidgetThemeEngine {
         val playX = trackStart + trackLen * progress
         val isLight = !palette.isDarkSurface
 
+        if (glowStyle.illustrated) {
+            val signature = btm.m.auraplayer.ui.player.SignatureProgress(
+                androidx.compose.ui.graphics.Color(palette.accentColor),
+                androidx.compose.ui.graphics.Color(palette.trackBgColor), isLight,
+            )
+            canvas.translate(trackStart, h * .5f)
+            signature.paint(canvas, glowStyle, trackLen, h / 22f, progress, 0f, false)
+            return out
+        }
+
         if (glowStyle == GlowProgressStyle.HYPER) {
             val cy = h / 2f
             val thickness = (h * 0.22f).coerceIn(4f, 9f)

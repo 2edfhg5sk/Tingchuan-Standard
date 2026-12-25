@@ -1,7 +1,9 @@
 Tingchuan standalone privacy policy
-Last revised: 2026-12-19 · 1.4.46
+Last revised: 2026-12-25 · 1.4.72
 
 This covers the Android standalone source maintained at 2edfhg5sk/Tingchuan-Standard. Other builds and external services may differ. Local playback works without an account.
+
+Completed tracks can be replayed from the local cache until eviction or manual clearing. During casting, manufacturer, model, software and firmware information reported by a receiver may appear in local diagnostics. Review logs before sharing. Compatibility mode may create temporary WAV files. Lock screen controls, floating lyrics and connected lyrics providers can expose playback information.
 
 ## Device data and permissions
 
@@ -18,13 +20,13 @@ Search, prefetch, quality checks, matching, artwork and lyrics may send titles, 
 
 ## Account changes and media transfer
 
-Heart and playlist sync default to off for all six services. Listening reports are separate. NetEase reporting defaults to on and may automatically report NetEase plays when signed in with cloud features enabled. Turn it off in NetEase settings. The other five services default to off. They may transmit track IDs, progress, playlist names and edits. Comments, reactions, follows, collections and check-ins send authorized requests. Optional automatic claims may run on returning to the app. Comments may show your name and avatar publicly and be stored locally. Disabling sync does not undo earlier actions.
+Heart and playlist sync default to off for all supported services. Listening reports are separate. NetEase reporting defaults to on and may automatically report NetEase plays when signed in with cloud features enabled. Turn it off in NetEase settings. The other services default to off. They may transmit track IDs, progress, playlist names and edits. Comments, reactions, follows, collections and check-ins send authorized requests. Optional automatic claims may run on returning to the app. Comments may show your name and avatar publicly and be stored locally. Disabling sync does not undo earlier actions.
 
 Cloud drive uploads send selected audio and file information. LAN discovery and casting can transmit audio, video, covers, lyrics and nearby track details over unencrypted connections to browsers or DLNA devices. Use trusted networks, disconnect afterwards and keep casting links private.
 
 ## Updates, feedback and logs
 
-Manual or optional automatic updates send platform, version and channel to app-update-server.app.workbuddy.host. Automatic updates default to off and may fetch packages on unmetered connections. Installation needs confirmation. Some builds lack service configuration.
+Manual or optional automatic updates send platform, version and channel to app-update-server.app.workbuddy.host. Automatic updates default to off unless the build includes an update code. You can disable them in settings. When enabled, the app may fetch packages on unmetered connections. Installation needs confirmation. Some builds lack service configuration.
 
 Local logs may include account IDs, navigation, tracks, playlists, device details, permissions and errors. Some logs rotate by size. Inspect exports before sharing. Feedback sends text, category, platform and version to the same service. Contact details and a diagnostic snapshot up to 2 MiB are optional. Replies use a ticket and receipt. Public answers may include a summary.
 

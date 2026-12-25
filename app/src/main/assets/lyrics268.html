@@ -17,7 +17,7 @@ progress{flex:1;min-width:0;height:6px;accent-color:#9ce8d3}#state{text-align:ri
 <footer><span id="pos">0:00</span><progress id="bar" value="0" max="1"></progress><span id="duration">0:00</span></footer></main>
 <script>
 (function(){
- var misses=0;
+ var misses=0,offline=0;
  function put(id,v){var n=document.getElementById(id);if(n.textContent!==v)n.textContent=v}
  function clock(ms){var s=Math.floor(ms/1000);return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
  function show(d){
@@ -30,12 +30,17 @@ progress{flex:1;min-width:0;height:6px;accent-color:#9ce8d3}#state{text-align:ri
  }
  function poll(){
   var x=new XMLHttpRequest();
-  x.open('GET',location.pathname+'/lines',true);x.timeout=3500;x.setRequestHeader('X-TC','1');
+  x.open('GET',location.pathname+'/lines',true);x.timeout=3500;x.setRequestHeader('X-TC','1');x.setRequestHeader('X-TC-Misses',String(misses));
   x.onloadend=function(){
-   try{if(x.status!==200)throw Error();show(JSON.parse(x.responseText));misses=0}
+   if(x.status===410||x.status===404||x.status===403){
+    put('state','手机已关闭歌词页');put('before','');put('line','');put('next','');put('title','听川');put('artist','');return
+   }
+   try{if(x.status!==200)throw Error();show(JSON.parse(x.responseText));misses=0;offline=0}
    catch(e){
-    misses++;put('state','连接中断 · 正在重试');
-    if(misses>=2){put('before','');put('next','');put('line','请检查 Wi-Fi 和手机上的临时地址');put('title','同步歌词');put('artist','')}
+    if(!misses)offline=Date.now();
+    misses++;
+    if(misses>=2)put('state','歌词同步暂停 · 等待手机');
+    if(Date.now()-offline>150000){put('state','请重新打开手机上的歌词地址');return}
    }
    setTimeout(poll,misses?Math.min(5000,misses*900):400)
   };x.send()

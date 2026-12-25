@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.widget
 

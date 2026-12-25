@@ -92,6 +92,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
         androidx.activity.compose.BackHandler {panel=""}
         LazyColumn(pageContentModifier(),contentPadding=padding){
             item { Preference("返回反馈", snapshot?.label) {panel=""} }
+            item { FeedbackMessage("ZIP 压缩包内容", "Tingchuan-diagnostics.zip · ${snapshot?.bytes ?: 0} 字节 · 诊断日志、应用事件、浏览器、DLNA、共享和蓝牙投放记录、实时 Logcat、音源及授权日志、崩溃记录与设备信息（默认脱敏）") }
             items(logs.size){i->
                 val row=logs[i]
                 FeedbackMessage(row.group+" · "+row.event,listOf(row.time,row.level,row.source,row.value).joinToString(" "))
@@ -105,15 +106,13 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
             Preference("填写反馈",draft.take(86).ifBlank{"描述操作步骤、实际表现或建议 · 5 至 2000 字"},!busy){
                 edit=draft;panel="edit"
             }
-            SwitchPreference("附上诊断日志",snapshot?.label ?: "默认不上传 · 仅限脱敏事件，最大 2 MiB",snapshot!=null,!busy){on->
+            SwitchPreference("附上诊断日志",snapshot?.label ?: "默认不上传 · ZIP 压缩包（含投放、音源、播放、崩溃等记录，超限保留近期内容），最大 2 MiB",snapshot!=null,!busy){on->
                 if(!on){snapshot=null;status="已取消附加日志"} else runTask{
-                    snapshot=withContext(Dispatchers.IO){
-                        LogSnapshot.build(AppJournal.read().asReversed().mapNotNull(DiagnosticReader::parse))
-                    }
-                    status=if(snapshot==null)"暂无可上传的事件" else "已选中诊断快照，提交前可在本机查看"
+                    snapshot=LogSnapshot.capture(c)
+                    status=if(snapshot==null)"暂无可上传的事件" else "已选中诊断快照，可在本机查看。若刚复现了新问题，请关闭再打开开关以更新快照"
                 }
             }
-            if(snapshot!=null)Preference("查看日志内容","仅发送预览中的事件，不含账号和链接",!busy){panel="preview"}
+            if(snapshot!=null)Preference("查看日志内容","ZIP 同时包含运行日志、崩溃记录与设备信息（默认脱敏）",!busy){panel="preview"}
             Preference("联系方式（选填）",draftContact?.let { f.contactKinds[it.kind]+" · 将随本条反馈提交，点按修改" }
                 ?: "仅关联本次反馈，不写入公开正文",!busy,startAction=studioIcon("edit")){openContact(null)}
             if(draftContact!=null)Preference("移除本次联系方式",enabled=!busy){draftContact=null}
@@ -145,8 +144,11 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
                 if(selected)chat?.let{thread->
                     FeedbackMessage("我的反馈 · "+if(thread.status=="unread")"待查看" else "已查看",thread.question)
                     if(thread.replies.isEmpty())Preference("等待开发者回复","点按上方会话可刷新",false){}
-                    thread.replies.forEach{reply->FeedbackMessage("开发者 · "+reply.time.take(10),reply.answer)}
-                    Preference("继续反馈","引用 #"+ticket.id+"，另建回执，不附带日志",!busy,startAction=studioIcon("edit")){
+                    thread.replies.forEach{reply->
+                        val who=if(reply.role=="user") "我" else reply.author.ifBlank{"开发者"}
+                        FeedbackMessage(who+" · "+reply.time.take(10),reply.answer)
+                    }
+                    Preference("回复开发者","在原反馈会话中继续对话，不新建反馈",!busy,startAction=studioIcon("edit")){
                         if(follow?.id!=ticket.id)message=""
                         follow=ticket;panel="reply"
                     }
@@ -169,23 +171,16 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
         }
     }
     follow?.let{ticket->
-        val prefix="补充反馈 #"+ticket.id+"\n"
-        val limit=2000-prefix.length
-        AuraInputSheet(panel=="reply","补充反馈 #"+ticket.id,{panel=""},{panel="confirmReply"},
-            summary="5 至 "+limit+" 字 · 仅引用编号，不沿用原联系方式。提交后可在新会话中单独关联。",confirmEnabled=f.followUp(ticket.id,message)!=null,confirmLabel="下一步"){
-            MochiFormField(message,{message=it.take(4000)},Modifier.fillMaxWidth(),label="补充说明",maxLines=5)
-        }
-        AuraConfirmationDialog(panel=="confirmReply","发送补充反馈？","将附上原反馈编号 #"+ticket.id+"、平台和版本，不发送原文、查询码或日志。公开答复可能展示问题摘要。","发送",{panel="reply"}){
-            panel=""
-            runTask {
-                val kind=f.categories.entries.firstOrNull{it.value==ticket.label}?.key ?: "other"
-                val result=try{withContext(Dispatchers.IO+NonCancellable){f.submit(c,kind,message,null,ticket.id)}}
-                    catch(e:CancellationException){throw e}
-                    catch(e:Exception){chatStatus=(e as? FeedbackFailure)?.hint ?: "回执未确认，请勿重复提交";throw e}
-                history=f.history(c)
-                message="";follow=null;status=result.second
-                active=result.first;chat=null;chatStatus="点按查看补充反馈"
+        AuraInputSheet(panel=="reply","回复开发者 · 反馈 #"+ticket.id,{if(!busy){panel="";follow=null}},{
+            if(!busy && f.valid(message.trim())) runTask {
+                withContext(Dispatchers.IO){ f.sendFollowup(c,ticket,message.trim()) }
+                message="";follow=null;panel=""
+                status="追问已发送，开发者回复后会继续显示在原会话中"
+                chat=withContext(Dispatchers.IO){ f.load(ticket) }
+                chatStatus="会话已刷新"
             }
+        },summary="5 至 2000 字 · 仅在本反馈会话内追加追问，不新建回执，不重新上传日志或联系方式。",confirmEnabled=!busy && f.valid(message.trim()),confirmLabel=if(busy)"发送中…" else "发送",dismissEnabled=!busy){
+            MochiFormField(message,{message=it.take(4000)},Modifier.fillMaxWidth(),label="回复内容",maxLines=5,enabled=!busy)
         }
     }
     if(panel=="contactKind")CompactActionPanel(true,{panel="";bind=null},"选择联系方式"){
@@ -226,10 +221,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
     AuraInputSheet(panel=="edit","填写反馈",{panel=""},{draft=edit.trim();panel=""},summary="5 至 2000 字 · 公开答疑可能展示问题摘要，请勿填写账号、密钥或联系方式。",confirmEnabled=f.valid(edit),confirmLabel="保存"){
         MochiFormField(edit,{edit=it.take(4000)},Modifier.fillMaxWidth(),label="问题描述",maxLines=5)
     }
-    AuraConfirmationDialog(panel=="send","确认发送给开发者？","将发送问题类型、正文、平台和版本。"+(if(logs.isEmpty())"不含日志。" else "包含预览的 "+logs.size+" 条诊断事件。")+(draftContact?.let { "将以本次反馈编号关联"+f.contactKinds[it.kind]+"，仅开发者可见。" } ?: "不附联系方式。")+"开发者公开答复时可能展示问题摘要。","发送",{panel=""}){
+    AuraConfirmationDialog(panel=="send","确认发送给开发者？","将发送问题类型、正文、平台和版本。"+(if(snapshot==null)"不含日志。" else "包含预览的 "+logs.size+" 条诊断记录与脱敏日志 ZIP 压缩包。")+(draftContact?.let { "将以本次反馈编号关联"+f.contactKinds[it.kind]+"，仅开发者可见。" } ?: "不附联系方式。")+"开发者公开答复时可能展示问题摘要。","发送",{panel=""}){
         panel=""
         runTask {
-            val attachment=snapshot?.text
+            val attachment=snapshot?.zip
             val entry=draftContact
             withContext(NonCancellable){
                 val result=withContext(Dispatchers.IO){f.submit(c,category,draft,attachment)}

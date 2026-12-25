@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.audio
 
 import android.content.BroadcastReceiver
@@ -46,9 +47,9 @@ data class EffectsState(
     val draftOriginal: DspConfig? = null,
     val pendingSelection: String? = null,
 ) {
-    val presets get() = BuiltInPresets.all + BuiltInPresets.smart + DspPreset("custom", "Custom", "", custom) + imported
+    val presets get() = BuiltInPresets.all + BuiltInPresets.smart + ReferencePresets.all + DspPreset("custom", "Custom", "", custom) + imported
     val current get() = presets.firstOrNull { it.id == selected } ?: BuiltInPresets.all.first()
-    val config get() = BuiltInPresets.styled(current.config, style)
+    val config get() = if (current.referenceKey != null) current.config else BuiltInPresets.styled(current.config, style)
     val featured get() = featuredPresets(presets, selected, counts, recent)
     val editableConfig get() = (if (selected == "custom") custom else current.config).let {
         if (it.bands.isEmpty()) it.copy(bands = listOf(60.0, 250.0, 1000.0, 4000.0, 12000.0).map { hz -> EqBand(hz, 0.0) }) else it
@@ -100,6 +101,7 @@ class EffectsStore(context: Context) {
     val usbVolumeHudEvent = usbVolumeHudEventMutable.asStateFlow()
     private var hudEventSeq = 0L
     @Volatile var realtimeConfig: DspConfig = mutable.value.config; private set
+    @Volatile var activeReferenceKey: String? = referenceKeyOf(mutable.value.selected); private set
     @Volatile var antiClippingEnabled: Boolean = mutable.value.antiClipping; private set
     @Volatile var usbExclusiveEnabled: Boolean = mutable.value.usbExclusive; private set
     @Volatile var usbBufferDurationMs: Int = normalizeUsbBufferMs(mutable.value.usbBufferMs); private set
@@ -274,6 +276,7 @@ class EffectsStore(context: Context) {
         val previous = mutable.value
         val next = block(previous)
         realtimeConfig = next.config
+        activeReferenceKey = referenceKeyOf(next.selected)
         antiClippingEnabled = next.antiClipping
         usbExclusiveEnabled = next.usbExclusive
         usbBufferDurationMs = normalizeUsbBufferMs(next.usbBufferMs)
@@ -294,6 +297,9 @@ class EffectsStore(context: Context) {
     }
 
     companion object {
+        private fun referenceKeyOf(selected: String): String? =
+            ReferencePresets.all.firstOrNull { it.id == selected }?.referenceKey
+
         fun normalizeUsbBufferMs(raw: Int): Int = when (raw) {
             40 -> 40
             200 -> 200

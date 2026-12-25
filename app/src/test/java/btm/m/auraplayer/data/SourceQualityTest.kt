@@ -9,6 +9,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SourceQualityTest {
+    @Test fun inFlightPreferenceAndCapStayBoundToTheOriginalRequest() {
+        val first = SourceQuality.Automatic(STANDARD, null)
+        val second = SourceQuality.Automatic(HIGH, null)
+        val capped = SourceQuality.Automatic(HIGH, STANDARD)
+        assertEquals(STANDARD, capped.target)
+        assertEquals(HIGH, second.target)
+        assertEquals(STANDARD, first.target)
+        assertNotEquals(first.key, capped.key)
+        assertNotEquals(second.key, capped.key)
+        assertNotEquals(first.key, second.key)
+        val hints = TierWindow<String>()
+        val key = TierWindow.Key("song",64000L,"first",first.key)
+        hints.remember(key, "128k", 20)
+        assertNull(hints.hit(key.copy(level=second.key), 21))
+        assertNull(hints.hit(key.copy(level=capped.key), 21))
+        assertEquals("128k", hints.hit(key, 21))
+    }
+
     @Test fun nearestAdvertisedTierIsNotAnExactHit() {
         assertTrue(SourceQuality.probeAlternative(HIRES,"320k",null,false))
         assertTrue(SourceQuality.probeAlternative(SURROUND,"flac",null,false))
@@ -34,6 +52,14 @@ class SourceQualityTest {
         assertEquals("flac", lx(HIGH,"128k","flac").first())
         assertEquals("320k", lx(STANDARD,"320k","flac").first())
         assertEquals("flac", lx(SURROUND).first())
+    }
+    @Test fun missingIntermediateTierUsesTheSameOrderForProbingAndPlayback() {
+        val advertised = listOf(MusicQuality.K128, MusicQuality.K320, MusicQuality.FLAC)
+        val order = musicSourceQualityFallbacks(MusicQuality.K192, advertised).filter { it in advertised }
+        assertEquals(listOf(MusicQuality.K320, MusicQuality.K128, MusicQuality.FLAC), order)
+        assertEquals(lx(HIGHER, "128k", "320k", "flac"), order.map { it.code })
+        assertEquals(order.map { it.code }, AudioQuality.nearest("192k", advertised.map { it.code }))
+        assertEquals(listOf("128k"), SourceQuality.choices(HIGHER, false, advertised.map { it.code }, HIGHER))
     }
     @Test fun noFallbackAboveMeteredCap() {
         assertEquals(listOf("128k"),SourceQuality.choices(HIRES,false,emptyList(),STANDARD))

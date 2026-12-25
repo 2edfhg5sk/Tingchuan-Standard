@@ -1,0 +1,33 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp" android:viewportWidth="768" android:viewportHeight="768">
+    <group android:translateX="128" android:translateY="128">
+        <path android:pathData="@string/tc_ink_0">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="107" android:startY="137" android:endX="158" android:endY="339"
+                    android:startColor="#678B80" android:centerColor="#214E51" android:endColor="#0D2225"/>
+            </aapt:attr>
+        </path>
+        <path android:pathData="@string/tc_ink_0_edge" android:fillColor="#FFFFFF" android:fillAlpha="0.47"/>
+        <path android:pathData="@string/tc_ink_1">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="246" android:startY="94" android:endX="319" android:endY="366"
+                    android:startColor="#4E6E68" android:centerColor="#203F43" android:endColor="#0F2529"/>
+            </aapt:attr>
+        </path>
+        <path android:pathData="@string/tc_ink_1_edge" android:fillColor="#FFFFFF" android:fillAlpha="0.47"/>
+        <path android:pathData="@string/tc_ink_2">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="329" android:startY="214" android:endX="377" android:endY="398"
+                    android:startColor="#55877E" android:centerColor="#15454C" android:endColor="#102524"/>
+            </aapt:attr>
+        </path>
+        <path android:pathData="@string/tc_ink_2_edge" android:fillColor="#FFFFFF" android:fillAlpha="0.47"/>
+        <path android:pathData="@string/tc_ink_3">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="180" android:startY="297" android:endX="237" android:endY="426"
+                    android:startColor="#FA845B" android:centerColor="#DE392A" android:endColor="#B52321"/>
+            </aapt:attr>
+        </path>
+        <path android:pathData="@string/tc_ink_3_edge" android:fillColor="#FFFFFF" android:fillAlpha="0.91"/>
+    </group>
+</vector>

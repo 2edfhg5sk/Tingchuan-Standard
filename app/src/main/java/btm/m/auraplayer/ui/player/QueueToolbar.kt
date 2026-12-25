@@ -97,6 +97,12 @@ internal fun QueueToolbar(
                     onEdit(null)
                 }
             }
+            if (!dynamic && model.canRefreshRecommendations && undo == null) {
+                QueueAction(if (model.refreshingRecommendations) "加载中" else "换一批", ink,
+                    enabled && !model.refreshingRecommendations, description = "刷新当前推荐队列") {
+                    model.refreshRecommendations()
+                }
+            }
             QueueAction("${model.queueIndex + 1} / ${visible.size}", ink, enabled && model.queueIndex in visible.indices,
                 description = tr("queue_locate", "定位当前歌曲"), highlight = true, onClick = onLocate)
             QueueAction(tr("queue_organize", "整理"), ink, enabled && visible.isNotEmpty()) {

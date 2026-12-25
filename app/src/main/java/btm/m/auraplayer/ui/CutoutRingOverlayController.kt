@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.ui
 
@@ -303,6 +304,8 @@ class CutoutRingOverlayController(
                 val delayMs = when {
                     !currentConfig.enabled || !screenInteractive -> 500L
                     inTempVol -> 80L
+                    app.lowPower && currentConfig.content == CutoutRingContent.AUDIO_LEVEL -> 90L
+                    app.lowPower && currentConfig.content == CutoutRingContent.SONG_PROGRESS -> 350L
                     currentConfig.content == CutoutRingContent.AUDIO_LEVEL -> 33L
                     currentConfig.content == CutoutRingContent.SONG_PROGRESS -> 100L
                     currentConfig.content == CutoutRingContent.SLEEP_TIMER -> 400L
@@ -511,7 +514,7 @@ class CutoutRingOverlayController(
         return when (config.colorMode) {
             CutoutRingColorMode.CUSTOM -> config.customColor
             CutoutRingColorMode.FOLLOW_COVER -> coverAccentArgb ?: themePrimaryArgb
-            CutoutRingColorMode.FOLLOW_THEME -> themePrimaryArgb
+            else -> themePrimaryArgb
         }
     }
 
@@ -691,6 +694,17 @@ private class CutoutRingOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (currentAlpha <= 0.003f) return
+        if (config.colorMode.ordinal >= 3 && isShown) {
+            val app = context.applicationContext as AuraApplication
+            if (app.displayPower.interactive) {
+                // A visible system overlay remains useful over games, but need not run at 120 Hz.
+                when {
+                    app.lowPower -> postInvalidateDelayed(100L)
+                    !app.visualForeground -> postInvalidateDelayed(33L)
+                    else -> postInvalidateOnAnimation()
+                }
+            }
+        }
         getLocationOnScreen(screenOrigin)
         val localLeft = layout.leftPx - screenOrigin[0]
         val localTop = layout.topPx - screenOrigin[1]
@@ -753,8 +767,13 @@ internal fun InAppCutoutRingOverlay() {
     }
 
     if (displayedAlpha <= 0.003f) return
+    val pulse=androidx.compose.runtime.remember {androidx.compose.runtime.mutableLongStateOf(0L)}
+    LaunchedEffect(config.colorMode){
+        if(config.colorMode.ordinal>=3)while(true) androidx.compose.runtime.withFrameNanos { pulse.longValue=it }
+    }
 
     ComposeCanvas(modifier = Modifier.fillMaxSize()) {
+        if(config.colorMode.ordinal>=3)pulse.longValue
         val screenWidthPx = size.width.roundToInt().coerceAtLeast(1)
         val ringLayout = computeCutoutRingLayout(config, screenWidthPx, density)
         // Touch configuration so rotation forces layout recomputation.

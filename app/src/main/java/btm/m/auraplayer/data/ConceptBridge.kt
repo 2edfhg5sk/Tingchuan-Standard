@@ -72,8 +72,13 @@ internal class ConceptBridge(private val context:Context) {
     @Volatile private var lastDeviceAttempt = 0L
     private fun ensureDfid() {
         if (dfid.isNotBlank()) return
-        val saved=runCatching { prefs.getString(DFID_KEY,"").orEmpty() }.getOrDefault("")
-        if (saved.isNotBlank()) dfid=saved
+        val saved=runCatching { prefs.getString(DFID_KEY,"").orEmpty() }.getOrDefault("").trim()
+        val direct=runCatching { prefs.getString("kugouDirectDfid","").orEmpty() }.getOrDefault("").trim()
+        val chosen=saved.ifBlank { direct }
+        if (chosen.isNotBlank() && chosen!="null") {
+            dfid=chosen
+            if (saved!=chosen) runCatching { prefs.edit().putString(DFID_KEY,chosen).apply() }
+        }
     }
     private fun rememberDfid(value:String) {
         val clean=value.trim()
@@ -239,7 +244,7 @@ internal class ConceptBridge(private val context:Context) {
             )
         }
         val reason = when {
-            verify || code == 20028 -> "酷狗要求安全验证，请打开酷狗概念版完成验证后重试"
+            verify || code == 20028 -> "酷狗要求安全验证，请到扫码的酷狗客户端完成验证后重试"
             code in setOf(20018, 51002, 40001) -> "登录已失效，请刷新二维码"
             qrStatus == 0 || qrStatus == 3 || qrStatus == 5 -> "二维码已过期"
             qrStatus == 2 -> "已扫码，请在手机上确认"
@@ -280,28 +285,28 @@ internal class ConceptBridge(private val context:Context) {
         direct.resolveMixMeta(hash, albumId)
     }
 
-    suspend fun reportPlay(session: String, mixSongId: Long, otSec: Long): KugouGateway.WriteResult =
-        withContext(Dispatchers.IO) { direct.reportPlay(session, mixSongId, otSec) }
+    suspend fun reportPlay(session: String, mixSongId: Long, otSec: Long, regular: Boolean = false): KugouGateway.WriteResult =
+        withContext(Dispatchers.IO) { direct.reportPlay(session, mixSongId, otSec, regular) }
 
     suspend fun setFavorite(session: String, liked: Boolean, hash: String, mixSongId: Long, albumId: Long,
-        title: String, artist: String, durationMs: Long): KugouGateway.WriteResult =
-        withContext(Dispatchers.IO) { direct.setFavorite(session, liked, hash, mixSongId, albumId, title, artist, durationMs) }
+        title: String, artist: String, durationMs: Long, regular: Boolean = false): KugouGateway.WriteResult =
+        withContext(Dispatchers.IO) { direct.setFavorite(session, liked, hash, mixSongId, albumId, title, artist, durationMs, regular) }
 
     suspend fun editPlaylist(session: String, listId: Long, add: Boolean, hash: String, mixSongId: Long, albumId: Long,
-        title: String, artist: String, durationMs: Long): KugouGateway.WriteResult =
-        withContext(Dispatchers.IO) { direct.editPlaylist(session, listId, add, hash, mixSongId, albumId, title, artist, durationMs) }
+        title: String, artist: String, durationMs: Long, regular: Boolean = false): KugouGateway.WriteResult =
+        withContext(Dispatchers.IO) { direct.editPlaylist(session, listId, add, hash, mixSongId, albumId, title, artist, durationMs, regular) }
 
-    suspend fun createPlaylist(session: String, name: String, isPrivate: Boolean = false): Pair<KugouGateway.WriteResult, String?> =
-        withContext(Dispatchers.IO) { direct.createPlaylist(session, name, isPrivate) }
+    suspend fun createPlaylist(session: String, name: String, isPrivate: Boolean = false, regular: Boolean = false): Pair<KugouGateway.WriteResult, String?> =
+        withContext(Dispatchers.IO) { direct.createPlaylist(session, name, isPrivate, regular) }
 
-    suspend fun renamePlaylist(session: String, listId: Long, name: String, tags: String = "", intro: String = "", pic: String = ""): KugouGateway.WriteResult =
-        withContext(Dispatchers.IO) { direct.renamePlaylist(session, listId, name, tags, intro, pic) }
+    suspend fun renamePlaylist(session: String, listId: Long, name: String, tags: String = "", intro: String = "", pic: String = "", regular: Boolean = false): KugouGateway.WriteResult =
+        withContext(Dispatchers.IO) { direct.renamePlaylist(session, listId, name, tags, intro, pic, regular) }
 
-    suspend fun deletePlaylist(session: String, listId: Long, collected: Boolean = false): KugouGateway.WriteResult =
-        withContext(Dispatchers.IO) { direct.deletePlaylist(session, listId, collected) }
+    suspend fun deletePlaylist(session: String, listId: Long, collected: Boolean = false, regular: Boolean = false): KugouGateway.WriteResult =
+        withContext(Dispatchers.IO) { direct.deletePlaylist(session, listId, collected, regular) }
 
-    suspend fun followArtist(session: String, singerId: Long, follow: Boolean): KugouGateway.WriteResult =
-        withContext(Dispatchers.IO) { direct.followArtist(session, singerId, follow) }
+    suspend fun followArtist(session: String, singerId: Long, follow: Boolean, regular: Boolean = false): KugouGateway.WriteResult =
+        withContext(Dispatchers.IO) { direct.followArtist(session, singerId, follow, regular) }
 
     // Anonymous browsing does not register a device or attach account data.
     internal suspend fun discovery(section: ConceptShelf, offset: Int = 0, remoteId: String = ""): JSONObject? = withContext(Dispatchers.IO) {
@@ -373,6 +378,11 @@ internal class ConceptBridge(private val context:Context) {
             else -> raw.javaClass.simpleName
         }
     }
+    fun publicTrackAudio(hash:String) = direct.publicTrackAudio(hash)
+
+    fun regularAudio(session:String,hash:String,album:String,qualities:List<String>):String? =
+        direct.resolveStandardAudio(session,hash,album,qualities)
+
     fun audio(session:String,hash:String,album:String,quality:String):String? {
         val j=fetch("/song/url",mapOf("hash" to hash,"album_audio_id" to album,"quality" to quality),device(session),fresh=true)
         if (j==null) {
@@ -381,7 +391,9 @@ internal class ConceptBridge(private val context:Context) {
         }
         val d=j.optJSONObject("data") ?: j
         if (!AccountWire.ok(j) || CatalogClient.blocked(j) || CatalogClient.blocked(d) || d.optLong("fileSize",d.optLong("file_size")) in 1 until 200*1024L) {
-            AppLogManager.traceMusicDetail("audio_rejected "+AccountWire.shape(j))
+            val fail=j.optJSONArray("fail_process")?.let { a -> (0 until minOf(a.length(),6)).joinToString(",") { a.optString(it) } }.orEmpty()
+            AppLogManager.traceMusicDetail("audio_rejected status=${j.optInt("status",-1)} code=${j.optString("error_code","")} " +
+                "priv=${j.optString("priv_status","")} fail=[$fail] error=${j.optString("error","").take(32)} "+AccountWire.shape(j))
             return null
         }
         val resolved=CatalogClient.serviceAudio(j) ?: audioUrl(j)

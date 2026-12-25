@@ -250,7 +250,8 @@ internal fun MaterialExpressivePlayPauseButton(
     pausedWidth: Dp,
     playingWidth: Dp,
     iconSize: Dp,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    loading: Boolean = false,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -292,10 +293,10 @@ internal fun MaterialExpressivePlayPauseButton(
             .clip(RoundedCornerShape(corner))
             .background(containerColor)
             .clickable(interactionSource = interactionSource, indication = null, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
+            .semantics { contentDescription = if (loading) "音频加载中，点按暂停" else label },
         contentAlignment = Alignment.Center
     ) {
-        Image(
+        if (loading) AudioLoadingRing(contentColor, iconSize) else Image(
             painter = painterResource(if (playing) R.drawable.ic_player_pause else R.drawable.ic_player_play),
             contentDescription = null,
             modifier = Modifier.size(iconSize),

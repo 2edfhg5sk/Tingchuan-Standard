@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.ui
 
@@ -5,6 +6,7 @@ import android.app.Activity
 import android.app.Application
 import android.app.Dialog
 import android.app.NotificationChannel
+import btm.m.auraplayer.data.FloatingMode
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -106,9 +108,12 @@ class FloatingLyricsOverlayController(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val surfaces = PlayerSurfaces(app,scope)
+    private var coverSample: android.graphics.Bitmap? = null
     private val playbackPrefs = PlaybackPreferences(app)
     private val powerManager = app.getSystemService(PowerManager::class.java)
     private val detectedBrand = FloatingLyricsBrandAdapter.detectBrand()
+    private val passThroughAlpha by lazy { FloatingLyricsBrandAdapter.passThroughAlpha(app) }
 
     private val mutableOverlayActive = MutableStateFlow(false)
     val overlayActive: StateFlow<Boolean> = mutableOverlayActive.asStateFlow()
@@ -131,6 +136,13 @@ class FloatingLyricsOverlayController(
     private var lyricLoadJob: Job? = null
     private var coverExtractJob: Job? = null
     private var tickJob: Job? = null
+    private var capsuleVisible = false
+    private var lastFramePlaying = false
+    private val playbackRefresh = Runnable {
+        // A media event batch can contain both a timeline and a play-state callback.
+        refreshRenderState()
+        ensureTickLoopIfNeeded()
+    }
     private var receiversRegistered = false
 
     // Overlay window state (hosted in a transparent TYPE_APPLICATION_OVERLAY Dialog so
@@ -153,7 +165,9 @@ class FloatingLyricsOverlayController(
 
     private val systemReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            surfaces.onscreen(intent.action)
             when (intent.action) {
+                Intent.ACTION_USER_PRESENT -> reconcileRunningState()
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
                     reconcileRunningState()
@@ -172,8 +186,10 @@ class FloatingLyricsOverlayController(
         override fun onDisplayChanged(displayId: Int) {
             if (displayId == Display.DEFAULT_DISPLAY) {
                 mainHandler.post {
+                    surfaces.invalidateLayout()
                     updateOverlayGeometry(force = true)
                     refreshRenderState()
+                    ensureTickLoopIfNeeded()
                 }
             }
         }
@@ -247,9 +263,15 @@ class FloatingLyricsOverlayController(
     }
 
     init {
+        // Old dual-enabled profiles choose the capsule. Preserve the classic style and its position.
+        if(app.surfaceSettings.capsule.value.enabled && store.state.value.enabled) {
+            store.update { it.copy(enabled=false,locked=false) }
+            app.surfaceSettings.prefer(FloatingMode.CAPSULE)
+        }
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
                 if (activity is MainActivity) {
+                    surfaces.panel(false,activity)
                     mainActivityForeground = true
                     onOverlayPermissionMayHaveChanged()
                 }
@@ -257,6 +279,7 @@ class FloatingLyricsOverlayController(
 
             override fun onActivityPaused(activity: Activity) {
                 if (activity is MainActivity) {
+                    surfaces.panel(true,activity)
                     mainActivityForeground = false
                     reconcileRunningState()
                 }
@@ -273,6 +296,23 @@ class FloatingLyricsOverlayController(
             store.state.collect {
                 reconcileRunningState()
                 PlaybackService.activeInstance?.syncMediaButtonPreferences()
+            }
+        }
+        scope.launch {
+            app.surfaceSettings.capsule.drop(1).collect {
+                surfaces.invalidateMeta()
+                reconcileRunningState()
+                PlaybackService.activeInstance?.syncMediaButtonPreferences()
+            }
+        }
+        scope.launch {
+            var old = app.surfaceSettings.screen.value
+            app.surfaceSettings.screen.drop(1).collect {
+                if(old.enabled != it.enabled) PlaybackService.activeInstance?.refreshSessionEntrance()
+                if(old.entry!=it.entry || old.notice!=it.notice) surfaces.changedEntry()
+                old=it
+                surfaces.invalidateMeta()
+                reconcileRunningState()
             }
         }
         scope.launch {
@@ -293,14 +333,28 @@ class FloatingLyricsOverlayController(
         }
     }
 
-    fun isEffectivelyActive(): Boolean =
-        store.state.value.enabled && FloatingLyricsBrandAdapter.canDrawOverlays(app)
+    internal fun selectFloating(mode:FloatingMode,enabled:Boolean) {
+        val config=app.surfaceSettings
+        config.prefer(mode)
+        val pill=enabled && mode==FloatingMode.CAPSULE
+        val classic=enabled && mode==FloatingMode.DESKTOP
+        // Remove the previous window first, so the switch never attaches two touch regions.
+        if(!classic && store.state.value.enabled) store.update { it.copy(enabled=false,locked=false) }
+        if(!pill && config.capsule.value.enabled) config.update { it.copy(enabled=false,locked=false) }
+        if(classic && !store.state.value.enabled) store.update { it.copy(enabled=true,locked=false) }
+        if(pill && !config.capsule.value.enabled) config.update { it.copy(enabled=true,locked=false,coexist=false) }
+        if(!enabled) pendingEnableAfterPermission=false
+    }
+    private fun floatingEnabled()=store.state.value.enabled || app.surfaceSettings.capsule.value.enabled
+    fun isEffectivelyActive(): Boolean = floatingEnabled() && FloatingLyricsBrandAdapter.canDrawOverlays(app)
 
     fun onConfigurationChanged() {
         mainHandler.post {
+            surfaces.invalidateLayout()
             if (themePrimaryArgb == 0) themePrimaryArgb = resolveFallbackThemeAccent()
             updateOverlayGeometry(force = true)
             refreshRenderState()
+            ensureTickLoopIfNeeded()
         }
     }
 
@@ -310,7 +364,7 @@ class FloatingLyricsOverlayController(
             runCatching { btm.m.auraplayer.data.AppJournal.activity("PERMISSION", "overlay callback granted=$granted enabled=${store.state.value.enabled}") }
             if (pendingEnableAfterPermission && granted) {
                 pendingEnableAfterPermission = false
-                store.update { it.copy(enabled = true, locked = false) }
+                selectFloating(app.surfaceSettings.floatingMode.value,true)
             }
             reconcileRunningState()
             PlaybackService.activeInstance?.syncMediaButtonPreferences()
@@ -327,7 +381,7 @@ class FloatingLyricsOverlayController(
 
     internal fun updateUiPlaybackFallback(snapshot: FloatingLyricsPlaybackSnapshot?) {
         uiPlaybackFallback = snapshot
-        if (store.state.value.enabled || previewActive) {
+        if (store.state.value.enabled || previewActive || surfaces.wantsFrames) {
             refreshRenderState()
         }
     }
@@ -343,8 +397,9 @@ class FloatingLyricsOverlayController(
     }
 
     fun notifyPlaybackChanged() {
-        if (!store.state.value.enabled && !previewActive) return
-        mainHandler.post { reconcileRunningState() }
+        if (!screenInteractive || (!store.state.value.enabled && !previewActive &&
+            !surfaces.allowCapsule && !surfaces.lockShowing)) return
+        if(!mainHandler.hasCallbacks(playbackRefresh)) mainHandler.post(playbackRefresh)
     }
 
     internal fun updateResolvedLyrics(songKey: String, resolved: ResolvedLyrics) {
@@ -357,7 +412,7 @@ class FloatingLyricsOverlayController(
     fun notifyTranslationSourceChanged() {
         val resolved = currentResolvedLyrics ?: return
         currentLyrics = resolved.select(playbackPrefs.translationSource)
-        if (store.state.value.enabled || previewActive) {
+        if (store.state.value.enabled || previewActive || surfaces.wantsFrames) {
             mainHandler.post { refreshRenderState() }
         }
     }
@@ -365,12 +420,9 @@ class FloatingLyricsOverlayController(
     /** Called when the user taps the injected "词" button in Android SystemUI media controls. */
     fun toggleFromMediaControl() {
         mainHandler.post {
-            val config = store.state.value
             val hasPerm = FloatingLyricsBrandAdapter.canDrawOverlays(app)
-            if (config.enabled && hasPerm) {
-                store.update { it.copy(enabled = false, locked = false) }
-            } else if (hasPerm) {
-                store.update { it.copy(enabled = true, locked = false) }
+            if (hasPerm) {
+                selectFloating(app.surfaceSettings.floatingMode.value,!floatingEnabled())
                 // Briefly show controls or smooth entry
                 overlayView?.collapseControlsImmediately()
             } else {
@@ -401,43 +453,79 @@ class FloatingLyricsOverlayController(
         }
     }
 
+    private var notifiedLock=false
+    /** One non-ticking frame for an already secured playback window. No lyric search or metadata work. */
+    internal fun lockSnapshot():SurfaceFrame? {
+        val cfg=app.surfaceSettings.screen.value
+        if(!cfg.enabled)return null
+        val service=PlaybackService.activeInstance ?: return null
+        val clock=service.currentFloatingLyricsPlayback()?.takeIf { it.isPlaying } ?: return null
+        val song=clock.song ?: return null
+        val lines=when {
+            !cfg.revealWords -> emptyList()
+            currentLyricSongKey==song.key && currentLyrics.isNotEmpty() -> currentLyrics
+            else -> app.lyricsRepository.cachedResolved(song)?.select(playbackPrefs.translationSource).orEmpty()
+        }
+        val sameArt=cfg.revealArt && song.artwork.isNotBlank() && coverAccentKey==song.artwork
+        return SurfaceFrame(clock,song,lines,SurfacePolicy.index(lines,clock.positionMs),
+            coverAccentArgb?.takeIf { sameArt } ?: themePrimaryArgb,themePrimaryArgb,
+            coverSample?.takeIf { sameArt },null,service.surfaceDevice(),service.surfaceMode(),
+            cfg.favorite && !cfg.privateMode && app.history.mediaOwner?.get()?.isFavorite(song)==true,
+            if(cfg.audioInfo && !cfg.privateMode)qualityFor(app,song) else "",app.lowPower)
+    }
+    internal fun recheckSurfaces() {
+        // On some devices the lock activity is started before ACTION_SCREEN_ON is delivered.
+        if(surfaces.lockShowing)screenInteractive=powerManager?.isInteractive!=false
+        reconcileRunningState()
+    }
+    internal fun renderDeparture() { if(surfaces.departing && screenInteractive) refreshRenderState() }
+
     private fun reconcileRunningState() {
         val config = store.state.value
-        val canDraw = FloatingLyricsBrandAdapter.canDrawOverlays(app)
-        if (!config.enabled || !canDraw) {
+        val canDraw = (config.enabled || app.surfaceSettings.capsule.value.enabled) && FloatingLyricsBrandAdapter.canDrawOverlays(app)
+        surfaces.permissions(canDraw)
+        if (!surfaces.hasOptions) surfaces.hide()
+        val desktop=config.enabled && canDraw && !surfaces.allowCapsule
+        val needed=desktop || surfaces.allowCapsule || app.surfaceSettings.screen.value.enabled || surfaces.lockShowing
+        if (!desktop) {
+            if (overlayView!=null) detachSystemOverlay()
+            if (notifiedLock) { cancelLockedNotification(); notifiedLock=false }
+        }
+        if (!needed) {
+            capsuleVisible=false
+            mainHandler.removeCallbacks(playbackRefresh)
             stopTickLoop()
             unregisterReceivers()
-            detachSystemOverlay()
-            cancelLockedNotification()
+            surfaces.hide()
+            ensureLyricsLoaded(null)
+            ensureCoverAccentExtracted(null)
             return
         }
-
+        if (!receiversRegistered) screenInteractive = powerManager?.isInteractive != false
         registerReceivers()
-        attachOrUpdateSystemOverlay(config)
-        updateLockedNotification(config)
+        if (desktop) {
+            attachOrUpdateSystemOverlay(config)
+            updateLockedNotification(config)
+            notifiedLock=config.locked
+        }
         refreshRenderState()
         ensureTickLoopIfNeeded()
     }
 
+    private fun shouldPoll():Boolean = screenInteractive && (mutableOverlayActive.value ||
+        ((surfaces.lockShowing || capsuleVisible) && PlaybackService.activeInstance?.surfaceAlive()==true))
+
     private fun ensureTickLoopIfNeeded() {
-        val config = store.state.value
-        val shouldPoll = config.enabled && screenInteractive && mutableOverlayActive.value
-        if (!shouldPoll) {
+        if (!shouldPoll()) {
             stopTickLoop()
             return
         }
         if (tickJob?.isActive == true) return
         tickJob = scope.launch {
-            while (true) {
+            // The caller already rendered once. Stop when a paused capsule times out or playback ends.
+            while (shouldPoll()) {
+                delay(if(lastFramePlaying) 120L else 400L)
                 refreshRenderState()
-                val playback = currentPlaybackSnapshot()
-                val isPlaying = playback?.isPlaying == true
-                val delayMs = when {
-                    !store.state.value.enabled || !screenInteractive -> 500L
-                    isPlaying -> 120L
-                    else -> 400L
-                }
-                delay(delayMs)
             }
         }
     }
@@ -452,6 +540,7 @@ class FloatingLyricsOverlayController(
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         runCatching { app.registerReceiver(systemReceiver, filter, Context.RECEIVER_EXPORTED) }
         runCatching {
@@ -536,7 +625,7 @@ class FloatingLyricsOverlayController(
                 flags = buildWindowFlags(config.locked)
                 dimAmount = 0f
                 blurBehindRadius = 0
-                alpha = if (config.locked) FloatingLyricsBrandAdapter.lockedWindowAlpha(detectedBrand) else 1f
+                alpha = if (config.locked) passThroughAlpha else 1f
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 title = "AuraFloatingLyrics"
             }
@@ -619,7 +708,7 @@ class FloatingLyricsOverlayController(
         params.flags = buildWindowFlags(config.locked)
         params.dimAmount = 0f
         params.blurBehindRadius = 0
-        params.alpha = if (config.locked) FloatingLyricsBrandAdapter.lockedWindowAlpha(detectedBrand) else 1f
+        params.alpha = if (config.locked) passThroughAlpha else 1f
 
         window.setLayout(nextWidth, nextHeight)
         runCatching { window.attributes = params }
@@ -635,6 +724,7 @@ class FloatingLyricsOverlayController(
         val view = overlayView
         overlayDialog = null
         overlayBackgroundDrawable = null
+        lastFace = null
         overlayView = null
         overlayWindowManager = null
         overlayLayoutParams = null
@@ -681,30 +771,58 @@ class FloatingLyricsOverlayController(
         return (blurDp * app.resources.displayMetrics.density).roundToInt().coerceIn(0, 140)
     }
 
+    private var lastFace: Pair<FloatingLyricsOverlayView, String>? = null
     private fun refreshRenderState() {
         val config = store.state.value
         val view = overlayView
-        if (!config.enabled || !screenInteractive || view == null) {
+        val hasDesktop = config.enabled && view != null
+        var prepareExit=false
+        if(screenInteractive && surfaces.allowCapsule && !surfaces.lockShowing) {
+            // Warm only the already playing artwork when an exit transfer is enabled. No extra timer.
+            if(mainActivityForeground && app.surfaceSettings.capsule.value.collapseOnExit && !app.lowPower) {
+                val current=PlaybackService.activeInstance?.currentFloatingLyricsPlayback()
+                prepareExit=current?.isPlaying==true
+                if(prepareExit) current?.song?.let { ensureCoverAccentExtracted(it.artwork) }
+            }
+            surfaces.visibleAllowed(SystemClock.elapsedRealtime())
+        }
+        if (!screenInteractive || (!hasDesktop && (!surfaces.wantsFrames ||
+                PlaybackService.activeInstance?.surfaceAlive()!=true))) {
+            capsuleVisible=false
+            surfaces.hide(warm=prepareExit)
+            overlayDialog?.window?.decorView?.visibility = View.GONE
             view?.updateState(config, FloatingLyricsRenderState(visible = false))
             return
         }
-
-        val playback = currentPlaybackSnapshot()
+        // Only the original desktop view can fall back to a cached UI snapshot.
+        val playback = PlaybackService.activeInstance?.currentFloatingLyricsPlayback() ?: uiPlaybackFallback.takeIf { hasDesktop }
         val song = playback?.song
-        ensureLyricsLoaded(song)
-        if (config.colorMode == FloatingLyricsColorMode.FOLLOW_COVER) {
+        val lock = app.surfaceSettings.screen.value.takeIf { surfaces.lockShowing }
+        val showLyrics = lock?.revealWords ?: (hasDesktop || app.surfaceSettings.capsule.value.text != btm.m.auraplayer.data.PillText.TITLE)
+        if (showLyrics) ensureLyricsLoaded(song)
+        if (lock?.revealArt ?: ((hasDesktop && config.colorMode == FloatingLyricsColorMode.FOLLOW_COVER) || surfaces.wantsFrames)) {
             ensureCoverAccentExtracted(song?.artwork)
         }
-
         val isPlaying = playback?.isPlaying == true
+        lastFramePlaying = isPlaying
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (isPlaying) {
-            pausedSinceElapsedMs = 0L
-        } else if (pausedSinceElapsedMs == 0L) {
-            pausedSinceElapsedMs = nowElapsed
-        }
-
+        if (isPlaying) pausedSinceElapsedMs = 0L else if (pausedSinceElapsedMs == 0L) pausedSinceElapsedMs = nowElapsed
         val isLandscape = isCurrentDisplayLandscape()
+        val pill = if (surfaces.hasOptions) surfaces.render(playback,if(showLyrics) currentLyrics else emptyList(),
+            if(lock?.revealArt==false) themePrimaryArgb else coverAccentArgb ?: themePrimaryArgb,
+            themePrimaryArgb,coverSample.takeUnless { lock?.revealArt==false },mainActivityForeground,isLandscape,previewActive,
+            if (isPlaying) 0L else nowElapsed-pausedSinceElapsedMs,nowElapsed) else false
+        capsuleVisible=pill
+        if (!hasDesktop) return
+
+        val id = app.settings.value.lyricFace
+        if (lastFace?.first !== view || lastFace?.second != id) {
+            lastFace = view to id
+            scope.launch {
+                val font = kotlinx.coroutines.withContext(Dispatchers.IO) { PersonalFonts.load(app,id) }
+                if (lastFace?.first === view && lastFace?.second == id) view.applyLyricFace(font)
+            }
+        }
         val hideForLandscape = config.hideInLandscape && isLandscape && !previewActive
         val hideForInApp = config.hideInApp && mainActivityForeground && !previewActive
         val hideForPause = config.hideWhenPaused &&
@@ -712,7 +830,8 @@ class FloatingLyricsOverlayController(
             !previewActive &&
             (nowElapsed - pausedSinceElapsedMs >= PAUSE_HIDE_GRACE_MS || song == null)
 
-        val visible = !hideForLandscape && !hideForInApp && !hideForPause && (song != null || previewActive)
+        val visible = !pill && surfaces.visibleAllowed(nowElapsed) &&
+            !hideForLandscape && !hideForInApp && !hideForPause && (song != null || previewActive)
         val accentArgb = resolveLyricsAccentColor(config)
         val previewSurfaceArgb = store.previewSurfaceColor.value
 
@@ -829,6 +948,12 @@ class FloatingLyricsOverlayController(
         currentResolvedLyrics = null
         currentLyrics = emptyList()
         if (song == null) return
+        // Reuse a validated in-memory result immediately, before the shared flow is dispatched.
+        app.lyricsRepository.cachedResolved(song)?.let { resolved ->
+            currentResolvedLyrics=resolved
+            currentLyrics=resolved.select(playbackPrefs.translationSource)
+            return
+        }
         lyricLoadJob = scope.launch {
             try {
                 app.lyricsRepository.resolveLyrics(song).collect { resolved ->
@@ -847,12 +972,16 @@ class FloatingLyricsOverlayController(
 
     private fun ensureCoverAccentExtracted(artworkUri: String?) {
         if (artworkUri.isNullOrBlank()) {
+            coverExtractJob?.cancel()
             coverAccentKey = null
+            coverSample = null
             coverAccentArgb = null
             return
         }
         if (artworkUri == coverAccentKey) return
         coverAccentKey = artworkUri
+        coverSample = null
+        coverAccentArgb = null
         coverExtractJob?.cancel()
         coverExtractJob = scope.launch {
             val extracted = withContext(Dispatchers.IO) {
@@ -860,7 +989,7 @@ class FloatingLyricsOverlayController(
                     val loader = SingletonImageLoader.get(app)
                     val request = ImageRequest.Builder(app)
                         .data(artworkUri)
-                        .size(64, 64)
+                        .size(160, 160)
                         .allowHardware(false)
                         .build()
                     val result = loader.execute(request) as? SuccessResult ?: return@runCatching null
@@ -870,11 +999,12 @@ class FloatingLyricsOverlayController(
                     Color.colorToHSV(seed, hsv)
                     hsv[1] = hsv[1].coerceIn(0.35f, 0.85f)
                     hsv[2] = hsv[2].coerceAtLeast(0.86f)
-                    Color.HSVToColor(0xFF, hsv)
+                    bitmap to Color.HSVToColor(0xFF, hsv)
                 }.getOrNull()
             }
             if (coverAccentKey == artworkUri) {
-                coverAccentArgb = extracted
+                coverSample = extracted?.first
+                coverAccentArgb = extracted?.second
                 refreshRenderState()
             }
         }
@@ -889,9 +1019,6 @@ class FloatingLyricsOverlayController(
             FloatingLyricsColorMode.CLASSIC_WHITE -> Color.WHITE
         }
     }
-
-    private fun currentPlaybackSnapshot(): FloatingLyricsPlaybackSnapshot? =
-        PlaybackService.activeInstance?.currentFloatingLyricsPlayback() ?: uiPlaybackFallback
 
     private fun dispatchPlaybackAction(action: String) {
         val activeService = PlaybackService.activeInstance
@@ -992,8 +1119,8 @@ class FloatingLyricsOverlayController(
     }
 
     private fun isCurrentDisplayLandscape(): Boolean {
-        val wm = overlayWindowManager ?: app.getSystemService(WindowManager::class.java)
-        val bounds = wm?.currentWindowMetrics?.bounds
+        // The standalone capsule may be the only window. An application context has no visual display.
+        val bounds = overlayWindowManager?.currentWindowMetrics?.bounds
         if (bounds != null && bounds.width() != bounds.height()) {
             return bounds.width() > bounds.height()
         }

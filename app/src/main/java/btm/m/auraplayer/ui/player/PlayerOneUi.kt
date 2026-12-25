@@ -235,6 +235,7 @@ internal fun OneUiPlayerPlayPauseButton(
     touchSize: Dp,
     iconSize: Dp,
     onClick: () -> Unit,
+    loading: Boolean = false,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -257,10 +258,10 @@ internal fun OneUiPlayerPlayPauseButton(
             .clip(RoundedCornerShape(corner))
             .background(colors.accentDeep)
             .clickable(interactionSource = interactionSource, indication = null, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
+            .semantics { contentDescription = if (loading) "音频加载中，点按暂停" else label },
         contentAlignment = Alignment.Center,
     ) {
-        Image(
+        if (loading) AudioLoadingRing(colors.onAccent, iconSize) else Image(
             painter = painterResource(if (playing) R.drawable.ic_player_pause else R.drawable.ic_player_play),
             contentDescription = null,
             modifier = Modifier.size(iconSize),

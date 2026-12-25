@@ -127,7 +127,7 @@ internal fun Modifier.softGlassSurface(
         blurRadius = miuixBlurRadius * blurScale,
         noiseCoefficient = 0f,
     )
-    val glass = this.then(miuixBlur).then(drawBackdrop(
+    val glass = this.then(miuixBlur).then(Modifier.drawBackdrop(
         backdrop = source,
         shape = { shape },
         effects = effects,

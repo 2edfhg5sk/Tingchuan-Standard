@@ -193,14 +193,12 @@ private fun SliderValueDialog(
     onSave: (Float) -> Unit,
 ) {
     var draft by remember(value) { mutableStateOf(formatSliderInput(value)) }
-    val enteredValue = draft.trim().toFloatOrNull()
-    val canSave = enteredValue != null &&
-        enteredValue.isFinite() &&
-        enteredValue >= valueRange.start &&
-        enteredValue <= valueRange.endInclusive
+    // The sheet header can outlive a field recomposition. Read the draft at commit time,
+    // just as the IME action does, even if the header retained its original callback.
+    fun currentValue() = draft.trim().toFloatOrNull()?.takeIf { it.isFinite() && it in valueRange }
     fun saveValue() {
-        val valid = enteredValue?.takeIf { canSave } ?: return
-        onSave(normalizeSliderValue(valid, valueRange, steps))
+        val valid = currentValue() ?: return
+        onSave(sliderCommitValue(valid, value, defaultValue, valueRange, steps))
     }
 
     AuraInputSheet(
@@ -208,7 +206,7 @@ private fun SliderValueDialog(
         title = tr("数值调整", "数值调整"),
         onDismissRequest = onDismiss,
         onConfirm = ::saveValue,
-        confirmEnabled = canSave,
+        confirmEnabled = currentValue() != null,
         confirmLabel = tr("保存", "保存"),
     ) {
         MochiFormField(
@@ -230,6 +228,24 @@ private fun SliderValueDialog(
     }
 }
 
+// A preset or its neutral value may fall between drag ticks (e.g. Q = 0.707).
+// Opening and confirming the editor must not quantize an existing preset.
+internal fun sliderCommitValue(
+    input: Float,
+    original: Float,
+    defaultValue: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int,
+): Float {
+    fun matches(value: Float) = value.isFinite() && value in range &&
+        (input == value || input == formatSliderInput(value).toFloatOrNull())
+    return when {
+        matches(defaultValue) -> defaultValue
+        matches(original) -> original
+        else -> normalizeSliderValue(input, range, steps)
+    }
+}
+
 private fun normalizeSliderValue(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
@@ -242,8 +258,5 @@ private fun normalizeSliderValue(
         .coerceIn(valueRange.start, valueRange.endInclusive)
 }
 
-private fun formatSliderInput(value: Float): String {
-    val rounded = (value * 100_000f).roundToInt() / 100_000f
-    return if (rounded == rounded.roundToInt().toFloat()) rounded.roundToInt().toString()
-    else "%.5f".format(Locale.US, rounded).trimEnd('0').trimEnd('.')
-}
+internal fun formatSliderInput(value: Float): String =
+    "%.5f".format(Locale.US, value).trimEnd('0').trimEnd('.').let { if (it == "-0") "0" else it }

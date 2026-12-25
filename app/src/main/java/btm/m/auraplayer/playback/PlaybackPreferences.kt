@@ -13,12 +13,42 @@ internal val PLAYBACK_SPEED_PRESETS = listOf(.5f, .75f, DEFAULT_PLAYBACK_SPEED, 
 class PlaybackPreferences(context: Context) {
     companion object {
         const val CELLULAR_QUALITY_FOLLOW = "follow"
+
+        /** A legacy install can rely on the old implicit defaults. Leave it entirely intact. */
+        internal fun initializeQuality(context:Context) {
+            val prefs=context.getSharedPreferences("aura.playback",0)
+            if(prefs.contains("defaults62"))return
+            val fresh=runCatching {
+                val info=context.packageManager.getPackageInfo(context.packageName,0)
+                info.firstInstallTime>0 && info.firstInstallTime==info.lastUpdateTime
+            }.getOrDefault(false)
+            val catalog=btm.m.auraplayer.data.CatalogClient.prefs(context)
+            val ids=btm.m.auraplayer.data.catalogSources
+            val restored=listOf("quality","netease_quality","qq_quality","cellular_quality").any(prefs::contains) ||
+                ids.any {catalog.contains("$it.quality")} ||
+                context.getSharedPreferences("oobe",0).getBoolean("sceneSeen",false)
+            val update=prefs.edit().putBoolean("defaults62",true)
+            if(fresh && !restored) {
+                val level=StreamQuality.LOSSLESS.level
+                val settings=context.getSharedPreferences("aura.settings",0)
+                if(!settings.contains("askSourceQuality"))settings.edit().putBoolean("askSourceQuality",false).apply()
+                update.putString("quality",level).putString("netease_quality",level).putString("qq_quality",level)
+                    .putString("cellular_quality",CELLULAR_QUALITY_FOLLOW)
+                val editor=catalog.edit()
+                ids.forEach { editor.putString("$it.quality","flac") }
+                editor.apply()
+            }
+            update.apply()
+        }
         const val DEFAULT_AUDIO_CACHE_MAX_MB = 2048
         val AUDIO_CACHE_LIMIT_OPTIONS_MB = listOf(512, 1024, 2048, 4096, 8192)
     }
 
     private val prefs = context.getSharedPreferences("aura.playback", Context.MODE_PRIVATE)
-    private val bootCount = android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+    // Quality and cache lookups do not need to query the global settings provider.
+    private val bootCount by lazy {
+        android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+    }
     var quality: StreamQuality
         get() = StreamQuality.entries.firstOrNull { it.level == prefs.getString("quality", "standard") } ?: StreamQuality.STANDARD
         set(value) { prefs.edit().putString("quality", value.level).apply() }
@@ -93,11 +123,22 @@ class PlaybackPreferences(context: Context) {
 
 
 data class StreamInfo(val level: String, val codec: String, val bitrate: Int, val sampleRate: Int, val bits: Int = 0, val isTrial: Boolean = false)
-data class CloudQuality(val quality: StreamQuality, val audio: AudioDetails)
+data class CloudQuality(val quality: StreamQuality, val audio: AudioDetails, val sourceOption: Boolean = false,
+                        val require24Bit: Boolean = false)
 data class DownloadSource(val url: String, val codec: String, val quality: StreamQuality)
+// The URL and its actual quality belong to one response. UI observations of the
+// same song may change while the player, a quality probe and a snippet all run.
+internal class ResolvedAudio(val url: String, val info: StreamInfo)
+
+internal fun <K> recentStreams(): MutableMap<K, StreamInfo> = java.util.Collections.synchronizedMap(
+    object : LinkedHashMap<K, StreamInfo>(64, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, StreamInfo>?) = size > 256
+    }
+)
+
 object PlaybackStreams {
-    val records = java.util.concurrent.ConcurrentHashMap<Long, StreamInfo>()
-    val qqRecords = java.util.concurrent.ConcurrentHashMap<String, StreamInfo>()
+    val records = recentStreams<Long>()
+    val qqRecords = recentStreams<String>()
 
     fun forSong(song: btm.m.auraplayer.data.Song): StreamInfo? =
         if (song.provider == btm.m.auraplayer.data.PROVIDER_QQ) {

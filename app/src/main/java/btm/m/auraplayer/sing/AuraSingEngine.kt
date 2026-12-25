@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.sing
 
 import androidx.media3.common.C
@@ -8,6 +9,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,6 +62,28 @@ class AuraSingEngine(private val app: AuraApplication) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val separatorMutex = Mutex()
     private var currentJob: Job? = null
+    private val pending = app.getSharedPreferences("aura.sing.pending", 0)
+    private data class Request(val song: String, val uri: String, val config: AuraSingConfig, val active: Boolean)
+    private var request: Request? = null
+
+    private fun invalidate() {
+        request = null
+        currentJob?.cancel()
+        currentJob = null
+        clearAudioEntry()
+        mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Idle, activeBackend = "")
+        syncAudioThreadFlags()
+    }
+
+    private fun forgetPending() {
+        if (pending.contains("entry")) pending.edit().clear().apply()
+    }
+
+    fun onPlaybackStopped() {
+        currentTrack = null
+        invalidate()
+        mutableUi.value = mutableUi.value.copy(activeInPlayer = false, trackKey = "", trackTitle = "", trackArtist = "")
+    }
 
     private data class TrackDescriptor(
         val songKey: String,
@@ -116,7 +142,7 @@ class AuraSingEngine(private val app: AuraApplication) {
                     activeInPlayer = nextActive,
                 )
                 syncAudioThreadFlags()
-                refreshTrackStems(autoSeparateIfActive = true)
+                refreshTrackStems()
             }
         }
     }
@@ -124,7 +150,6 @@ class AuraSingEngine(private val app: AuraApplication) {
     fun setSettingEnabled(enabled: Boolean) {
         settings.setEnabled(enabled)
         if (!enabled) {
-            currentJob?.cancel()
             deactivateInPlayer()
         }
     }
@@ -145,7 +170,7 @@ class AuraSingEngine(private val app: AuraApplication) {
             vocalVolume = clamped,
         )
         syncAudioThreadFlags()
-        refreshTrackStems(autoSeparateIfActive = true)
+        refreshTrackStems()
     }
 
     fun setVocalVolume(volume: Float) {
@@ -162,11 +187,13 @@ class AuraSingEngine(private val app: AuraApplication) {
         )
         syncAudioThreadFlags()
         if (wasInactive) {
-            refreshTrackStems(autoSeparateIfActive = true)
+            refreshTrackStems()
         }
     }
 
     fun deactivateInPlayer() {
+        forgetPending()
+        invalidate()
         mutableUi.value = mutableUi.value.copy(
             activeInPlayer = false,
             vocalVolume = 1f,
@@ -177,11 +204,11 @@ class AuraSingEngine(private val app: AuraApplication) {
     }
 
     fun retrySeparation() {
-        refreshTrackStems(autoSeparateIfActive = true)
+        if (!mutableUi.value.activeInPlayer) activateInPlayer() else refreshTrackStems(force = true)
     }
 
     fun refreshReadiness() {
-        refreshTrackStems(autoSeparateIfActive = mutableUi.value.activeInPlayer)
+        refreshTrackStems(force = mutableUi.value.trackState is AuraSingTrackState.MissingModels)
     }
 
     fun notifyTrackChanged(
@@ -192,7 +219,7 @@ class AuraSingEngine(private val app: AuraApplication) {
         album: String,
         positionMs: Long,
     ) {
-        val prevKey = currentTrack?.songKey
+        val previous = currentTrack
         currentTrack = if (songKey.isBlank() || uriString.isBlank()) null else TrackDescriptor(
             songKey = songKey,
             uriString = uriString,
@@ -202,7 +229,13 @@ class AuraSingEngine(private val app: AuraApplication) {
         )
         pendingAnchorSongUs = positionMs.coerceAtLeast(0L) * 1000L
         anchorRevision++
-        if (prevKey != songKey) {
+        if (previous == null && currentTrack != null && settings.value.enabled && pending.contains("entry")) {
+            if (pending.getString("entry", null) == AuraSingCache.entryId(songKey, settings.value.model.id)) {
+                mutableUi.value = mutableUi.value.copy(activeInPlayer = true,
+                    vocalVolume = pending.getFloat("gain", AuraSingMath.DEFAULT_ACTIVE_VOCAL_VOLUME))
+            } else forgetPending()
+        }
+        if (previous?.songKey != songKey || previous.uriString != uriString) {
             vocalWaveform.reset()
             instrumentWaveform.reset()
             mutableUi.value = mutableUi.value.copy(
@@ -212,7 +245,7 @@ class AuraSingEngine(private val app: AuraApplication) {
                 trackState = AuraSingTrackState.Idle,
             )
         }
-        refreshTrackStems(autoSeparateIfActive = mutableUi.value.activeInPlayer)
+        refreshTrackStems()
     }
 
     fun notifyPositionDiscontinuity(positionMs: Long) {
@@ -235,14 +268,12 @@ class AuraSingEngine(private val app: AuraApplication) {
     }
 
     fun onCacheCleared() {
-        clearAudioEntry()
-        refreshTrackStems(autoSeparateIfActive = false)
+        deactivateInPlayer()
     }
 
     fun onCacheEntryDeleted(entryId: String) {
         if (activeEntryId == entryId) {
-            clearAudioEntry()
-            refreshTrackStems(autoSeparateIfActive = false)
+            deactivateInPlayer()
         }
     }
 
@@ -289,8 +320,15 @@ class AuraSingEngine(private val app: AuraApplication) {
         val stepPerSinkFrame44100 = AuraSingMath.HTDEMUCS_SAMPLE_RATE.toDouble() / sampleRate.coerceAtLeast(1).toDouble()
         val maxNeeded44100 = (songPosSamples44100 + sinkFrames * stepPerSinkFrame44100 + 2.0).roundToLong()
 
-        val reader = ensureReader() ?: return
-        val window = reader.ensureWindow(songPosSamples44100.toLong().coerceAtLeast(0L), maxNeeded44100) ?: return
+        val window = try {
+            synchronized(readerLock) {
+                if (!activeSingAudio) return
+                ensureReader()?.ensureWindow(songPosSamples44100.toLong().coerceAtLeast(0L), maxNeeded44100)
+            }
+        } catch (_: java.io.IOException) {
+            null // Keep the original PCM stream if the cached stems disappear.
+        } ?: return
+        if (rev != anchorRevision || !activeSingAudio) return
 
         val rampStep = (sinkFrames.toFloat() / (sampleRate * 0.025f).coerceAtLeast(1f)).coerceIn(0f, 1f)
         currentStemMixWeight = (currentStemMixWeight + rampStep).coerceAtMost(1f)
@@ -323,103 +361,88 @@ class AuraSingEngine(private val app: AuraApplication) {
         }
     }
 
-    private fun refreshTrackStems(autoSeparateIfActive: Boolean) {
+    private fun refreshTrackStems(force: Boolean = false) {
         val cfg = settings.value
         val track = currentTrack
         if (!cfg.enabled || track == null) {
-            currentJob?.cancel()
-            clearAudioEntry()
-            mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Idle)
-            syncAudioThreadFlags()
+            if (!cfg.enabled) forgetPending()
+            invalidate()
             return
         }
-
-        val cached = cache.findEntry(track.songKey, cfg.model.id)
-        if (cached != null) {
-            currentJob?.cancel()
-            attachAudioEntry(cached)
-            mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Ready(cached))
-            syncAudioThreadFlags()
-            return
+        val active = mutableUi.value.activeInPlayer
+        val next = Request(track.songKey, track.uriString, cfg, active)
+        if (!force && next == request) return
+        invalidate()
+        request = next
+        if (active) {
+            pending.edit().putString("entry", AuraSingCache.entryId(track.songKey, cfg.model.id))
+                .putFloat("gain", mutableUi.value.vocalVolume).apply()
+            mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Separating(0f))
         }
-
-        clearAudioEntry()
-        val missingRuntime = !SpatialModelStore.isRuntimeReady(app)
-        val missingModel = !SpatialModelStore.isReady(app, cfg.model.resource)
-        if (missingRuntime || missingModel) {
-            currentJob?.cancel()
-            mutableUi.value = mutableUi.value.copy(
-                trackState = AuraSingTrackState.MissingModels(
-                    missingRuntime = missingRuntime,
-                    missingModel = missingModel,
-                ),
-            )
-            syncAudioThreadFlags()
-            return
-        }
-
-        if (!autoSeparateIfActive && !mutableUi.value.activeInPlayer) {
-            mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Idle)
-            syncAudioThreadFlags()
-            return
-        }
-
-        val jobKey = "${track.songKey}|${cfg.model.id}"
-        if (currentJob?.isActive == true && lastPreparedJobKey == jobKey) return
-        lastPreparedJobKey = jobKey
-        currentJob?.cancel()
-        mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Separating(0f))
-        syncAudioThreadFlags()
-
-        currentJob = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val owner = coroutineContext[Job]!!
+            fun ownsRequest() = currentJob === owner && owner.isActive && request === next
             try {
-                val entry = separatorMutex.withLock {
-                    AuraSingSeparator.separateTrack(
-                        app = app,
-                        cache = cache,
-                        model = cfg.model,
-                        songKey = track.songKey,
-                        uriString = track.uriString,
-                        title = track.title,
-                        artist = track.artist,
-                        album = track.album,
-                        onBackendSelected = { backend ->
-                            scope.launch(Dispatchers.Main.immediate) {
-                                if (currentTrack?.songKey == track.songKey && settings.value.model == cfg.model) {
-                                    mutableUi.value = mutableUi.value.copy(activeBackend = backend)
+                val cached = withContext(Dispatchers.IO) { cache.findEntry(track.songKey, cfg.model.id) }
+                val entry = cached ?: run {
+                    val (runtimeReady, installed) = withContext(Dispatchers.IO) {
+                        SpatialModelStore.isRuntimeReady(app) to cfg.model.readyOrFallback {
+                            SpatialModelStore.isReady(app, it.resource)
+                        }
+                    }
+                    if (!ownsRequest()) return@launch
+                    if (!runtimeReady || installed == null) {
+                        forgetPending()
+                        mutableUi.value = mutableUi.value.copy(trackState =
+                            AuraSingTrackState.MissingModels(!runtimeReady, installed != cfg.model))
+                        return@launch
+                    }
+                    if (installed != cfg.model) {
+                        btm.m.auraplayer.data.AppJournal.activity("SING_MODEL", "fallback " + cfg.model.id + " -> " + installed.id)
+                        settings.setModel(installed)
+                        return@launch
+                    }
+                    if (!active) return@launch
+                    separatorMutex.withLock {
+                        ensureActive()
+                        AuraSingSeparator.separateTrack(
+                            app = app, cache = cache, model = cfg.model, songKey = track.songKey,
+                            uriString = track.uriString, title = track.title, artist = track.artist, album = track.album,
+                            onBackendSelected = { backend ->
+                                scope.launch {
+                                    if (ownsRequest()) mutableUi.value = mutableUi.value.copy(activeBackend = backend)
                                 }
-                            }
-                        },
-                        onProgress = { progress ->
-                            scope.launch(Dispatchers.Main.immediate) {
-                                if (currentTrack?.songKey == track.songKey && settings.value.model == cfg.model) {
-                                    mutableUi.value = mutableUi.value.copy(
-                                        trackState = AuraSingTrackState.Separating(progress),
-                                    )
+                            },
+                            onProgress = { progress ->
+                                scope.launch {
+                                    if (ownsRequest()) mutableUi.value = mutableUi.value.copy(
+                                        trackState = AuraSingTrackState.Separating(progress))
                                 }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    }
                 }
-                if (currentTrack?.songKey == track.songKey && settings.value.model == cfg.model) {
-                    attachAudioEntry(entry)
-                    mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Ready(entry))
-                    syncAudioThreadFlags()
-                }
+                if (!ownsRequest()) return@launch
+                attachAudioEntry(entry)
+                forgetPending()
+                mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Ready(entry))
+                syncAudioThreadFlags()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (t: Throwable) {
-                if (currentTrack?.songKey == track.songKey) {
-                    mutableUi.value = mutableUi.value.copy(
-                        trackState = AuraSingTrackState.Failed(t.message ?: "分离失败"),
-                    )
+                if (ownsRequest()) {
+                    forgetPending()
+                    mutableUi.value = mutableUi.value.copy(trackState = AuraSingTrackState.Failed(
+                        btm.m.auraplayer.data.DiagnosticPrivacy.scrub(t.message ?: "分离失败")))
                     syncAudioThreadFlags()
                 }
+            } finally {
+                if (currentJob === owner) currentJob = null
             }
         }
+        currentJob = job
+        job.start()
     }
-
-    private var lastPreparedJobKey = ""
 
     private fun attachAudioEntry(entry: AuraSingCacheEntry) {
         synchronized(readerLock) {
@@ -513,7 +536,10 @@ class AuraSingEngine(private val app: AuraApplication) {
         }
 
         private val vocalsRaf = RandomAccessFile(vocalsFile, "r")
-        private val instRaf = RandomAccessFile(instFile, "r")
+        private val instRaf = try { RandomAccessFile(instFile, "r") } catch (t: Throwable) {
+            vocalsRaf.close()
+            throw t
+        }
         private var windowStart = -1L
         private var windowFrameCount = 0
         private var vocalsBuf = ShortArray(0)

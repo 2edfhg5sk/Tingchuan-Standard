@@ -43,11 +43,31 @@ internal fun conceptCollections(response: JSONObject, section: ConceptShelf): Li
     }.distinctBy { it.id }
 }
 
-internal fun conceptSongs(response: JSONObject, offset: Int, daily:Boolean=false): CloudPage<Song> {
+internal fun conceptSongs(response: JSONObject, offset: Int, daily:Boolean=false, collection:Boolean=false): CloudPage<Song> {
     val rows = AccountWire.rows(response, "info", "songs", "list", "tracks", "songlist", "song_list")
-    val page = CatalogClient.decode(JSONObject().put("lists", rows), KG, offset, if(daily) rows.length() else CatalogClient.SIZE)
+    val limit = if (daily || collection) rows.length() else CatalogClient.SIZE
+    val page = CatalogClient.decode(JSONObject().put("lists", rows), KG, offset, limit)
     check(rows.length() == 0 || page.items.isNotEmpty())
-    return if(daily) CloudPage(page.items,rows.length(),false,page.items.size) else page
+    if (daily) return CloudPage(page.items,rows.length(),false,page.items.size)
+    if (!collection) return page
+    // Some chart and playlist responses ignore pagesize. Keep all returned tracks,
+    // but the bridge still expects page numbers calculated with the requested size.
+    val body = response.optJSONObject("data") ?: response
+    val envelopes = listOf(body, response)
+    val total = envelopes.firstNotNullOfOrNull { obj ->
+        listOf("total", "total_count", "song_count").firstNotNullOfOrNull { key -> obj.optInt(key,-1).takeIf { it > 0 } }
+    }
+    val explicit = envelopes.firstNotNullOfOrNull { obj ->
+        listOf("has_more", "hasMore").firstNotNullOfOrNull { key -> when(obj.optString(key)) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> null
+        } }
+    }
+    val next = offset + CatalogClient.SIZE
+    val more = rows.length() > 0 && (explicit ?: total?.let { offset + rows.length() < it }
+        ?: (rows.length() >= CatalogClient.SIZE))
+    return CloudPage(page.items, next, more, total)
 }
 
 internal fun accountSections(id: String, lists: List<AccountList>, page: Int): List<AccountList> = when {
@@ -61,7 +81,8 @@ internal fun catalogLibraryTabs(id: String, lists: List<AccountList>): List<Pair
     val all = lists.distinctBy { it.key }
     return buildList {
         add("全部" to all)
-        if (id == KG || id == BD || id == KW) {
+        if (id == QS) all.filter { it.douyinFavorites }.takeIf { it.isNotEmpty() }?.let { add("抖音收藏" to it) }
+        if (id == KG || id == KG_APP || id == BD || id == KW) {
             val own = accountSections(id, all, 0)
             val saved = accountSections(id, all, 1)
             if (own.isNotEmpty() && own.size < all.size) add("自建" to own)
@@ -103,7 +124,7 @@ internal sealed interface PlatformPage {
     data class Feed(override val provider: String, val owner: String, val group: BodianGroup? = null,
                     val station: BodianStation? = null, val loginEpoch: Int? = null, val mode: String = "") : PlatformPage {
         init {
-            require(owner.isNotBlank() && provider in setOf(KG, BD, QS, KW))
+            require(owner.isNotBlank() && provider in setOf(KG, KG_APP, BD, QS, KW))
             require(provider != KW || mode == "guess")
             require(group?.title != "潮趣日推")
             require(station == null || group == null)
@@ -119,7 +140,7 @@ internal sealed interface PlatformPage {
         }
         fun accepts(profile: MemberProfile?) = profile?.id == owner
     }
-    data class Shelf(val row: ConceptCollection) : PlatformPage { override val provider = KG }
+    data class Shelf(val row: ConceptCollection, override val provider: String = KG) : PlatformPage
     data class Library(override val provider: String, val owner: String, val listKey: String) : PlatformPage {
         fun resolve(profile: MemberProfile?): AccountList? = profile?.takeIf {
             owner.isNotBlank() && it.id == owner && provider in catalogSources

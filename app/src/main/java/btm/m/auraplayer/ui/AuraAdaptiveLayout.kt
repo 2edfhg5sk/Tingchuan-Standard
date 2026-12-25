@@ -49,11 +49,11 @@ internal fun AuraAdaptiveLayout(content: @Composable () -> Unit) {
 }
 
 // Native sp retains the system font scale, including nonlinear accessibility scaling.
-internal fun auraTextStyles() = defaultTextStyles(
-    main = TextStyle(fontSize = 15.sp), paragraph = TextStyle(fontSize = 15.sp, lineHeight = 21.sp),
-    body1 = TextStyle(fontSize = 15.sp), body2 = TextStyle(fontSize = 13.sp),
-    button = TextStyle(fontSize = 15.sp), headline1 = TextStyle(fontSize = 15.sp), headline2 = TextStyle(fontSize = 14.sp),
-    title1 = TextStyle(fontSize = 28.sp), title2 = TextStyle(fontSize = 22.sp),
-    title3 = TextStyle(fontSize = 18.sp), title4 = TextStyle(fontSize = 16.sp),
-    footnote1 = TextStyle(fontSize = 12.sp), footnote2 = TextStyle(fontSize = 10.sp),
+internal fun auraTextStyles(family: androidx.compose.ui.text.font.FontFamily? = null) = defaultTextStyles(
+    main = TextStyle(fontFamily = family, fontSize = 15.sp), paragraph = TextStyle(fontFamily = family, fontSize = 15.sp, lineHeight = 21.sp),
+    body1 = TextStyle(fontFamily = family, fontSize = 15.sp), body2 = TextStyle(fontFamily = family, fontSize = 13.sp),
+    button = TextStyle(fontFamily = family, fontSize = 15.sp), headline1 = TextStyle(fontFamily = family, fontSize = 15.sp), headline2 = TextStyle(fontFamily = family, fontSize = 14.sp),
+    title1 = TextStyle(fontFamily = family, fontSize = 28.sp), title2 = TextStyle(fontFamily = family, fontSize = 22.sp),
+    title3 = TextStyle(fontFamily = family, fontSize = 18.sp), title4 = TextStyle(fontFamily = family, fontSize = 16.sp),
+    footnote1 = TextStyle(fontFamily = family, fontSize = 12.sp), footnote2 = TextStyle(fontFamily = family, fontSize = 10.sp),
 )

@@ -13,6 +13,21 @@ internal class MixEdition {
     private var context:List<Any?>?=null
     private var edition=emptyList<Song>()
     fun current(scope:List<Any?>):List<Song> = if(scope==context) edition else emptyList()
+    // A failed refresh must not revert to the first directory snapshot. If just one
+    // provider fails, keep its visible songs alongside the other providers' new rows.
+    fun refresh(scope:List<Any?>, pools:List<List<Song>>, replies:Map<String,List<Song>>):List<Song> {
+        val previous=current(scope)
+        if(previous.isNotEmpty() && replies.isNotEmpty() && replies.values.all { it.isEmpty() })return previous
+        val displayed=previous.groupBy(MixRank::source)
+        val known = previous.mapTo(hashSetOf(), Song::key)
+        val next=pools.mapIndexed { index,initial ->
+            val provider=nativeSources.getOrNull(index-1)
+            if(provider==null || provider !in replies) initial
+            else replies[provider].orEmpty().sortedBy { it.key in known }
+                .ifEmpty { displayed[provider].orEmpty().ifEmpty { initial } }
+        }
+        return publish(scope,HomeSingles.mixed(next,null,emptyList(),emptyList()))
+    }
     fun publish(scope:List<Any?>, items:List<Song>):List<Song> {
         if(scope!=context || items.isNotEmpty()) {
             context=scope.toList()

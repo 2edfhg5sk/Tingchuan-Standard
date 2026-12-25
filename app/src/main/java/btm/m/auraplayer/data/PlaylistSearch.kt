@@ -13,6 +13,7 @@ data class PlaylistSearchTarget(val provider: String, val id: String, val title:
     internal fun hit(): MusicSearchHit {
         val label = when(provider) {
             KG -> "酷狗概念版"
+            KG_APP -> "酷狗音乐"
             KW -> "酷我音乐"
             QS -> "汽水音乐"
             BD -> "波点音乐"
@@ -98,9 +99,9 @@ internal suspend fun AuraViewModel.searchLists(query:String, source:String, offs
                         PROVIDER_QQ -> app.qq.searchCategory(q, SearchCategory.PLAYLIST, offset)
                         else -> {
                             if (offset == 0) when (id) {
-                                KG -> app.concept.discovery(ConceptShelf.CHANNELS)?.let { data ->
+                                KG, KG_APP -> app.concept.discovery(ConceptShelf.CHANNELS)?.let { data ->
                                     conceptCollections(data,ConceptShelf.CHANNELS).forEach {
-                                        own += PlaylistSearchTarget(KG,it.id,it.title,it.cover,kind="shelf")
+                                        own += PlaylistSearchTarget(id,it.id,it.title,it.cover,kind="shelf")
                                     }
                                 }
                                 QS -> if (owner != null) checkNotNull(account).sodaCollections().filter { it.type == "playlist" }.forEach {
@@ -153,7 +154,7 @@ internal fun AuraViewModel.openListTarget(row:PlaylistSearchTarget) {
             val list = me.lists.orEmpty().firstOrNull { it.key == row.id } ?: return
             openPlatformPlaylist(id,me.id,list,list.cover)
         }
-        id == KG -> openPlatformShelf(ConceptCollection(row.id,row.title,row.cover,ConceptShelf.PLAYLIST))
+        id == KG || id == KG_APP -> openPlatformShelf(ConceptCollection(row.id,row.title,row.cover,ConceptShelf.PLAYLIST),id)
         id == QS -> viewModelScope.launch {
             val acc = catalogAccount(QS)
             if (acc.profile?.id != row.owner) return@launch

@@ -140,6 +140,7 @@ internal fun AuraSingControl(
                     modifier = Modifier
                         .playerMenuMaterial(backdrop, tint, 16.dp)
                         .clip(RoundedCornerShape(16.dp))
+                        .clickable(enabled = uiState.trackState is AuraSingTrackState.Failed) { engine.retrySeparation() }
                         .padding(horizontal = 14.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -208,6 +209,8 @@ internal fun AuraSingControl(
             ) {
                 if (!uiState.activeInPlayer) {
                     engine.activateInPlayer()
+                } else if (uiState.trackState is AuraSingTrackState.Failed) {
+                    engine.retrySeparation()
                 }
                 expanded = true
             }

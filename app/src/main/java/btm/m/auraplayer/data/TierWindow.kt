@@ -4,17 +4,17 @@ package btm.m.auraplayer.data
 /** Ephemeral playback hints only, never persisted or shared with downloads. */
 internal class TierWindow<T> {
     data class Key(val track:String, val duration:Long, val source:String, val level:String)
-    private data class Entry<T>(val time:Long, val value:T?)
+    private data class Entry<T>(val time:Long, val value:T?, val ttl:Long)
     private val entries = linkedMapOf<Key,Entry<T>>()
 
-    @Synchronized fun remember(key:Key, value:T?, now:Long) {
+    @Synchronized fun remember(key:Key, value:T?, now:Long, ttlMs:Long = 60000L) {
         entries.remove(key)
-        entries[key]=Entry(now,value)
+        entries[key]=Entry(now,value,ttlMs.coerceIn(0,60000))
         if (entries.size > 48) entries.remove(entries.keys.first())
     }
     private fun recent(key:Key, now:Long):Entry<T>? {
         val entry=entries[key] ?: return null
-        val ttl=if (entry.value==null) 30000L else 60000L
+        val ttl=if (entry.value==null) 30000L else entry.ttl
         if (now-entry.time in 0 until ttl) return entry
         entries.remove(key)
         return null

@@ -1,5 +1,8 @@
 package btm.m.auraplayer.data
 
+import btm.m.auraplayer.playback.PlaybackStreams
+import btm.m.auraplayer.playback.ResolvedAudio
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -418,6 +421,8 @@ class QqMusicApi(
         }
 
     /** 轻量查询歌曲对应的 MV vid（不存在返回 null），供列表徽标快速探测。 */
+    internal fun cachedMediaMid(songmid: String) = official.cachedMediaMid(songmid)
+
     internal fun mvVid(songmid: String): String? =
         if (usingCustomEndpoint || songmid.isBlank()) null else official.mvVid(songmid)
 
@@ -746,17 +751,28 @@ class QqMusicApi(
         emptyList()
     }
 
-    fun resolveBlocking(songmid: String, level: String = "standard"): String {
-        val urlKey = "${cacheScope()}:$songmid:$level"
+    fun resolveBlocking(songmid: String, level: String = "standard"): String =
+        resolveAudioBlocking(songmid, level).also { PlaybackStreams.qqRecords[songmid] = it.info }.url
+
+    internal fun forgetAudioUrl(songmid: String, level: String, failedUrl: String) {
+        val key = "${cacheScope()}:$songmid:$level"
+        synchronized(resolvedUrlCache) {
+            // Another player or a quality probe may already have renewed this exact key.
+            if (resolvedUrlCache[key]?.url == failedUrl) resolvedUrlCache.remove(key)
+        }
+    }
+
+    internal fun resolveAudioBlocking(songmid: String, level: String = "standard"): ResolvedAudio {
+        val scope = cacheScope()
+        val urlKey = "$scope:$songmid:$level"
         val now = System.currentTimeMillis()
         synchronized(resolvedUrlCache) {
             resolvedUrlCache[urlKey]?.takeIf { it.expiresAtMs > now }?.let { cached ->
-                btm.m.auraplayer.playback.PlaybackStreams.qqRecords[songmid] = cached.info
-                return cached.url
+                return ResolvedAudio(cached.url, cached.info)
             }
         }
         val resolved = if (!usingCustomEndpoint) {
-            official.resolveBlocking(songmid, level)
+            official.resolveAudioBlocking(songmid, level)
         } else {
             val types = when (level) {
                 "hires", "lossless", "jymaster", "vivid", "jyeffect", "sky", "dolby" -> listOf("flac", "320", "128")
@@ -764,6 +780,7 @@ class QqMusicApi(
                 else -> listOf("128")
             }
             var resolvedUrl: String? = null
+            var returnedLevel = "standard"
             for (type in types) {
                 val url = runCatching {
                     requestBlocking("song/url", mapOf("id" to songmid, "type" to type))
@@ -771,20 +788,17 @@ class QqMusicApi(
                 }.getOrNull()
                 if (url != null) {
                     resolvedUrl = url.toHttpUrl().newBuilder().scheme("https").build().toString()
+                    returnedLevel = when (type) { "flac" -> "lossless"; "320" -> "exhigh"; else -> "standard" }
                     break
                 }
             }
             val finalUrl = resolvedUrl ?: throw IOException("UNAVAILABLE_SONG")
-            val info = streamInfoFromUrl(finalUrl, level, official.cachedQualities(songmid))
-            btm.m.auraplayer.playback.PlaybackStreams.qqRecords[songmid] = info
-            finalUrl
+            val info = streamInfoFromUrl(finalUrl, returnedLevel, official.cachedQualities(songmid))
+            ResolvedAudio(finalUrl, info)
         }
-        val streamInfo = btm.m.auraplayer.playback.PlaybackStreams.qqRecords[songmid]
-            ?: streamInfoFromUrl(resolved, level, official.cachedQualities(songmid)).also {
-                btm.m.auraplayer.playback.PlaybackStreams.qqRecords[songmid] = it
-            }
-        synchronized(resolvedUrlCache) {
-            resolvedUrlCache[urlKey] = CachedQqUrl(resolved, streamInfo, now + 8L * 60 * 1000)
+        if (scope != cacheScope()) throw IOException("ACCOUNT_CHANGED")
+        if (resolved.info.level == level && !resolved.info.isTrial) synchronized(resolvedUrlCache) {
+            resolvedUrlCache[urlKey] = CachedQqUrl(resolved.url, resolved.info, now + 8L * 60 * 1000)
         }
         return resolved
     }

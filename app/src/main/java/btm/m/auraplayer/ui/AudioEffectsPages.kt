@@ -70,7 +70,7 @@ internal fun generateSoundPresetFileName(
     return "AuraSoundPreset_${stamp}_${String.format(Locale.ROOT, "%04d", normalizedDigits)}.$ext"
 }
 
-internal fun presetName(p: DspPreset): String = when (p.id) {
+internal fun presetName(p: DspPreset): String = if (p.referenceKey != null) p.name else when (p.id) {
     "reference" -> tr("preset_reference", "原声本真")
     "warmth" -> tr("preset_warmth", "暖声入心")
     "clarity" -> tr("preset_clarity", "清透澄澈")
@@ -95,7 +95,7 @@ internal fun presetName(p: DspPreset): String = when (p.id) {
     else -> p.name
 }
 
-internal fun presetSummary(p: DspPreset): String = when (p.id) {
+internal fun presetSummary(p: DspPreset): String = if (p.referenceKey != null) p.description else when (p.id) {
     "reference" -> tr("preset_reference_summary", "关闭内置处理，原始 PCM 直通")
     "warmth" -> tr("preset_warmth_summary", "柔和高频，增加适度的中低频厚度")
     "clarity" -> tr("preset_clarity_summary", "减少浑浊，轻提人声清晰度与空气感")
@@ -287,7 +287,7 @@ internal fun presetSummary(p: DspPreset): String = when (p.id) {
                 }
             }
         }
-        item("hint") { Text(tr("effects_hint", "预设是声音风格建议，并非音乐类型的固定频响。原声本真不受整体风格影响；其他预设会自动预留增益余量。"), style = MiuixTheme.textStyles.body2, modifier = Modifier.padding(horizontal = 12.dp)) }
+        item("hint") { Text(tr("effects_hint", "预设是声音风格建议，并非音乐类型的固定频响。原声本真不受整体风格影响；其他预设会自动匹配响度，并在输出端以透明限幅保护峰值。"), style = MiuixTheme.textStyles.body2, modifier = Modifier.padding(horizontal = 12.dp)) }
         }
     }
     }
@@ -305,7 +305,7 @@ internal fun presetSummary(p: DspPreset): String = when (p.id) {
     var resetting by remember { mutableStateOf(false) }
     LazyColumn(pageContentModifier(), contentPadding = padding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            val canExportCurrent = state.current.id != BuiltInPresets.SMART_ID
+            val canExportCurrent = state.current.id != BuiltInPresets.SMART_ID && state.current.referenceKey == null
             EffectsCard {
                 Preference(tr("import_preset", "预设导入")) { transfer = "import" }
                 Preference(
@@ -321,6 +321,7 @@ internal fun presetSummary(p: DspPreset): String = when (p.id) {
             item { Group(tr("core_sound_styles", "核心声音风格")) { BuiltInPresets.all.filter { it.core }.forEach { p -> PresetRow(p, state.selected == p.id) { actionPreset = p } } } }
             item { EffectsCard { PresetRow(BuiltInPresets.smart, state.selected == BuiltInPresets.SMART_ID) { actionPreset = BuiltInPresets.smart } } }
             item { Group(tr("genre_sound_styles", "音乐风格参考")) { BuiltInPresets.all.filterNot { it.core }.forEach { p -> PresetRow(p, state.selected == p.id) { actionPreset = p } } } }
+            item { Group("实验室") { ReferencePresets.all.forEach { p -> PresetRow(p, state.selected == p.id) { actionPreset = p } } } }
         }
         if (selectedTab == 1 && state.imported.isNotEmpty()) item {
             Group(tr("my_presets", "我的预设")) {
@@ -336,16 +337,17 @@ internal fun presetSummary(p: DspPreset): String = when (p.id) {
     }
     val selectedAction = actionPreset
     val isSmartAction = selectedAction?.id == BuiltInPresets.SMART_ID
+    val isReferenceAction = selectedAction?.referenceKey != null
     AuraActionSheet(
         show = selectedAction != null,
         title = selectedAction?.let(::presetName),
-        summary = selectedAction?.takeIf { isSmartAction }?.let(::presetSummary),
+        summary = selectedAction?.takeIf { isSmartAction || isReferenceAction }?.let(::presetSummary),
         showCloseButton = true,
         onDismissRequest = { actionPreset = null },
     ) {
         if (selectedAction != null) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                if (!isSmartAction) {
+                if (!isSmartAction && !isReferenceAction) {
                     AuraSheetListCard {
                         MochiSheetListRow(title = tr("export", "导出"), chevron = true, onClick = {
                             exportPreset = selectedAction
@@ -457,6 +459,7 @@ internal fun presetSummary(p: DspPreset): String = when (p.id) {
             notify(if (ok) tr("preset_exported", "预设已导出") else tr("preset_export_failed", "导出失败，请重新选择保存位置"))
         }
     }
+    val transferState by store.state.collectAsState()
     AuraActionSheet(
         show = mode.isNotEmpty() && !pasteDialog && qr == null,
         title = when (mode) {
@@ -466,7 +469,7 @@ internal fun presetSummary(p: DspPreset): String = when (p.id) {
         },
         showCloseButton = true,
         summary = if (mode == "import") tr("preset_transfer_hint", "支持 Aura JSON 文件、二维码图片或 JSON 文本")
-        else presetName(preset ?: store.state.value.current),
+        else presetName(preset ?: transferState.current),
         dismissEnabled = !busy,
         onDismissRequest = close,
     ) {
@@ -595,10 +598,10 @@ private fun decimal(v: Double) = String.format(Locale.ROOT, "%.1f", v)
         item {
             OverallEqResponseCard(config = c, headroom = headroom, enabled = controlsEnabled)
         }
-        item { Group(tr("effect_headroom", "增益余量")) {
+        item { Group(tr("effect_headroom", "增益与限幅保护")) {
             HeadroomVisualizer(breakdown = headroom, enabled = controlsEnabled)
             SliderPreference(tr("effect_preamp", "前置增益"), c.preampDb.toFloat(), -18f..0f, "${decimal(c.preampDb)} dB", controlsEnabled, steps = 35, defaultValue = -2f) { value -> change { it.copy(preampDb = value.toDouble()) } }
-            BasicComponent(title = tr("automatic_headroom", "自动增益保护"), summary = tr("automatic_headroom_summary", "在前置增益基础上，为 EQ 和声场增强额外预留余量，并限制输出峰值"), enabled = controlsEnabled, insideMargin = CompactPreferencePadding)
+            BasicComponent(title = tr("automatic_headroom", "自动增益保护"), summary = tr("automatic_headroom_summary", "按前置增益调整输入，自动匹配响度，并在输出端用前视限幅器控制峰值"), enabled = controlsEnabled, insideMargin = CompactPreferencePadding)
         } }
         items(c.bands.indices.toList(), key = { "band-$it" }) { index ->
             val b = c.bands[index]
@@ -608,8 +611,8 @@ private fun decimal(v: Double) = String.format(Locale.ROOT, "%.1f", v)
                 EqBandPresetDropdown(band = b, enabled = controlsEnabled) { presetBand -> band { presetBand } }
                 GlassDropdownPreference(tr("filter_type", "滤波器类型"), listOf(tr("filter_peak", "峰值"), tr("filter_low", "低频搁架"), tr("filter_high", "高频搁架")), b.type.ordinal, enabled = controlsEnabled, backdrop = LocalToolbarBackdrop.current) { type -> band { it.copy(type = FilterType.entries[type]) } }
                 SliderPreference(tr("eq_frequency", "频率"), b.frequency.toFloat(), 20f..20000f, "${b.frequency.roundToInt()} Hz", controlsEnabled, defaultValue = 1000f) { value -> band { it.copy(frequency = value.toDouble()) } }
-                SliderPreference(tr("eq_gain", "增益"), b.gainDb.toFloat(), -9f..6f, "${decimal(b.gainDb)} dB", controlsEnabled, steps = 29) { value -> band { it.copy(gainDb = value.toDouble()) } }
-                SliderPreference(tr("eq_q", "Q 值"), b.q.toFloat(), .3f..3f, decimal(b.q), controlsEnabled, steps = 26, defaultValue = .707f) { value -> band { it.copy(q = value.toDouble().coerceIn(.3, 3.0)) } }
+                SliderPreference(tr("eq_gain", "增益"), b.gainDb.toFloat(), -9f..6f, "${decimal(b.gainDb)} dB", controlsEnabled, steps = 29, defaultValue = 0f) { value -> band { it.copy(gainDb = value.toDouble()) } }
+                SliderPreference(tr("eq_q", "Q 值"), b.q.toFloat(), .3f..3f, formatSliderInput(b.q.toFloat()), controlsEnabled, steps = 26, defaultValue = .707f) { value -> band { it.copy(q = value.toDouble().coerceIn(.3, 3.0)) } }
                 if (c.bands.size > 1) Preference(tr("remove_eq_band", "移除此频段"), enabled = customEnabled) { change { it.copy(bands = it.bands.filterIndexed { i, _ -> i != index }) } }
             }
         }

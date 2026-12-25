@@ -1,10 +1,14 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.playback
 
 import android.content.Context
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.ContentMetadata
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.ContentMetadataMutations
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheSpan
+import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.database.StandaloneDatabaseProvider
 import java.io.File
@@ -23,6 +27,21 @@ internal fun playbackAudioCacheKey(
     else -> null
 }
 
+// Only the measured, non-preview level can satisfy a scoped quality key.
+internal fun StreamInfo.fitsCacheKey(key: String): Boolean {
+    val requested = key.substringAfter("?quality=", "").substringBefore('&')
+    if (isTrial || requested.isBlank() || level != requested) return false
+    val format = codec.substringBefore(';').substringAfterLast('/').trim().lowercase().removePrefix("x-")
+    if (level == "lossless" || level == "hires") {
+        if (format !in setOf("flac", "ape", "alac", "wav", "pcm")) return false
+        if (level == "hires" && bits in 1..16 && sampleRate in 1..48000) return false
+    }
+    if (format in setOf("mp3", "mpeg", "aac", "m4a", "ogg", "opus", "vorbis")) {
+        if (level == "exhigh" && bitrate in 1..299999 || level == "higher" && bitrate in 1..159999) return false
+    }
+    return true
+}
+
 internal fun playbackAudioCacheFlags(flags: Int): Int =
     (flags and DataSpec.FLAG_DONT_CACHE_IF_LENGTH_UNKNOWN.inv()) or DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION
 
@@ -32,62 +51,81 @@ internal fun migratePlaybackAudioCache(legacy: File, persistent: File): File = w
     else -> legacy
 }
 
-/** Disk cache for online audio. The cache key is the stable Aura URI and includes quality. */
+/** Count committed bytes only. The length passed to onStartFile is a reservation,
+ * often several MiB larger than the prefix actually read. Evict whole recordings. */
+internal class AdjustableLru(@Volatile var limit: Long) : CacheEvictor {
+    private var pending: Cache? = null
+    private var initialized = false
+    override fun requiresCacheSpanTouches() = true
+    override fun onCacheInitialized() {
+        initialized = true
+        pending?.let(::trim)
+        pending = null
+    }
+    override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) = Unit
+    override fun onSpanAdded(cache: Cache, span: CacheSpan) {
+        if (!initialized) pending = cache else trim(cache)
+    }
+    override fun onSpanRemoved(cache: Cache, span: CacheSpan) = Unit
+    override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) = Unit
+    fun trim(cache: Cache) {
+        if (cache.cacheSpace <= limit) return
+        val oldest = cache.keys.map { key ->
+            key to (cache.getCachedSpans(key).maxOfOrNull { it.lastTouchTimestamp } ?: 0L)
+        }.sortedWith(compareBy<Pair<String,Long>> { it.second }.thenBy { it.first })
+        for ((key, _) in oldest) {
+            if (cache.cacheSpace <= limit) break
+            cache.removeResource(key)
+        }
+    }
+}
+
 object PlaybackAudioCache {
+    private val evictor by lazy { AdjustableLru(DEFAULT_MAX_BYTES) }
     private const val DEFAULT_MAX_BYTES = 2048L * 1024 * 1024
     private val holder = AtomicReference<SimpleCache?>(null)
-    private val trialKeys = java.util.Collections.synchronizedSet(HashSet<String>())
-    private val streamMetaMemory = java.util.concurrent.ConcurrentHashMap<String, StreamInfo>()
+    private const val INFO_KEY = "custom_aura_stream_info"
 
-    private fun streamMetaPrefs(context: Context) =
+    // New entries live with the audio spans in Media3's cache index. Old settings
+    // remain readable across upgrades, but the preference file no longer grows.
+    private fun legacyMetadata(context: Context) =
         context.applicationContext.getSharedPreferences("aura.playback.stream_meta", Context.MODE_PRIVATE)
 
     internal fun saveStreamInfo(context: Context, key: String, info: StreamInfo) {
         if (key.isBlank()) return
-        streamMetaMemory[key] = info
         val encoded = org.json.JSONObject()
-            .put("level", info.level)
-            .put("codec", info.codec)
-            .put("bitrate", info.bitrate)
-            .put("sampleRate", info.sampleRate)
-            .put("bits", info.bits)
-            .put("isTrial", info.isTrial)
+            .put("level", info.level).put("codec", info.codec).put("bitrate", info.bitrate)
+            .put("sampleRate", info.sampleRate).put("bits", info.bits).put("isTrial", info.isTrial)
             .toString()
-        streamMetaPrefs(context).edit().putString(key, encoded).apply()
+        val cache = get(context)
+        if (cache.getContentMetadata(key).get(INFO_KEY, "") != encoded) {
+            cache.applyContentMetadataMutations(key, ContentMetadataMutations().set(INFO_KEY, encoded))
+        }
+        val old = legacyMetadata(context)
+        if (old.contains(key)) old.edit().remove(key).apply()
     }
 
     internal fun readStreamInfo(context: Context, key: String): StreamInfo? {
         if (key.isBlank()) return null
-        streamMetaMemory[key]?.let { return it }
-        val raw = streamMetaPrefs(context).getString(key, null) ?: return null
+        val cache = get(context)
+        val raw = cache.getContentMetadata(key).get(INFO_KEY, "").takeUnless { it.isNullOrBlank() }
+            ?: legacyMetadata(context).getString(key, null) ?: return null
         return runCatching {
             val o = org.json.JSONObject(raw)
-            StreamInfo(
-                level = o.optString("level"),
-                codec = o.optString("codec"),
-                bitrate = o.optInt("bitrate"),
-                sampleRate = o.optInt("sampleRate"),
-                bits = o.optInt("bits"),
-                isTrial = o.optBoolean("isTrial"),
-            ).also { streamMetaMemory[key] = it }
+            StreamInfo(o.getString("level"), o.optString("codec"), o.optInt("bitrate"),
+                o.optInt("sampleRate"), o.optInt("bits"), o.getBoolean("isTrial"))
         }.getOrNull()
     }
 
     internal fun removeStreamInfo(context: Context, key: String) {
         if (key.isBlank()) return
-        streamMetaMemory.remove(key)
-        streamMetaPrefs(context).edit().remove(key).apply()
+        val cache = get(context)
+        if (cache.getContentMetadata(key).contains(INFO_KEY)) {
+            cache.applyContentMetadataMutations(key, ContentMetadataMutations().remove(INFO_KEY))
+        }
+        val old = legacyMetadata(context)
+        if (old.contains(key)) old.edit().remove(key).apply()
     }
-
-    internal fun markTrialKey(key: String) {
-        if (key.isNotBlank()) trialKeys.add(key)
-    }
-
-    internal fun clearTrialKey(key: String) {
-        if (key.isNotBlank()) trialKeys.remove(key)
-    }
-
-    internal fun isTrialKey(key: String): Boolean = key in trialKeys
 
     @Synchronized
     fun get(context: Context): SimpleCache {
@@ -97,7 +135,7 @@ object PlaybackAudioCache {
         }.getOrDefault(DEFAULT_MAX_BYTES)
         val cache = SimpleCache(
             migratePlaybackAudioCache(legacyDirectory(context), persistentDirectory(context)),
-            LeastRecentlyUsedCacheEvictor(configuredBytes),
+            evictor.apply { limit = configuredBytes },
             StandaloneDatabaseProvider(context.applicationContext),
         )
         holder.set(cache)
@@ -105,10 +143,15 @@ object PlaybackAudioCache {
     }
 
     fun isFullyCached(context: Context, key: String): Boolean {
-        if (key.isBlank() || isTrialKey(key)) return false
+        return completeInfo(context, key) != null
+    }
+
+    internal fun completeInfo(context: Context, key: String): StreamInfo? {
+        if (key.isBlank()) return null
         val cache = get(context)
         val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
-        return length > 0L && cache.isCached(key, 0L, length)
+        if (length <= 0L || !cache.isCached(key, 0L, length)) return null
+        return readStreamInfo(context, key)?.takeIf { it.fitsCacheKey(key) }
     }
 
     /** Returns an already-cached NetEase quality at or above [minQuality], preferring [preferred]. */
@@ -147,16 +190,8 @@ object PlaybackAudioCache {
 
     @Synchronized
     fun trimToLimit(context: Context, maxBytes: Long) {
-        val cache = holder.get() ?: return
-        if (cache.cacheSpace <= maxBytes) return
-        val entries = cache.keys.map { key ->
-            val lastTouch = cache.getCachedSpans(key).maxOfOrNull { it.lastTouchTimestamp } ?: 0L
-            key to lastTouch
-        }.sortedBy { it.second }
-        for ((key, _) in entries) {
-            if (cache.cacheSpace <= maxBytes) break
-            runCatching { cache.removeResource(key) }
-        }
+        evictor.limit = maxBytes
+        holder.get()?.let { cache -> synchronized(cache) { evictor.trim(cache) } }
     }
 
     fun key(songId: Long, quality: StreamQuality): String = key(songId, quality.level)
@@ -180,7 +215,7 @@ object PlaybackAudioCache {
 
     /** Copies a complete cached item, returning false when playback has only cached a partial range. */
     fun copyIfFullyCached(context: Context, key: String, output: File): Boolean {
-        if (isTrialKey(key)) return false
+        if (completeInfo(context, key) == null) return false
         val cache = get(context)
         val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
         if (length <= 0L || !cache.isCached(key, 0L, length)) return false
@@ -191,7 +226,7 @@ object PlaybackAudioCache {
             output.parentFile?.mkdirs()
             output.outputStream().buffered().use { sink -> copy(source, sink) }
             source.close()
-            output.length() == length
+            (output.length() == length).also { complete -> if (!complete) output.delete() }
         }.getOrElse {
             runCatching { source.close() }
             output.delete()
@@ -201,13 +236,10 @@ object PlaybackAudioCache {
 
     @Synchronized
     fun clear(context: Context) {
-        streamMetaMemory.clear()
-        streamMetaPrefs(context).edit().clear().apply()
-        holder.get()?.let { cache -> cache.keys.toList().forEach(cache::removeResource) }
-        if (holder.get() == null) {
-            persistentDirectory(context).deleteRecursively()
-            legacyDirectory(context).deleteRecursively()
-        }
+        ReplayCache.clear()
+        legacyMetadata(context).edit().clear().apply()
+        val cache = get(context)
+        synchronized(cache) { cache.keys.toList().forEach(cache::removeResource) }
     }
 
     private fun legacyDirectory(context: Context) = context.cacheDir.resolve("audio-streams")

@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
@@ -41,10 +42,11 @@ import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.theme.MochiTheme
 
 /**
- * 汽水音乐安全扫码登录（最小可用版）：
+ * 汽水音乐安全扫码登录：
  * 在 https://api.qishui.com/passport/ 源下加载自备登录页，让页面同源加载官方 sdk-glue.js、
  * 初始化 bdms 并注册 ttwid 浏览器会话，随后自行取码、轮询；原生只负责展示二维码与承接会话。
- * 本页不处理 2046 二次安全验证，遇到时直接提示并保留导入 Cookie 作为兜底。
+ * 若扫码流程返回 2046 二次安全验证，页面会在同一隔离会话内加载官方验证组件（由用户本人完成短信/滑块等验证），
+ * 本 Activity 只把 WebView 切为可见可交互以承载官方组件；不读取、不转发、不伪造验证内容。
  */
 class SodaWebLoginActivity : ComponentActivity() {
     companion object {
@@ -63,6 +65,7 @@ class SodaWebLoginActivity : ComponentActivity() {
     private var failed by mutableStateOf(false)
     @Volatile private var finished = false
     private var pageHtml by mutableStateOf<String?>(null)
+    private var verifyVisible by mutableStateOf(false)
     private var building = false
 
     /**
@@ -93,6 +96,20 @@ class SodaWebLoginActivity : ComponentActivity() {
         @JavascriptInterface fun onSuccess(ignored: String?) {
             trace("bridge onSuccess")
             mainHandler.post { awaitSession(0) }
+        }
+
+        /** 页面即将显示/收起官方二次安全验证组件（2046）；只传 show/hide，不含任何验证内容。 */
+        @JavascriptInterface fun onVerify(mode: String?) {
+            val show = mode == "show"
+            trace("bridge onVerify show=" + show)
+            mainHandler.post {
+                if (finished) return@post
+                verifyVisible = show
+                if (show) {
+                    failed = false
+                    status = "请在当前页面完成汽水官方安全验证，完成后继续同一次登录"
+                }
+            }
         }
 
         @JavascriptInterface fun onError(message: String?) {
@@ -169,7 +186,9 @@ class SodaWebLoginActivity : ComponentActivity() {
     @Composable
     private fun SodaWebSheetContent() {
         Column(
-            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+            Modifier.fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .imePadding(),
         ) {
             AuraMochiSheetHeader(
                 title = "汽水音乐安全扫码登录",
@@ -183,11 +202,17 @@ class SodaWebLoginActivity : ComponentActivity() {
                 contentAlignment = Alignment.TopCenter,
             ) {
                 pageHtml?.let { html ->
-                    // 透明全屏承载 WebView：放在最底层，仅用于执行官方安全组件脚本并回传二维码地址。
-                    // 保持正常视口尺寸并只用 alpha=0 隐藏，避免小视口指纹异常与定时器节流。
+                    // 全屏承载 WebView：平时完全透明（alpha=0）且不接收触摸，仅用于执行官方安全组件脚本并回传二维码地址；
+                    // 收到 2046 挑战时（verifyVisible）切为可见、可交互并置于最上层，由用户本人在官方验证组件中完成验证。
+                    // 保持正常视口尺寸并只用 alpha 隐藏，避免小视口指纹异常与定时器节流。
                     AndroidView(
                         factory = { ctx -> createHiddenWebView(ctx, html) },
-                        modifier = Modifier.matchParentSize(),
+                        modifier = Modifier.matchParentSize().zIndex(if (verifyVisible) 1f else 0f),
+                        update = { view ->
+                            view.importantForAccessibility = if (verifyVisible) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                            view.alpha = if (verifyVisible) 1f else 0f
+                            view.setOnTouchListener(if (verifyVisible) null else { _, _ -> true })
+                        },
                         onRelease = { view ->
                             webView = null
                             view.removeJavascriptInterface("AuraSoda")
@@ -204,7 +229,7 @@ class SodaWebLoginActivity : ComponentActivity() {
                         color = if (failed) MochiTheme.colorScheme.error else MiuixTheme.colorScheme.onSurface,
                     )
                     Spacer(Modifier.height(20.dp))
-                    if (qrUrl.isNotBlank() && !failed) {
+                    if (qrUrl.isNotBlank() && !failed && !verifyVisible) {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CatalogQrImage("", qrUrl) }
                         Spacer(Modifier.height(16.dp))
                         Text(
@@ -215,7 +240,7 @@ class SodaWebLoginActivity : ComponentActivity() {
                     }
                     Spacer(Modifier.height(18.dp))
                     Text(
-                        "登录会话由汽水官方安全组件在本页内建立。若提示需要安全验证（2046）、访问频繁，请稍后点右上角「刷新」，或返回改用「导入 Cookie 登录」。",
+                        "登录会话由汽水官方安全组件在本页内建立。若平台要求安全验证（2046），本页会显示官方验证组件，请按提示由本人完成验证；访问频繁或验证未通过时，请稍后点右上角「刷新」，或返回改用「导入 Cookie 登录」。",
                         style = MiuixTheme.textStyles.body2,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )
@@ -335,6 +360,7 @@ class SodaWebLoginActivity : ComponentActivity() {
         }
         loginTrace("qishui", "web_reload")
         failed = false
+        verifyVisible = false
         qrUrl = ""
         status = "正在重新连接…"
         // 清掉本页临时 Cookie（含 passport_csrf_* 与 ttwid），再重新加载同一页面让官方组件重新取码。

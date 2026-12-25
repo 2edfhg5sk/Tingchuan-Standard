@@ -1,30 +1,21 @@
-# 源码验证记录
+# 1.4.72 公开源码验证记录
 
-本次整理针对听川独立版 1.4.46（1021018）。测试机使用 Windows、JDK 21、Gradle 9.6.1，按单进程任务顺序离线验证。Wrapper 首次下载时遇到本机 TLS 证书链错误，测试改用本机已安装的同版本 Gradle。仓库内的 Wrapper JAR 与该发行包内置文件一致。
+本次从听川原签名版 1.4.72（1021044）的交付快照整理，使用 JDK 21、Gradle 9.6.1、Android SDK 37.2、NDK 26.1.10909125 和 CMake 3.22.1。验证时没有填入可选客户端参数或发布签名。配置方式见[构建指南](../BUILD-TINGCHUAN.md)。
 
-## Android 测试
+## 本地构建
 
-公开版执行 `:app:assembleStandardDebug` 成功。调试包仅用于本地构建验证。
-
-- 整理前的客户端副本执行 `:app:testStandardDebugUnitTest`，1,245 项通过。
-- 公开版在未配置可选客户端参数的情况下运行同一任务。1,246 项中 1,245 项通过，1 项跳过，无失败或错误。
-- 原有的 `CommentsParseTest.kugouSignatureMatchesReferenceVector` 需要原客户端参数。保留该用例，缺少配置时跳过。新增一项以固定虚构值运行的测试，用于验证同一处理逻辑。
-
-## 云端回写更新
-
-更新后再次执行 `:app:testStandardDebugUnitTest`，178 个测试套件共 1,252 项，1,251 项通过，1 项因缺少可选参数跳过。新增的 6 项 `PlaylistWriteTest` 全部通过。两项检查源码结构的旧断言已随写入判断和酷我收藏实现更新。
-
-验证范围和手动核对入口见[云端回写](cloud-write.md)。测试未访问真实账号的收藏或歌单，也未在设备上操作播放器。以下 JavaScript 结果来自首次整理，本轮未改动脚本。
-
-## JavaScript 测试
-
-根目录的 17 个脚本中，15 个通过。以下两项在整理前后的结果一致。
-
-| 脚本 | 观察结果 |
+| 项目 | 结果 |
 | --- | --- |
-| [test-http267.cjs](../test-http267.cjs) | 第 31 行期望明文 POST 在 JavaScript 层被拒绝，实际有一项进入待处理队列。 |
-| [test-source267.cjs](../test-source267.cjs) | 第 24 行期望特定请求头返回 `source_http_auth`，实际返回 `source_config`。 |
+| 调试构建 | 通过，包名为 `app.tingchuan.player.debug` |
+| 发布构建 | 通过，包名为 `app.tingchuan.player`，输出未签名 APK |
+| Android 单元测试 | 254 套，共 1,650 项，1,649 项通过，1 项跳过，0 失败，0 错误 |
+| Node.js | [test-source56.cjs](../test-source56.cjs)、[test-source57.cjs](../test-source57.cjs)、[test-source58.cjs](../test-source58.cjs) 均通过 |
 
-脚本使用本地模拟环境，排队不代表已发出网络请求。Android 侧还在 [FusionScript.kt](../app/src/main/java/btm/m/auraplayer/data/FusionScript.kt) 中调用 [SourceRepair.httpAllowed](../app/src/main/java/btm/m/auraplayer/data/SourceRepair.kt) 核对明文请求。此次保留原适配器、原生 HTTP 规则和原测试断言。
+`CommentsParseTest.kugouSignatureMatchesReferenceVector` 需要本地客户端参数，未配置时跳过。使用虚构值运行的同路径测试已通过。测试未连接个人账号或实体音响。
 
-本次未进行实体设备、账号登录、在线服务、投屏或发布签名验证。
+## 代码范围
+
+- 正式应用 ID 与原签名版一致。客户端参数通过本地配置注入，仓库不含签名材料、个人日志、模拟器测试入口及缺少对应源码的第三方预编译服务库。缺少组件时相关平台功能受限。
+- 公开仓库保留版权反馈入口、三语法律文档和本地测试数据。调试及发布构建均使用正式词幕接入代码。未设置更新服务参数时默认关闭自动更新。
+- 构建后核对了包名、版本、压缩包完整性、原生库、项目资源和新增的投放菜单。未将构建产物上传到源码仓库。
+- 1.4.72 使用当前的音源桥接实现及三组配套脚本。旧适配器和旧版测试可通过 [1.4.46 提交](https://github.com/2edfhg5sk/Tingchuan-Standard/tree/2ab985df25c1ae31b22144f3c65af4866ab6b9ab) 查阅，旧版结果见[历史验证记录](history/verification-1.4.46.md)。

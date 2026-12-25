@@ -9,9 +9,14 @@ import kotlin.math.roundToInt
 
 enum class PlayerTheme { AURORA, AURORA_BLUR, BLUR, COLOR, FULLSCREEN, MATERIAL, ONE }
 enum class PlayerColorTheme { FOLLOW_APP, LIGHT, DARK }
-enum class GlowProgressStyle { OFF, HYPER, ONE }
+enum class GlowProgressStyle {
+    OFF, HYPER, ONE, COMET, SCALE, TIDE, METER, TRANSIT, SPECTRUM;
+
+    val illustrated get() = this != OFF && this != HYPER && this != ONE
+    val usesSpectrum get() = this == ONE || this == SPECTRUM
+}
 enum class MaterialPlayerBackground { MATERIAL, BLUR, AURORA, AURORA_BLUR }
-enum class PlayerWeather { NONE, SNOW, RAIN }
+enum class PlayerWeather { NONE, SNOW, RAIN, FIREFLIES, PETALS, BUBBLES, MAPLE, METEORS }
 enum class WeatherStyle { RAIN, SNOW, SLEET, DRIZZLE, STORM, MIST, CLOUD, SUN, STARS, OFF }
 enum class WeatherMode { MANUAL, CLOCK, LIVE }
 
@@ -33,7 +38,14 @@ data class WeatherSettings(
 }
 
 enum class CoverAnimation { DEFAULT, CARD, BLUR, COVER, PAGE, STACK, VERTICAL_FLIP, HORIZONTAL_FLIP }
-enum class CoverTheme { SQUARE, COVERFLOW, TILED }
+enum class CoverTheme {
+    SQUARE, COVERFLOW, TILED, SLEEVE, LENS, PRINT, CASSETTE, FILM;
+
+    val usesStage get() = this == COVERFLOW || this == TILED
+    val framed get() = this != SQUARE && !usesStage
+}
+
+internal const val LAST_SCENE_MOTION = 7
 enum class StatusBarHideMode { NEVER, ALWAYS, NOW_PLAYING_ONLY, LANDSCAPE_ONLY }
 enum class LyricCopyMode {
     ASK_EVERY_TIME,
@@ -56,6 +68,17 @@ enum class LyricTheme {
     MONET_GARDEN,
     FADED_FILM,
     TOKYO_CITYSCAPE,
+    LUMINOUS_DRIFT,
+    INK_RIVER,
+    MIDNIGHT_VINYL,
+    COASTAL_RAIL,
+    JELLYFISH,
+    ECLIPSE;
+
+    val followsPlayback get() = when (this) {
+        LUMINOUS_DRIFT, INK_RIVER, MIDNIGHT_VINYL, COASTAL_RAIL, JELLYFISH, ECLIPSE -> true
+        else -> false
+    }
 }
 
 enum class TokyoSceneTime {
@@ -142,7 +165,6 @@ data class NowPlayingConfig(
     val swipeTracks: Boolean = true,
     val listeningScene: Int = 0,
     val sceneMotion: Int = 0,
-    val flowingLyrics: Boolean = false,
     val immersiveLyrics: Boolean = false,
     val immersiveSeconds: Int = 5,
     val fullscreenGlass: Boolean = true,
@@ -172,9 +194,10 @@ data class NowPlayingConfig(
     val preferEmbeddedLyrics: Boolean = true,
     val preferLyricLibrary: Boolean = true,
     val coverflowTitleTheme: LyricTheme? = null,
-    val coverflowCaptions: Boolean = true,
+    val coverflowCaptions: Boolean = false,
 ) {
     val resolvedTitleTheme: LyricTheme get() = coverflowTitleTheme ?: lyricTheme
+    val flowingLyrics: Boolean get() = lyricTheme == LyricTheme.LUMINOUS_DRIFT
 
     val usesArtworkBackground: Boolean
         get() = theme == PlayerTheme.AURORA_BLUR ||
@@ -213,6 +236,7 @@ class NowPlayingSettings(context: Context) {
             it.copy(
                 blur = it.blur.coerceIn(-64, 96),
                 weatherSettings = it.weatherSettings.normalized(),
+                sceneMotion = it.sceneMotion.takeIf { mode -> mode in 0..LAST_SCENE_MOTION } ?: 0,
                 immersiveSeconds = it.immersiveSeconds.coerceIn(0, 30),
                 materialColorMix = it.materialColorMix.coerceIn(0, 100),
                 tiledSwitchDwellSeconds = ((it.tiledSwitchDwellSeconds.coerceIn(0.1f, 5.0f) * 10f).roundToInt() / 10f),
@@ -224,6 +248,7 @@ class NowPlayingSettings(context: Context) {
                 bgLyricScalePercent = clampLyricScalePercent(it.bgLyricScalePercent),
             )
         }
+        if (next == mutable.value) return
         mutable.value = next
         prefs.edit().putString("config", NowPlayingCodec.encode(next)).apply()
         btm.m.auraplayer.widget.WidgetUpdateCoordinator.requestUpdate(appContext)
@@ -252,7 +277,6 @@ internal object NowPlayingCodec {
         put("showAudioInfo", c.showAudioInfo); put("swipeTracks", c.swipeTracks)
         put("listeningScene",c.listeningScene)
         put("sceneMotion",c.sceneMotion)
-        put("flowingLyrics", c.flowingLyrics)
         put("immersiveLyrics", c.immersiveLyrics); put("immersiveSeconds", c.immersiveSeconds)
         put("fullscreenGlass", c.fullscreenGlass); put("materialBackground", c.materialBackground.name)
         put("materialColorMix", c.materialColorMix); put("glowProgress", c.glowProgress.name)
@@ -305,6 +329,9 @@ internal object NowPlayingCodec {
                 }
             }
         }
+        // In 1.4.59 the separate switch applied only to Blur. A saved PV choice wins.
+        val savedLyrics = LyricTheme.entries.firstOrNull { it.name == j.optString("lyricTheme") }
+        val migrateFlow = (savedLyrics == LyricTheme.BLUR || !j.has("lyricTheme")) && j.optBoolean("flowingLyrics", false)
         defaults.copy(
             theme = PlayerTheme.entries.firstOrNull { it.name == j.optString("theme") } ?: defaults.theme,
             colorThemes = parsedColorThemes,
@@ -330,17 +357,16 @@ internal object NowPlayingCodec {
             showAudioInfo = j.optBoolean("showAudioInfo", defaults.showAudioInfo),
             swipeTracks = j.optBoolean("swipeTracks", defaults.swipeTracks),
             listeningScene = j.optInt("listeningScene",0).takeIf { it in 0..3 } ?: 0,
-            sceneMotion = j.optInt("sceneMotion",0).takeIf { it in 0..2 } ?: 0,
-            flowingLyrics = j.optBoolean("flowingLyrics", defaults.flowingLyrics),
+            sceneMotion = j.optInt("sceneMotion",0).takeIf { it in 0..LAST_SCENE_MOTION } ?: 0,
             immersiveLyrics = j.optBoolean("immersiveLyrics", defaults.immersiveLyrics),
             immersiveSeconds = j.optInt("immersiveSeconds", defaults.immersiveSeconds).coerceIn(0, 30),
             fullscreenGlass = j.optBoolean("fullscreenGlass", defaults.fullscreenGlass),
             materialBackground = MaterialPlayerBackground.entries.firstOrNull { it.name == j.optString("materialBackground") } ?: defaults.materialBackground,
             materialColorMix = j.optInt("materialColorMix", defaults.materialColorMix).coerceIn(0, 100),
             glowProgress = GlowProgressStyle.entries.firstOrNull { it.name == j.optString("glowProgress") } ?: defaults.glowProgress,
-            coverflowCaptions = j.optBoolean("coverflowCaptions", defaults.coverflowCaptions),
+            coverflowCaptions = false,
             coverflowTitleTheme = LyricTheme.entries.firstOrNull { it.name == j.optString("coverflowTitleTheme") },
-            lyricTheme = LyricTheme.entries.firstOrNull { it.name == j.optString("lyricTheme") } ?: defaults.lyricTheme,
+            lyricTheme = if (migrateFlow) LyricTheme.LUMINOUS_DRIFT else savedLyrics ?: defaults.lyricTheme,
             tokyoSceneTime = TokyoSceneTime.entries.firstOrNull { it.name == j.optString("tokyoSceneTime") } ?: defaults.tokyoSceneTime,
             tokyoSceneLandmark = TokyoSceneLandmark.entries.firstOrNull { it.name == j.optString("tokyoSceneLandmark") } ?: defaults.tokyoSceneLandmark,
             lyricThemePowerNoticeDismissed = j.optBoolean("lyricThemePowerNoticeDismissed", defaults.lyricThemePowerNoticeDismissed),

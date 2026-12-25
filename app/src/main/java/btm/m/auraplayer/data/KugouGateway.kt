@@ -3,6 +3,7 @@ package btm.m.auraplayer.data
 
 import android.content.SharedPreferences
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -403,6 +404,13 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
      */
     private fun ensureConceptDfid(session: String): String {
         prefs.getString(KEY_DFID, "").orEmpty().trim().takeIf { it.isNotBlank() }?.let { return it }
+        // Share a device id already issued for this install (e.g. from the Concept login
+        // bridge) before attempting another registration, so reads and cloud writes keep
+        // using one stable device identity.
+        prefs.getString("kugouDfid", "").orEmpty().trim().takeIf { it.isNotBlank() && it != "null" }?.let {
+            prefs.edit().putString(KEY_DFID, it).apply()
+            return it
+        }
         val auth = auth(session) ?: return "-"
         val now = System.currentTimeMillis()
         if (now - lastConceptRegisterAttempt in 0 until 30_000L) return "-"
@@ -478,49 +486,55 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
      * 听歌历史回传：主 /playhistory/youth/v1/upload_songs（概念版协议），备 /playhistory/v1/upload_songs（appid=1005）。
      * 不抛出异常；失败返回 WriteResult。限频由调用方负责（与签到完全独立）。
      */
-    fun reportPlay(session: String, mixSongId: Long, otSec: Long): WriteResult {
+    fun reportPlay(session: String, mixSongId: Long, otSec: Long, regular: Boolean = false): WriteResult {
         val auth = auth(session) ?: return WriteResult(false, true, "LOGIN_REQUIRED")
         if (mixSongId <= 0L) return WriteResult(false, false, "MISSING_MIXSONGID")
         val device = device()
-        val dfid = ensureConceptDfid(session)
+        val dfid = if (regular) ensureStandardDfid(session) else ensureConceptDfid(session)
         val nowSec = if (otSec > 0L) otSec else System.currentTimeMillis() / 1000L
-        val youthBody = JSONObject().apply {
-            put("songs", JSONArray().put(JSONObject().apply {
-                put("mxid", mixSongId); put("ot", nowSec); put("pc", 1); put("op", 1)
-            }))
-            put("userid", auth.userId.toLongOrNull() ?: 0L)
-            put("token", auth.token)
-            put("type", 1)
-        }.toString()
-        val t = (System.currentTimeMillis() / 1000).toString()
-        val youthQuery = linkedMapOf(
-            "dfid" to dfid, "appid" to CONCEPT_APPID, "mid" to device.mid,
-            "clientver" to CONCEPT_FM_CLIENTVER, "clienttime" to t, "uuid" to "-",
-        )
-        youthQuery["signature"] = signature(youthQuery, youthBody, CONCEPT_SIGN_KEY)
-        val builderUrl = "$GATEWAY/playhistory/youth/v1/upload_songs".toHttpUrl().newBuilder()
-        youthQuery.forEach { (k, v) -> builderUrl.addQueryParameter(k, v) }
-        val primaryBuilder = Request.Builder().url(builderUrl.build())
-            .header("User-Agent", CONCEPT_HISTORY_UA)
-            .header("Content-Type", "application/json; charset=utf-8")
-            .header("mid", device.mid).header("dfid", dfid)
-            .header("Cookie", buildKgCookie(auth, device, dfid))
-            .post(youthBody.toRequestBody("application/json".toMediaType()))
-        val primary = send(primaryBuilder, "history_youth").let { writeVerdict(it.first, it.second, "酷狗听歌历史回传失败") }
+        fun youthRequest(): WriteResult {
+            val youthBody = JSONObject().apply {
+                put("songs", JSONArray().put(JSONObject().apply {
+                    put("mxid", mixSongId); put("ot", nowSec); put("pc", 1); put("op", 1)
+                }))
+                put("userid", auth.userId.toLongOrNull() ?: 0L)
+                put("token", auth.token)
+                put("type", 1)
+            }.toString()
+            val t = (System.currentTimeMillis() / 1000).toString()
+            val youthQuery = linkedMapOf(
+                "dfid" to dfid, "appid" to CONCEPT_APPID, "mid" to device.mid,
+                "clientver" to CONCEPT_FM_CLIENTVER, "clienttime" to t, "uuid" to "-",
+            )
+            youthQuery["signature"] = signature(youthQuery, youthBody, CONCEPT_SIGN_KEY)
+            val builderUrl = "$GATEWAY/playhistory/youth/v1/upload_songs".toHttpUrl().newBuilder()
+            youthQuery.forEach { (k, v) -> builderUrl.addQueryParameter(k, v) }
+            val (code, json) = send(Request.Builder().url(builderUrl.build())
+                .header("User-Agent", CONCEPT_HISTORY_UA)
+                .header("Content-Type", "application/json; charset=utf-8")
+                .header("mid", device.mid).header("dfid", dfid)
+                .header("Cookie", buildKgCookie(auth, device, dfid))
+                .post(youthBody.toRequestBody("application/json".toMediaType())), "history_youth")
+            return writeVerdict(code, json, "酷狗听歌历史回传失败")
+        }
+        fun standard(): WriteResult {
+            val body = JSONObject().apply {
+                put("songs", JSONArray().put(JSONObject().apply {
+                    put("mxid", mixSongId); put("op", 1); put("ot", nowSec); put("pc", 1)
+                }))
+                put("token", auth.token)
+                put("userid", auth.userId.toLongOrNull() ?: 0L)
+            }.toString()
+            val (fbCode, fbJson) = kgSignedPost(
+                "$GATEWAY/playhistory/v1/upload_songs", device, dfid, auth, body,
+                mapOf("plat" to "3", "userid" to auth.userId, "token" to auth.token),
+                mapOf("Cookie" to buildKgCookie(auth, device, dfid)), "history_std",
+            )
+            return writeVerdict(fbCode, fbJson, "酷狗听歌历史回传失败")
+        }
+        val primary = youthRequest()
         if (primary.ok || primary.expired) return primary
-        val fallbackBody = JSONObject().apply {
-            put("songs", JSONArray().put(JSONObject().apply {
-                put("mxid", mixSongId); put("op", 1); put("ot", nowSec); put("pc", 1)
-            }))
-            put("token", auth.token)
-            put("userid", auth.userId.toLongOrNull() ?: 0L)
-        }.toString()
-        val (fbCode, fbJson) = kgSignedPost(
-            "$GATEWAY/playhistory/v1/upload_songs", device, dfid, auth, fallbackBody,
-            mapOf("plat" to "3", "userid" to auth.userId, "token" to auth.token),
-            mapOf("Cookie" to buildKgCookie(auth, device, dfid)), "history_std",
-        )
-        val fb = writeVerdict(fbCode, fbJson, "酷狗听歌历史回传失败")
+        val fb = standard()
         return if (fb.ok || fb.expired) fb else primary
     }
 
@@ -528,22 +542,27 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
      * 读取账号歌单列表。概念版 token 走标准 appid=1005 的 v7/get_all_list 会被拒绝
      * （error_code=20017），因此先用概念版签名（与 add_song/create 同一会话），失败再回退标准签名。
      */
-    private fun playlistListJson(auth: Auth, device: Device, dfid: String, tag: String): JSONObject? {
+    private fun playlistListJson(auth: Auth, device: Device, dfid: String, tag: String, regular: Boolean = false): JSONObject? {
         val body = JSONObject().apply {
             put("userid", auth.userId); put("token", auth.token); put("total_ver", 979)
             put("type", 2); put("page", 1); put("pagesize", 100)
         }.toString()
         val ts = (System.currentTimeMillis() / 1000).toString()
         val xrouter = mapOf("x-router" to "cloudlist.service.kugou.com")
-        val (cc, cj) = conceptRequest("POST", "$GATEWAY/v7/get_all_list", auth, device, dfid,
-            mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token),
-            body, xrouter, tag + "_c")
-        if (writeVerdict(cc, cj, "").ok) return cj
-        val (fc, fj) = kgSignedPost("$GATEWAY/v7/get_all_list", device, dfid, auth, body,
-            mapOf("plat" to "1", "userid" to auth.userId, "token" to auth.token),
-            xrouter, tag)
-        if (writeVerdict(fc, fj, "").ok) return fj
-        return cj ?: fj
+        fun standard(): JSONObject? {
+            val (fc, fj) = kgSignedPost("$GATEWAY/v7/get_all_list", device, dfid, auth, body,
+                mapOf("plat" to "1", "userid" to auth.userId, "token" to auth.token),
+                xrouter + mapOf("Cookie" to buildKgCookie(auth, device, dfid)), tag + "_std")
+            return if (writeVerdict(fc, fj, "").ok) fj else null
+        }
+        fun concept(): JSONObject? {
+            val (cc, cj) = conceptRequest("POST", "$GATEWAY/v7/get_all_list", auth, device, dfid,
+                mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token),
+                body, xrouter, tag + "_c")
+            return if (writeVerdict(cc, cj, "").ok) cj else cj
+        }
+        val a = concept(); if (a != null) return a
+        return standard()
     }
 
     private fun playlistInfo(json: JSONObject?): JSONArray? {
@@ -552,8 +571,8 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
     }
 
     /** 解析账号「我喜欢」歌单的 listid（is_def=2，缺省 2）与列表版本。 */
-    private fun favoriteList(auth: Auth, device: Device, dfid: String): Pair<Long, Long> {
-        val json = playlistListJson(auth, device, dfid, "fav_list")
+    private fun favoriteList(auth: Auth, device: Device, dfid: String, regular: Boolean = false): Pair<Long, Long> {
+        val json = playlistListJson(auth, device, dfid, "fav_list", regular)
         val info = playlistInfo(json) ?: return 2L to 0L
         var favId = 2L
         var favVer = 0L
@@ -570,15 +589,26 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
         return favId to favVer
     }
 
-    private fun privatePlaylistTracks(auth: Auth, device: Device, dfid: String, listId: Long, page: Int): Pair<JSONArray, Long> {
+    private fun privatePlaylistTracks(auth: Auth, device: Device, dfid: String, listId: Long, page: Int, regular: Boolean = false): Pair<JSONArray, Long> {
         val body = JSONObject().apply {
             put("listid", listId.toString()); put("page", page); put("pagesize", 200)
             put("area_code", 1); put("show_relate_goods", 0); put("allplatform", 1); put("show_cover", 1); put("type", 0)
             put("userid", auth.userId.toLongOrNull() ?: 0L); put("token", auth.token)
         }.toString()
-        val (_, json) = conceptRequest("POST", "$GATEWAY/v4/get_list_all_file", auth, device, dfid,
-            mapOf("listid" to listId.toString(), "page" to page.toString(), "pagesize" to "200"), body,
-            mapOf("x-router" to "cloudlist.service.kugou.com"), "fav_tracks")
+        fun concept(): JSONObject? {
+            val (_, json) = conceptRequest("POST", "$GATEWAY/v4/get_list_all_file", auth, device, dfid,
+                mapOf("listid" to listId.toString(), "page" to page.toString(), "pagesize" to "200"), body,
+                mapOf("x-router" to "cloudlist.service.kugou.com"), "fav_tracks")
+            return json
+        }
+        fun standard(): JSONObject? {
+            val (_, json) = kgSignedPost("$GATEWAY/v4/get_list_all_file_v3", device, dfid, auth, body,
+                mapOf("listid" to listId.toString(), "page" to page.toString(), "pagesize" to "200",
+                    "userid" to auth.userId, "token" to auth.token),
+                mapOf("x-router" to "cloudlist.service.kugou.com", "Cookie" to buildKgCookie(auth, device, dfid)), "fav_tracks_std")
+            return json
+        }
+        val json = concept() ?: standard()
         val data = json?.optJSONObject("data") ?: return JSONArray() to 0L
         val rows = data.optJSONArray("songs") ?: data.optJSONArray("info") ?: JSONArray()
         return rows to data.optLong("list_ver", 0L)
@@ -589,45 +619,47 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
      * 主概念版签名，失败且非登录失效时用标准 Android 签名重试。
      */
     fun setFavorite(session: String, liked: Boolean, hash: String, mixSongId: Long, albumId: Long,
-        title: String, artist: String, durationMs: Long): WriteResult {
+        title: String, artist: String, durationMs: Long, regular: Boolean = false): WriteResult {
         val auth = auth(session) ?: return WriteResult(false, true, "LOGIN_REQUIRED")
         val device = device()
-        val dfid = ensureConceptDfid(session)
+        val dfid = if (regular) ensureStandardDfid(session) else ensureConceptDfid(session)
         val cleanHash = hash.trim().uppercase()
-        val (favId, favVer) = favoriteList(auth, device, dfid)
+        val (favId, favVer) = favoriteList(auth, device, dfid, regular)
         val ts = (System.currentTimeMillis() / 1000).toString()
-        if (liked) {
+        fun addStandard(): WriteResult {
             val body = JSONObject().apply {
-                put("userid", auth.userId.toLongOrNull() ?: 0L)
-                put("token", auth.token)
-                put("listid", favId)
-                put("list_ver", 0)
-                put("type", 0)
-                put("slow_upload", 1)
-                put("scene", "false;null")
+                put("userid", auth.userId.toLongOrNull() ?: 0L); put("token", auth.token)
+                put("listid", favId); put("list_ver", 0); put("type", 0); put("slow_upload", 1); put("scene", "false;null")
                 put("data", JSONArray().put(JSONObject().apply {
-                    put("number", 1)
-                    put("name", (if (artist.isNotBlank()) "$artist - " else "") + title)
-                    put("hash", cleanHash)
-                    put("size", 0)
-                    put("sort", 0)
-                    put("timelen", durationMs.coerceAtLeast(0L))
-                    put("bitrate", 0)
-                    put("album_id", albumId)
-                    put("mixsongid", mixSongId)
+                    put("number", 1); put("name", (if (artist.isNotBlank()) "$artist - " else "") + title)
+                    put("hash", cleanHash); put("size", 0); put("sort", 0); put("timelen", durationMs.coerceAtLeast(0L))
+                    put("bitrate", 0); put("album_id", albumId); put("mixsongid", mixSongId)
+                }))
+            }.toString()
+            val (fc, fj) = kgSignedPost("$GATEWAY/cloudlist.service/v6/add_song", device, dfid, auth, body,
+                mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token),
+                mapOf("Cookie" to buildKgCookie(auth, device, dfid)), "fav_add_std")
+            return writeVerdict(fc, fj, "酷狗收藏歌曲失败")
+        }
+        fun addConcept(): WriteResult {
+            val body = JSONObject().apply {
+                put("userid", auth.userId.toLongOrNull() ?: 0L); put("token", auth.token)
+                put("listid", favId); put("list_ver", 0); put("type", 0); put("slow_upload", 1); put("scene", "false;null")
+                put("data", JSONArray().put(JSONObject().apply {
+                    put("number", 1); put("name", (if (artist.isNotBlank()) "$artist - " else "") + title)
+                    put("hash", cleanHash); put("size", 0); put("sort", 0); put("timelen", durationMs.coerceAtLeast(0L))
+                    put("bitrate", 0); put("album_id", albumId); put("mixsongid", mixSongId)
                 }))
             }.toString()
             val (pc, pj) = conceptRequest("POST", "$GATEWAY/cloudlist.service/v6/add_song", auth, device, dfid,
                 mapOf("last_time" to ts, "last_area" to "gztx"), body, emptyMap(), "fav_add")
-            val primary = writeVerdict(pc, pj, "酷狗收藏歌曲失败")
-            if (primary.ok || primary.expired) return primary
-            val (fc, fj) = kgSignedPost("$GATEWAY/cloudlist.service/v6/add_song", device, dfid, auth, body,
-                mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token),
-                mapOf("Cookie" to buildKgCookie(auth, device, dfid)), "fav_add_std")
-            val fallback = writeVerdict(fc, fj, "酷狗收藏歌曲失败")
-            return if (fallback.ok || fallback.expired) fallback else primary
+            return writeVerdict(pc, pj, "酷狗收藏歌曲失败")
         }
-        val (rows, listVer) = privatePlaylistTracks(auth, device, dfid, favId, 1)
+        if (liked) {
+            val c = addConcept(); if (c.ok || c.expired) return c
+            val a = addStandard(); return if (a.ok || a.expired) a else c
+        }
+        val (rows, listVer) = privatePlaylistTracks(auth, device, dfid, favId, 1, regular)
         val fileIds = ArrayList<Long>()
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i) ?: continue
@@ -638,29 +670,28 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
         }
         if (fileIds.isEmpty()) return WriteResult(true)
         val body = JSONObject().apply {
-            put("listid", favId)
-            put("userid", auth.userId.toLongOrNull() ?: 0L)
-            put("token", auth.token)
-            put("type", 0)
-            put("list_ver", if (listVer > 0L) listVer else favVer)
+            put("listid", favId); put("userid", auth.userId.toLongOrNull() ?: 0L); put("token", auth.token)
+            put("type", 0); put("list_ver", if (listVer > 0L) listVer else favVer)
             put("data", JSONArray().apply { fileIds.forEach { put(JSONObject().put("fileid", it)) } })
         }.toString()
-        val (pc, pj) = conceptRequest("POST", "$GATEWAY/v4/delete_songs", auth, device, dfid, emptyMap(), body,
-            mapOf("x-router" to "cloudlist.service.kugou.com"), "fav_del")
-        val primary = writeVerdict(pc, pj, "酷狗取消收藏失败")
-        if (primary.ok || primary.expired) return primary
-        val (fc, fj) = kgSignedPost("$GATEWAY/v4/delete_songs", device, dfid, auth, body,
-            mapOf("userid" to auth.userId, "token" to auth.token),
-            mapOf("x-router" to "cloudlist.service.kugou.com", "Cookie" to buildKgCookie(auth, device, dfid)), "fav_del_std")
-        val fallback = writeVerdict(fc, fj, "酷狗取消收藏失败")
-        return if (fallback.ok || fallback.expired) fallback else primary
+        fun delStandard(): WriteResult {
+            val (fc, fj) = kgSignedPost("$GATEWAY/v4/delete_songs", device, dfid, auth, body,
+                mapOf("userid" to auth.userId, "token" to auth.token),
+                mapOf("x-router" to "cloudlist.service.kugou.com", "Cookie" to buildKgCookie(auth, device, dfid)), "fav_del_std")
+            return writeVerdict(fc, fj, "酷狗取消收藏失败")
+        }
+        fun delConcept(): WriteResult {
+            val (pc, pj) = conceptRequest("POST", "$GATEWAY/v4/delete_songs", auth, device, dfid, emptyMap(), body,
+                mapOf("x-router" to "cloudlist.service.kugou.com"), "fav_del")
+            return writeVerdict(pc, pj, "酷狗取消收藏失败")
+        }
+        val c = delConcept(); if (c.ok || c.expired) return c
+        val a = delStandard(); return if (a.ok || a.expired) a else c
     }
 
-
-
     /** 读取账号自建歌单的当前 list_ver（v7/get_all_list 返回的 info 列表）。 */
-    private fun playlistVersion(auth: Auth, device: Device, dfid: String, listId: Long): Long? {
-        val json = playlistListJson(auth, device, dfid, "pl_ver")
+    private fun playlistVersion(auth: Auth, device: Device, dfid: String, listId: Long, regular: Boolean = false): Long? {
+        val json = playlistListJson(auth, device, dfid, "pl_ver", regular)
         val info = playlistInfo(json) ?: return null
         for (i in 0 until info.length()) {
             val item = info.optJSONObject(i) ?: continue
@@ -674,51 +705,42 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
      * 加歌 → cloudlist.service/v6/add_song；删歌 → 翻页按 hash/mixsongid 查 fileid 后 v4/delete_songs。
      */
     fun editPlaylist(session: String, listId: Long, add: Boolean, hash: String, mixSongId: Long, albumId: Long,
-        title: String, artist: String, durationMs: Long): WriteResult {
+        title: String, artist: String, durationMs: Long, regular: Boolean = false): WriteResult {
         if (listId <= 0L) return WriteResult(false, false, "PLAYLIST_ID_REQUIRED")
         val auth = auth(session) ?: return WriteResult(false, true, "LOGIN_REQUIRED")
         val device = device()
-        val dfid = ensureConceptDfid(session)
+        val dfid = if (regular) ensureStandardDfid(session) else ensureConceptDfid(session)
         val cleanHash = hash.trim().uppercase()
-        // list_ver is only a concurrency token; add_song accepts 0 (as favorites do). Never fail
-        // a write just because metadata lookup via the standard endpoint was rejected.
-        val listVer = playlistVersion(auth, device, dfid, listId) ?: 0L
+        val listVer = playlistVersion(auth, device, dfid, listId, regular) ?: 0L
         val ts = (System.currentTimeMillis() / 1000).toString()
         if (add) {
             val body = JSONObject().apply {
-                put("userid", auth.userId.toLongOrNull() ?: 0L)
-                put("token", auth.token)
-                put("listid", listId)
-                put("list_ver", listVer)
-                put("type", 0)
-                put("slow_upload", 1)
-                put("scene", "false;null")
+                put("userid", auth.userId.toLongOrNull() ?: 0L); put("token", auth.token)
+                put("listid", listId); put("list_ver", listVer); put("type", 0); put("slow_upload", 1); put("scene", "false;null")
                 put("data", JSONArray().put(JSONObject().apply {
-                    put("number", 1)
-                    put("name", (if (artist.isNotBlank()) "$artist - " else "") + title)
-                    put("hash", cleanHash)
-                    put("size", 0)
-                    put("sort", 0)
-                    put("timelen", durationMs.coerceAtLeast(0L))
-                    put("bitrate", 0)
-                    put("album_id", albumId)
-                    put("mixsongid", mixSongId)
+                    put("number", 1); put("name", (if (artist.isNotBlank()) "$artist - " else "") + title)
+                    put("hash", cleanHash); put("size", 0); put("sort", 0); put("timelen", durationMs.coerceAtLeast(0L))
+                    put("bitrate", 0); put("album_id", albumId); put("mixsongid", mixSongId)
                 }))
             }.toString()
-            val (pc, pj) = conceptRequest("POST", "$GATEWAY/cloudlist.service/v6/add_song", auth, device, dfid,
-                mapOf("last_time" to ts, "last_area" to "gztx"), body, emptyMap(), "pl_add")
-            val primary = writeVerdict(pc, pj, "酷狗歌单添加歌曲失败")
-            if (primary.ok || primary.expired) return primary
-            val (fc, fj) = kgSignedPost("$GATEWAY/cloudlist.service/v6/add_song", device, dfid, auth, body,
-                mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token),
-                mapOf("Cookie" to buildKgCookie(auth, device, dfid)), "pl_add_std")
-            val fallback = writeVerdict(fc, fj, "酷狗歌单添加歌曲失败")
-            return if (fallback.ok || fallback.expired) fallback else primary
+            fun addStandard(): WriteResult {
+                val (fc, fj) = kgSignedPost("$GATEWAY/cloudlist.service/v6/add_song", device, dfid, auth, body,
+                    mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token),
+                    mapOf("Cookie" to buildKgCookie(auth, device, dfid)), "pl_add_std")
+                return writeVerdict(fc, fj, "酷狗歌单添加歌曲失败")
+            }
+            fun addConcept(): WriteResult {
+                val (pc, pj) = conceptRequest("POST", "$GATEWAY/cloudlist.service/v6/add_song", auth, device, dfid,
+                    mapOf("last_time" to ts, "last_area" to "gztx"), body, emptyMap(), "pl_add")
+                return writeVerdict(pc, pj, "酷狗歌单添加歌曲失败")
+            }
+            val c = addConcept(); if (c.ok || c.expired) return c
+            val a = addStandard(); return if (a.ok || a.expired) a else c
         }
         val fileIds = ArrayList<Long>()
         var ver = listVer
         for (page in 1..10) {
-            val (rows, pageVer) = privatePlaylistTracks(auth, device, dfid, listId, page)
+            val (rows, pageVer) = privatePlaylistTracks(auth, device, dfid, listId, page, regular)
             if (pageVer > 0L) ver = pageVer
             for (i in 0 until rows.length()) {
                 val row = rows.optJSONObject(i) ?: continue
@@ -731,24 +753,24 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
         }
         if (fileIds.isEmpty()) return WriteResult(true)
         val body = JSONObject().apply {
-            put("listid", listId)
-            put("userid", auth.userId.toLongOrNull() ?: 0L)
-            put("token", auth.token)
-            put("type", 0)
-            put("list_ver", ver)
+            put("listid", listId); put("userid", auth.userId.toLongOrNull() ?: 0L); put("token", auth.token)
+            put("type", 0); put("list_ver", ver)
             put("data", JSONArray().apply { fileIds.forEach { put(JSONObject().put("fileid", it)) } })
         }.toString()
-        val (pc, pj) = conceptRequest("POST", "$GATEWAY/v4/delete_songs", auth, device, dfid, emptyMap(), body,
-            mapOf("x-router" to "cloudlist.service.kugou.com"), "pl_del")
-        val primary = writeVerdict(pc, pj, "酷狗歌单移除歌曲失败")
-        if (primary.ok || primary.expired) return primary
-        val (fc, fj) = kgSignedPost("$GATEWAY/v4/delete_songs", device, dfid, auth, body,
-            mapOf("userid" to auth.userId, "token" to auth.token),
-            mapOf("x-router" to "cloudlist.service.kugou.com", "Cookie" to buildKgCookie(auth, device, dfid)), "pl_del_std")
-        val fallback = writeVerdict(fc, fj, "酷狗歌单移除歌曲失败")
-        return if (fallback.ok || fallback.expired) fallback else primary
+        fun delStandard(): WriteResult {
+            val (fc, fj) = kgSignedPost("$GATEWAY/v4/delete_songs", device, dfid, auth, body,
+                mapOf("userid" to auth.userId, "token" to auth.token),
+                mapOf("x-router" to "cloudlist.service.kugou.com", "Cookie" to buildKgCookie(auth, device, dfid)), "pl_del_std")
+            return writeVerdict(fc, fj, "酷狗歌单移除歌曲失败")
+        }
+        fun delConcept(): WriteResult {
+            val (pc, pj) = conceptRequest("POST", "$GATEWAY/v4/delete_songs", auth, device, dfid, emptyMap(), body,
+                mapOf("x-router" to "cloudlist.service.kugou.com"), "pl_del")
+            return writeVerdict(pc, pj, "酷狗歌单移除歌曲失败")
+        }
+        val c = delConcept(); if (c.ok || c.expired) return c
+        val a = delStandard(); return if (a.ok || a.expired) a else c
     }
-
 
     // ── 云歌单加密协议（playlist_update / playlist_del / createCloudRequest 对齐 KuGouMusicApi）──
 
@@ -783,8 +805,8 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
     }
 
     /** 读取自建歌单是否存在及 (list_ver, total_ver)。 */
-    private fun playlistMeta(auth: Auth, device: Device, dfid: String, listId: Long): Triple<Boolean, Long, Long> {
-        val json = playlistListJson(auth, device, dfid, "pl_meta")
+    private fun playlistMeta(auth: Auth, device: Device, dfid: String, listId: Long, regular: Boolean = false): Triple<Boolean, Long, Long> {
+        val json = playlistListJson(auth, device, dfid, "pl_meta", regular)
         val data = json?.optJSONObject("data") ?: return Triple(false, 0L, 0L)
         val info = playlistInfo(json) ?: return Triple(false, 0L, data.optLong("total_ver", 0L))
         for (i in 0 until info.length()) {
@@ -918,12 +940,12 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
     }
 
     /** 新建自建歌单（v5/add_list）；返回 WriteResult 与新歌单 listid。 */
-    fun createPlaylist(session: String, name: String, isPrivate: Boolean = false): Pair<WriteResult, String?> {
+    fun createPlaylist(session: String, name: String, isPrivate: Boolean = false, regular: Boolean = false): Pair<WriteResult, String?> {
         val title = name.trim()
         if (title.isEmpty()) return WriteResult(false, false, "EMPTY_NAME") to null
         val auth = auth(session) ?: return WriteResult(false, true, "LOGIN_REQUIRED") to null
         val device = device()
-        val dfid = ensureConceptDfid(session)
+        val dfid = if (regular) ensureStandardDfid(session) else ensureConceptDfid(session)
         val ts = (System.currentTimeMillis() / 1000L).toString()
         val body = JSONObject().apply {
             put("userid", auth.userId); put("token", auth.token); put("total_ver", 0)
@@ -933,16 +955,22 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
             put("list_create_listid", 0); put("list_create_gid", ""); put("from_shupinmv", 0)
         }.toString()
         val extra = mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token)
-        val (pc, pj) = conceptRequest("POST", "$GATEWAY/cloudlist.service/v5/add_list", auth, device, dfid,
-            extra, body, emptyMap(), "pl_create")
-        val primary = writeVerdict(pc, pj, "酷狗新建歌单失败")
-        var json: JSONObject? = pj
-        var verdict = primary
-        if (!verdict.ok && !verdict.expired) {
+        fun standard(): Pair<WriteResult, JSONObject?> {
             val (fc, fj) = kgSignedPost("$GATEWAY/cloudlist.service/v5/add_list", device, dfid, auth, body, extra,
-                mapOf("x-router" to "cloudlist.service.kugou.com", "Cookie" to buildKgCookie(auth, device, dfid)), "pl_create_std")
-            val fallback = writeVerdict(fc, fj, "酷狗新建歌单失败")
-            if (fallback.ok || fallback.expired) { verdict = fallback; json = fj }
+                mapOf("Cookie" to buildKgCookie(auth, device, dfid)), "pl_create_std")
+            return writeVerdict(fc, fj, "酷狗新建歌单失败") to fj
+        }
+        fun concept(): Pair<WriteResult, JSONObject?> {
+            val (pc, pj) = conceptRequest("POST", "$GATEWAY/cloudlist.service/v5/add_list", auth, device, dfid,
+                extra, body, emptyMap(), "pl_create")
+            return writeVerdict(pc, pj, "酷狗新建歌单失败") to pj
+        }
+        val first = concept()
+        var verdict = first.first
+        var json: JSONObject? = first.second
+        if (!verdict.ok && !verdict.expired) {
+            val second = standard()
+            if (second.first.ok || second.first.expired) { verdict = second.first; json = second.second }
         }
         if (!verdict.ok) return verdict to null
         val data = json?.optJSONObject("data") ?: json
@@ -954,18 +982,26 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
     }
 
     /** 修改自建歌单信息（名称/简介/标签/封面）：cloudlist /v1/modify_list。 */
-    fun renamePlaylist(session: String, listId: Long, name: String, tags: String = "", intro: String = "", pic: String = ""): WriteResult {
+    fun renamePlaylist(session: String, listId: Long, name: String, tags: String = "", intro: String = "", pic: String = "", regular: Boolean = false): WriteResult {
         if (listId <= 0L) return WriteResult(false, false, "PLAYLIST_ID_REQUIRED")
         val title = name.trim()
         if (title.isEmpty()) return WriteResult(false, false, "EMPTY_NAME")
         val auth = auth(session) ?: return WriteResult(false, true, "LOGIN_REQUIRED")
-        val device = device(); val dfid = ensureConceptDfid(session)
-        val meta = playlistMeta(auth, device, dfid, listId)
+        val device = device()
+        val dfid = if (regular) ensureStandardDfid(session) else ensureConceptDfid(session)
+        val meta = playlistMeta(auth, device, dfid, listId, regular)
         if (!meta.first) AppLogManager.traceMusicDetail("kg_rename_meta_missing list=$listId")
         val data = JSONObject().apply {
             put("total_ver", meta.third); put("listid", listId); put("type", 0); put("sort", 0)
             put("tags", tags); put("intro", intro); put("name", title)
             if (pic.isNotBlank()) put("pic", pic)
+        }
+        fun standard(): WriteResult {
+            val ts = (System.currentTimeMillis() / 1000L).toString()
+            val (code, json) = kgSignedPost("$GATEWAY/v1/modify_list", device, dfid, auth, data.toString(),
+                mapOf("last_time" to ts, "last_area" to "gztx", "userid" to auth.userId, "token" to auth.token),
+                mapOf("x-router" to "cloudlist.service.kugou.com", "Cookie" to buildKgCookie(auth, device, dfid)), "pl_rename_std")
+            return writeVerdict(code, json, "酷狗修改歌单失败")
         }
         var verdict = WriteResult(false, false, "酷狗修改歌单失败")
         for (mode in listOf("hex", "raw", "base64")) {
@@ -973,15 +1009,18 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
             verdict = writeVerdict(0, json, "酷狗修改歌单失败")
             if (verdict.ok || verdict.expired) return verdict
         }
+        val std = standard()
+        if (std.ok || std.expired) return std
         return verdict
     }
 
     /** 删除自建歌单 / 取消收藏歌单（v2/delete_list 加密协议）。 */
-    fun deletePlaylist(session: String, listId: Long, collected: Boolean = false): WriteResult {
+    fun deletePlaylist(session: String, listId: Long, collected: Boolean = false, regular: Boolean = false): WriteResult {
         if (listId <= 0L) return WriteResult(false, false, "PLAYLIST_ID_REQUIRED")
         val auth = auth(session) ?: return WriteResult(false, true, "LOGIN_REQUIRED")
-        val device = device(); val dfid = ensureConceptDfid(session)
-        val meta = playlistMeta(auth, device, dfid, listId)
+        val device = device()
+        val dfid = if (regular) ensureStandardDfid(session) else ensureConceptDfid(session)
+        val meta = playlistMeta(auth, device, dfid, listId, regular)
         AppLogManager.traceMusicDetail("kg_cloud pl_del_meta list=$listId found=${meta.first} ver=${meta.third} total=${meta.second}")
         val totalVer = if (meta.first) meta.third else 0L
         val types = if (collected) listOf(1) else listOf(1, 0)
@@ -1013,11 +1052,91 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
         return last
     }
 
+    /**
+     * 普通酷狗音乐账号取源：标准 Android appid=1005 的 /v5/url（GET，无需额外一阶签名，
+     * 但需要 key=MD5(hash+标准盐+appid+mid+userid) 与通用 signature）。按请求音质依次回退，
+     * 仅返回 HTTPS 公网 CDN 地址，不记录 URL/令牌。
+     */
+    fun resolveStandardAudio(session: String, hash: String, albumAudioId: String, qualities: List<String>): String? {
+        if (btm.m.auraplayer.BuildConfig.KG_AUDIO_KEY.isBlank() || SALT.isBlank()) return null
+        val auth = auth(session) ?: return null
+        val cleanHash = hash.trim().lowercase()
+        if (!Regex("[0-9a-f]{32}").matches(cleanHash)) return null
+        val mid = device().mid
+        val dfid = ensureStandardDfid(session)
+        val album = albumAudioId.trim().toLongOrNull() ?: 0L
+        for (quality in qualities) {
+            if (quality !in setOf("128", "320", "flac")) continue
+            val t = (System.currentTimeMillis() / 1000L).toString()
+            val params = linkedMapOf(
+                "dfid" to dfid, "mid" to mid, "uuid" to "-", "appid" to APPID,
+                "clientver" to "11430", "clienttime" to t, "token" to auth.token, "userid" to auth.userId,
+                "album_id" to "0", "area_code" to "1", "module" to "", "hash" to cleanHash,
+                "ssa_flag" to "is_fromtrack", "version" to "11430", "page_id" to "151369488",
+                "quality" to quality, "album_audio_id" to album.toString(), "behavior" to "play",
+                "pid" to "2", "cmd" to "26", "pidversion" to "3001", "IsFreePart" to "0",
+                "ppage_id" to "463467626,350369493,788954147", "cdnBackup" to "1",
+            )
+            params["key"] = md5(cleanHash + btm.m.auraplayer.BuildConfig.KG_AUDIO_KEY + APPID + mid + auth.userId)
+            params["signature"] = signature(params)
+            val url = "https://gateway.kugou.com/v5/url".toHttpUrl().newBuilder().apply {
+                params.forEach { (k, v) -> addQueryParameter(k, v) }
+            }.build()
+            val request = Request.Builder().url(url)
+                .header("User-Agent", "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi")
+                .header("dfid", dfid).header("clienttime", t).header("mid", mid)
+                .header("kg-rc", "1").header("kg-thash", "5d816a0").header("kg-rec", "1")
+                .header("kg-rf", btm.m.auraplayer.BuildConfig.KG_RF)
+                .header("x-router", "trackercdn.kugou.com")
+                .header("Cookie", buildKgCookie(auth, device(), dfid))
+                .get().build()
+            val json = try {
+                http.newCall(request).execute().use { response ->
+                    val code = response.code
+                    val bytes = response.body?.bytes() ?: return@use null
+                    val parsed = if (bytes.size in 1..2 * 1024 * 1024) runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull() else null
+                    AppLogManager.traceMusicDetail("kg_url_std q=$quality http=$code " +
+                        (parsed?.let { safeCodes(it) } ?: "non_json"))
+                    parsed
+                }
+            } catch (e: java.io.IOException) {
+                AppLogManager.traceMusicDetail("kg_url_std q=$quality io=" + e.javaClass.simpleName)
+                null
+            }
+            val resolved = json?.let { OfficialStreams.kugou(it,cleanHash) }
+            if (!resolved.isNullOrBlank()) return resolved
+        }
+        return publicTrackAudio(cleanHash)
+    }
+
+    fun publicTrackAudio(cleanHash:String):String? {
+        if(!Regex("[0-9a-fA-F]{32}").matches(cleanHash)) return null
+        // Public 128k fallback for free tracks when account-level URL resolution is
+        // rejected (for example a transient device-verification challenge).
+        val publicUrl = "https://m.kugou.com/app/i/getSongInfo.php".toHttpUrl().newBuilder()
+            .addQueryParameter("cmd", "playInfo").addQueryParameter("hash", cleanHash).build()
+        val publicJson = try {
+            http.newCall(Request.Builder().url(publicUrl).header("User-Agent", CONCEPT_BROWSER_UA).get().build())
+                .execute().use { response ->
+                    val bytes = response.body?.bytes() ?: return@use null
+                    if (bytes.size in 1..2 * 1024 * 1024) runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull() else null
+                }
+        } catch (e: java.io.IOException) {
+            AppLogManager.traceMusicDetail("kg_url_public io=" + e.javaClass.simpleName)
+            null
+        }
+        val body = publicJson ?: return null
+        val result = OfficialStreams.kugou(body,cleanHash)
+        if(result==null) MusicSourceLog.resolve("official kg guest missing status="+body.optInt("status",-1)+" err="+body.optInt("error_code",-1)+" fields="+body.keys().asSequence().take(32).joinToString(","))
+        return result
+    }
+
     /** 关注/取消关注歌手（followservice/v3/follow_singer|unfollow_singer，AES+RSA 加密参数）。 */
-    fun followArtist(session: String, singerId: Long, follow: Boolean): WriteResult {
+    fun followArtist(session: String, singerId: Long, follow: Boolean, regular: Boolean = false): WriteResult {
         if (singerId <= 0L) return WriteResult(false, false, "SINGER_ID_REQUIRED")
         val auth = auth(session) ?: return WriteResult(false, true, "LOGIN_REQUIRED")
-        val device = device(); val dfid = currentDfid()
+        val device = device()
+        val dfid = if (regular) ensureStandardDfid(session) else currentDfid()
         val clienttime = (System.currentTimeMillis() / 1000L).toString()
         val tempKey = randomAlphaNum(16).lowercase()
         val aesKey = md5(tempKey).take(32)
@@ -1063,8 +1182,14 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
      * 通过酷狗官方设备注册接口获取本机 dfid 并持久化，供签到接口携带。失败不阻断签到：
      * 缺少 dfid 时仍使用占位值 `-`，由上层把平台返回的业务码原样呈现。
      */
+    private fun ensureStandardDfid(session:String):String {
+        prefs.getString(KEY_DFID,"").orEmpty().trim().takeIf { it.isNotBlank() && it != "-" && it != "null" }?.let { return it }
+        runCatching { ensureDfid(session) }
+        return prefs.getString(KEY_DFID,"").orEmpty().trim().ifBlank { "-" }
+    }
+
     fun ensureDfid(session: String) {
-        if (prefs.getString(KEY_DFID, "").orEmpty().isNotBlank()) return
+        if (prefs.getString(KEY_DFID, "").orEmpty().trim().let { it.isNotBlank() && it != "-" }) return
         val now = System.currentTimeMillis()
         if (now - lastRegisterAttempt in 0 until 30_000L) return
         lastRegisterAttempt = now
@@ -1113,7 +1238,7 @@ internal class KugouGateway(private val prefs: SharedPreferences) {
                 val value = json?.optJSONObject("data")?.optString("dfid").orEmpty().trim()
                 val ok = json != null && json?.optInt("status", 0) == 1 && value.isNotBlank() && value.length in 8..64
                 AppLogManager.traceMusicDetail("kg_register http=${response.code} ok=$ok dfid=${value.isNotBlank()}")
-                if (ok) prefs.edit().putString(KEY_DFID, value).apply()
+                if (ok) prefs.edit().putString(KEY_DFID, value).putString("kugouDfid", value).apply()
             }
         } catch (e: Exception) {
             AppLogManager.traceMusicDetail("kg_register fail=" + e.javaClass.simpleName)

@@ -168,10 +168,12 @@ class AuraExtractorsTest {
         val holder = PositionHolder()
         while (extractor.read(input, holder) == Extractor.RESULT_CONTINUE) Unit
         assertEquals(MimeTypes.AUDIO_RAW, rec.format?.sampleMimeType)
-        assertEquals(C.ENCODING_PCM_16BIT_BIG_ENDIAN, rec.format?.pcmEncoding)
+        assertEquals(C.ENCODING_PCM_16BIT, rec.format?.pcmEncoding)
         assertEquals(44100, rec.format?.sampleRate)
         assertEquals(2, rec.format?.channelCount)
         assertEquals(pcm.size, rec.samples.size())
+        // Big-endian AIFF samples are converted to little-endian before reaching AudioTrack.
+        assertEquals(listOf<Byte>(0x34, 0x12, 0x78, 0x56, 0x02, 0x01, 0x04, 0x03), rec.samples.toByteArray().toList())
         assertNotNull(rec.seekMap)
     }
 

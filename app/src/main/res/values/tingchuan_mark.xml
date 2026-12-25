@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shared outlines in a 512 x 512 viewport. The launcher, notification and first frame use the same contours. -->
+    <string name="tc_left" translatable="false">M105 168 C111 142 137 123 167 120 C179 119 187 125 187 137 L179 291 C177 322 149 344 115 347 C102 347 95 341 96 329 Z</string>
+    <string name="tc_stem" translatable="false">M219 133 Q221 88 267 88 C328 88 383 113 411 170 Q419 190 398 184 C372 176 333 172 300 183 L291 350 L208 350 Z</string>
+    <string name="tc_right" translatable="false">M329 267 C331 239 359 217 390 214 C404 214 412 220 411 234 L402 355 C400 383 372 403 338 405 Q317 405 318 387 Z</string>
+    <string name="tc_note" translatable="false">M147 381 C148 333 219 301 293 303 L291 350 C287 402 242 425 192 424 C163 423 146 404 147 381 Z</string>
+    <string name="tc_left_shine" translatable="false">M105 168 C111 142 137 123 167 120 C179 119 187 125 187 137 L182.4 225 Q137 247 97.8 297 Z</string>
+    <string name="tc_stem_shine" translatable="false">M219 133 Q221 88 267 88 C328 88 383 113 411 170 Q419 190 398 184 C372 176 333 172 300 183 Q258 192 215.2 209 Z</string>
+    <string name="tc_right_shine" translatable="false">M329 267 C331 239 359 217 390 214 C404 214 412 220 411 234 L408.4 269 Q367 262 327 289 Z</string>
+    <string name="tc_note_shine" translatable="false">M147 381 C148 333 219 301 293 303 L292.1 325 C248 325 183 349 149 394 Q147 388 147 381 Z</string>
+</resources>

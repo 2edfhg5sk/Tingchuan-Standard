@@ -5,7 +5,7 @@ import org.junit.Test
 
 class SourceDeadlineTest {
     @Test fun slowPairCannotStarveThirdOnAnyPlatform() {
-        assertEquals(6,nativeSources.size)
+        assertEquals(7,nativeSources.size)
         for ((i,id) in nativeSources.withIndex()) {
             val song=Song(i.toLong(),"A","B","C",duration=100000L,uri="aura://catalog/$id/1",cloud=true,provider=id,vip=true)
             assertEquals(id,MixRank.source(song))

@@ -268,6 +268,7 @@ fun RearPlayerScreen(
             }
         }
 
+        if(!amoledBlack && !isAodMode)modImage("rear",Modifier.fillMaxSize())
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
@@ -451,6 +452,7 @@ fun RearPlayerScreen(
                         2 -> R.drawable.ic_player_repeat_one
                         btm.m.auraplayer.HEARTBEAT_PLAYBACK_MODE -> R.drawable.ic_player_heartbeat
                         btm.m.auraplayer.ROAMING_PLAYBACK_MODE -> R.drawable.ic_player_roaming
+                        btm.m.auraplayer.playback.SEQUENTIAL -> R.drawable.ic_player_sequential
                         else -> R.drawable.ic_player_repeat
                     }
                     val modeLabel = when (model.playbackMode) {
@@ -458,6 +460,7 @@ fun RearPlayerScreen(
                         2 -> tr("repeat_one_mode", "单曲循环")
                         btm.m.auraplayer.HEARTBEAT_PLAYBACK_MODE -> tr("heartbeat_mode", "心动模式")
                         btm.m.auraplayer.ROAMING_PLAYBACK_MODE -> tr("roaming_mode", "漫游模式")
+                        btm.m.auraplayer.playback.SEQUENTIAL -> tr("sequential_mode", "顺序播放")
                         else -> tr("repeat_all_mode", "列表循环")
                     }
                     val inlineVolumeWidth = (contentWidth * 0.30f).coerceIn(72.dp, 120.dp)
@@ -490,6 +493,7 @@ fun RearPlayerScreen(
                                         playingWidth = touchSize + 14.dp,
                                         iconSize = iconSize + 3.dp,
                                         onClick = model::togglePlayback,
+                                        loading = model.audioLoading,
                                     )
                                 }
                                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -524,6 +528,7 @@ fun RearPlayerScreen(
                                         touchSize = touchSize + 2.dp,
                                         iconSize = iconSize + 3.dp,
                                         onClick = model::togglePlayback,
+                                        loading = model.audioLoading,
                                     )
                                 }
                                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -558,6 +563,7 @@ fun RearPlayerScreen(
                                         touchSize = touchSize + 4.dp,
                                         iconSize = iconSize + 3.dp,
                                         onClick = model::togglePlayback,
+                                        loading = model.audioLoading,
                                     )
                                 }
                                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -1095,6 +1101,7 @@ private fun RearCircleIconButton(
     touchSize: Dp,
     iconSize: Dp,
     onClick: () -> Unit,
+    loading: Boolean = false,
 ) {
     Box(
         modifier = Modifier
@@ -1102,10 +1109,10 @@ private fun RearCircleIconButton(
             .clip(CircleShape)
             .background(containerColor)
             .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
+            .semantics { contentDescription = if (loading) "音频加载中，点按暂停" else label },
         contentAlignment = Alignment.Center,
     ) {
-        Image(
+        if (loading) AudioLoadingRing(tint, iconSize) else Image(
             painter = painterResource(icon),
             contentDescription = null,
             modifier = Modifier.size(iconSize),

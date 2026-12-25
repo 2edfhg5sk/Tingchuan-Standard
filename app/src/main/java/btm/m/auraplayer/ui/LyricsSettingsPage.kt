@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.ui
 
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +40,9 @@ fun LyricsSettingsPage(
     val libraryEntries by app.lyricLibrary.entriesState.collectAsState()
     val state by store.state.collectAsState()
     val floatingConfig by floatingStore.state.collectAsState()
+    val capsule by app.surfaceSettings.capsule.collectAsState()
+    val mode by app.surfaceSettings.floatingMode.collectAsState()
+    val activeFloating=floatingConfig.enabled || capsule.enabled
     val islandConfig by islandStore.state.collectAsState()
     val playbackPreferences = remember(app) { PlaybackPreferences(app) }
     var bluetoothLyricsEnabled by remember(playbackPreferences) {
@@ -57,7 +61,7 @@ fun LyricsSettingsPage(
         canDrawFloatingLyrics = granted
         if (pendingFloatingLyricsEnable && granted) {
             pendingFloatingLyricsEnable = false
-            floatingStore.update { it.copy(enabled = true, locked = false) }
+            floatingController.selectFloating(mode,true)
         } else if (!granted && floatingConfig.enabled) {
             floatingStore.update { it.copy(enabled = false, locked = false) }
         }
@@ -219,6 +223,7 @@ fun LyricsSettingsPage(
                                         "floating_lyrics_perm_needed_summary",
                                         "需要授予悬浮窗权限，开启后可在应用外浮窗同步显示歌词并在系统媒体控件中快捷开关",
                                     )
+                                    capsule.enabled -> if(capsule.locked) "胶囊位置已锁定，轻点展开，长按解锁" else "灵动胶囊 · ${capsule.style.title}，手势与退出动画可在下方设置"
                                     floatingConfig.enabled && floatingConfig.locked -> tr(
                                         "floating_lyrics_locked_summary",
                                         "已开启（当前已锁定防误触，可在通知栏或设置中解锁）",
@@ -232,14 +237,14 @@ fun LyricsSettingsPage(
                                         "在应用外通过悬浮窗同步显示歌词，并联动系统媒体控件「词」按钮",
                                     )
                                 },
-                                checked = floatingConfig.enabled && canDrawFloatingLyrics,
+                                checked = activeFloating && canDrawFloatingLyrics,
                             ) { checked ->
                                 if (!checked) {
                                     pendingFloatingLyricsEnable = false
-                                    floatingStore.update { it.copy(enabled = false, locked = false) }
+                                    floatingController.selectFloating(mode,false)
                                 } else if (FloatingLyricsBrandAdapter.canDrawOverlays(context)) {
                                     canDrawFloatingLyrics = true
-                                    floatingStore.update { it.copy(enabled = true) }
+                                    floatingController.selectFloating(mode,true)
                                 } else {
                                     showFloatingLyricsPermDialog = true
                                 }
@@ -259,19 +264,13 @@ fun LyricsSettingsPage(
                             }
                         }
                     }
-                    if (floatingConfig.enabled && canDrawFloatingLyrics) field("customize",tr("floating_lyrics_customize","悬浮歌词外观与适配")) { rowTitle ->
-                        BlurAnimatedVisibility(
-                            visible = floatingConfig.enabled && canDrawFloatingLyrics,
-                            label = "lyrics-floating-lyrics-customize",
-                        ) {
-                            Preference(
-                                title = rowTitle,
-                                summary = tr(
-                                    "floating_lyrics_customize_summary",
-                                    "样式、双行显示、逐字动画、字号颜色、锁定与主流机型权限适配",
-                                ),
-                            ) { open("floating_lyrics") }
-                        }
+                    field("customize", "悬浮歌词与灵动胶囊") { rowTitle ->
+                        Preference(rowTitle, "${mode.title} · 切换样式、位置、动效与手势") { open("floating_lyrics") }
+                    }
+                    field("lyricon", "词幕 · Lyricon") { rowTitle ->
+                        val status by app.lyriconProviderController.connection.collectAsState()
+                        Preference(rowTitle, if (islandConfig.lyriconOutput() != null) lyriconStatus(status)
+                            else "在状态栏同步逐字歌词、翻译、罗马音和对唱") { open("lyricon") }
                     }
                     field("system_island", tr("system_island_title", "系统灵动岛")) { rowTitle ->
                         SettingsHighlightItem("system_island") {
@@ -279,7 +278,7 @@ fun LyricsSettingsPage(
                                 title = rowTitle,
                                 summary = tr(
                                     "system_island_entry_summary",
-                                    "识别本机厂商灵动岛能力，统一管理歌词岛、小米妙播与 OriginOS 原子随身听",
+                                    "管理歌词岛、通知与 OriginOS 原子随身听",
                                 ),
                             ) { open("system_island") }
                         }

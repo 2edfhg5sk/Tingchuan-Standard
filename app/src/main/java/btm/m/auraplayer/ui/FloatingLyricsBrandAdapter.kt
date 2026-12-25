@@ -19,6 +19,7 @@ enum class FloatingLyricsBrand {
     VIVO,
     SAMSUNG,
     HONOR,
+    HUAWEI,
     MEIZU,
     GENERIC_ANDROID,
 }
@@ -26,7 +27,7 @@ enum class FloatingLyricsBrand {
 /**
  * Mainstream Android OEM/ROM compatibility helper for SYSTEM_ALERT_WINDOW floating lyrics
  * (Xiaomi HyperOS, OPPO/OnePlus/Realme ColorOS/OxygenOS, vivo/iQOO OriginOS,
- * Samsung OneUI, Honor MagicOS, Meizu Flyme, Pixel/Motorola/Nothing/AOSP; excluding Huawei).
+ * Samsung OneUI, Honor MagicOS, Meizu Flyme, Pixel/Motorola/Nothing/AOSP and Android-compatible Huawei phones).
  */
 object FloatingLyricsBrandAdapter {
 
@@ -35,7 +36,7 @@ object FloatingLyricsBrandAdapter {
         val brand = Build.BRAND.orEmpty().lowercase(Locale.US)
         val combined = "$manufacturer $brand"
         return when {
-            DeviceProfile.isHyperOs -> FloatingLyricsBrand.XIAOMI
+            DeviceProfile.isHyperOs || listOf("xiaomi","redmi","poco").any(combined::contains) -> FloatingLyricsBrand.XIAOMI
 
             combined.contains("oppo") ||
                 combined.contains("oneplus") ||
@@ -50,6 +51,8 @@ object FloatingLyricsBrandAdapter {
 
             combined.contains("honor") -> FloatingLyricsBrand.HONOR
 
+            combined.contains("huawei") -> FloatingLyricsBrand.HUAWEI
+
             combined.contains("meizu") -> FloatingLyricsBrand.MEIZU
 
             else -> FloatingLyricsBrand.GENERIC_ANDROID
@@ -57,10 +60,10 @@ object FloatingLyricsBrandAdapter {
     }
 
     fun canDrawOverlays(context: Context): Boolean {
-        if (!Settings.canDrawOverlays(context)) return false
+        if (!runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)) return false
         val appOps = context.getSystemService(AppOpsManager::class.java) ?: return true
         val mode = runCatching {
-            appOps.unsafeCheckOpNoThrow(
+            appOps.checkOpNoThrow(
                 AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
                 Process.myUid(),
                 context.packageName,
@@ -89,14 +92,9 @@ object FloatingLyricsBrandAdapter {
      * overlay windows. Keeping locked window alpha slightly below 1.0 (while keeping text
      * crisp) and tight window bounds prevents pass-through touch blocking across OEM ROMs.
      */
-    fun lockedWindowAlpha(brand: FloatingLyricsBrand = detectBrand()): Float = when (brand) {
-        FloatingLyricsBrand.SAMSUNG,
-        FloatingLyricsBrand.OPPO_GROUP,
-        FloatingLyricsBrand.VIVO,
-        FloatingLyricsBrand.XIAOMI,
-        -> 0.99f
-        else -> 1.0f
-    }
+    internal fun passThroughAlpha(context:Context):Float = runCatching {
+        context.getSystemService(android.hardware.input.InputManager::class.java)?.maximumObscuringOpacityForTouch ?: .8f
+    }.getOrDefault(.8f).coerceIn(0f,.78f)
 
     fun brandDisplayName(brand: FloatingLyricsBrand = detectBrand()): String = when (brand) {
         FloatingLyricsBrand.XIAOMI -> tr("floating_lyrics_brand_xiaomi", "小米澎湃 OS")
@@ -104,6 +102,7 @@ object FloatingLyricsBrandAdapter {
         FloatingLyricsBrand.VIVO -> tr("floating_lyrics_brand_vivo", "vivo / iQOO（OriginOS）")
         FloatingLyricsBrand.SAMSUNG -> tr("floating_lyrics_brand_samsung", "三星（One UI）")
         FloatingLyricsBrand.HONOR -> tr("floating_lyrics_brand_honor", "荣耀（MagicOS）")
+        FloatingLyricsBrand.HUAWEI -> "华为（Android 兼容机型）"
         FloatingLyricsBrand.MEIZU -> tr("floating_lyrics_brand_meizu", "魅族（Flyme）")
         FloatingLyricsBrand.GENERIC_ANDROID -> tr("floating_lyrics_brand_generic", "标准 Android（AOSP / Pixel）")
     }
@@ -111,38 +110,39 @@ object FloatingLyricsBrandAdapter {
     fun brandPermissionGuide(brand: FloatingLyricsBrand = detectBrand()): String = when (brand) {
         FloatingLyricsBrand.XIAOMI -> tr(
             "floating_lyrics_guide_xiaomi",
-            "HyperOS / MIUI 建议开启「显示悬浮窗」与「后台弹出界面」，并在省电策略中设为「无限制」，避免切后台后悬浮歌词被系统回收。",
+            "在应用信息 → 其他权限中开启「显示悬浮窗」。若双击无法回听川，请再检查「后台弹出界面」。",
         )
         FloatingLyricsBrand.OPPO_GROUP -> tr(
             "floating_lyrics_guide_oppo",
-            "ColorOS / OxygenOS 建议开启「悬浮窗」与「后台弹出界面」，并在应用耗电管理中允许完全后台行为，以保证切歌与控制稳定响应。",
+            "在应用管理中允许听川使用「悬浮窗」或「显示在其他应用上层」。若双击无法回听川，请检查后台弹出选项。",
         )
         FloatingLyricsBrand.VIVO -> tr(
             "floating_lyrics_guide_vivo",
-            "OriginOS 建议在 i 管家 / 应用权限中开启「悬浮窗」与「后台弹出界面」，并允许后台高耗电运行，防止歌词窗口被系统挂起。",
+            "在设置或 i 管家 → 应用权限中允许听川使用「悬浮窗」。若双击无法回听川，请再核对「后台弹出界面」。",
         )
         FloatingLyricsBrand.SAMSUNG -> tr(
             "floating_lyrics_guide_samsung",
-            "One UI 建议开启「出现在其他应用顶部」，并在电池设置中设为「不受限制」以移出休眠应用列表；分屏与 DeX 模式下会自动重排位置。",
+            "在应用程序 → 听川中开启「出现在其他应用顶部」。播放中断时再检查休眠和深度休眠列表。",
         )
+        FloatingLyricsBrand.HUAWEI -> "在应用管理中检查听川的悬浮窗。后台中断时，可在应用启动管理中核对允许后台活动。"
         FloatingLyricsBrand.HONOR -> tr(
             "floating_lyrics_guide_honor",
-            "MagicOS 建议开启「悬浮窗」权限，并在应用启动管理中改为手动允许后台活动，避免息屏或切后台时歌词中断。",
+            "在权限管理中允许「悬浮窗」，若播放中断可再检查应用启动管理中的后台活动。",
         )
         FloatingLyricsBrand.MEIZU -> tr(
             "floating_lyrics_guide_meizu",
-            "Flyme 建议开启「悬浮窗」权限并在手机管家中允许后台保持运行，确保悬浮歌词实时同步。",
+            "在应用信息或手机管家中允许「悬浮窗」，若播放中断可检查后台运行限制。",
         )
         FloatingLyricsBrand.GENERIC_ANDROID -> tr(
             "floating_lyrics_guide_generic",
-            "开启「显示在其他应用上层」权限即可在应用外显示悬浮歌词；如需长时间后台常驻，建议将电池使用设为不受限制。",
+            "在特殊应用权限中开启「显示在其他应用上层」。如有多个听川，请核对安装版本。",
         )
     }
 
     fun openOverlayPermissionSettings(context: Context): Boolean {
         val pkg = context.packageName
         val candidates = buildList {
-            // Standard Android 13+ direct package overlay permission screen works reliably on most modern ROMs.
+            // Some devices open the full app list even when the package URI is supplied.
             add(
                 Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -289,14 +289,26 @@ object FloatingLyricsBrandAdapter {
         return launchFirstResolvable(context, candidates)
     }
 
+    private fun appInfo(context:Context) = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.parse("package:${context.packageName}"))
+    internal fun details(context:Context) = launchFirstResolvable(context,listOf(appInfo(context)))
+    internal fun notifications(context:Context,entry:Boolean):Boolean {
+        val pkg=context.packageName
+        val channel=runCatching { context.getSystemService(android.app.NotificationManager::class.java)?.getNotificationChannel(LOCK_ENTRY_CHANNEL) }.getOrNull()
+        return launchFirstResolvable(context,buildList {
+            if(entry && channel!=null) add(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE,pkg).putExtra(Settings.EXTRA_CHANNEL_ID,LOCK_ENTRY_CHANNEL))
+            add(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,pkg))
+            add(appInfo(context))
+        })
+    }
     private fun launchFirstResolvable(context: Context, intents: List<Intent>): Boolean {
-        val pm = context.packageManager
+        (context.applicationContext as? btm.m.auraplayer.AuraApplication)?.floatingLyricsController?.surfaces?.systemPage()
         for (raw in intents) {
+            // Package visibility can hide a settings component from resolveActivity even when it is startable.
             val intent = Intent(raw).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            val canResolve = runCatching { intent.resolveActivity(pm) != null }.getOrDefault(false)
-            if (!canResolve) continue
             if (runCatching { context.startActivity(intent) }.isSuccess) {
-                runCatching { btm.m.auraplayer.data.AppJournal.activity("PERMISSION", "overlay_settings opened brand=${detectBrand().name}") }
+                runCatching { btm.m.auraplayer.data.AppJournal.activity("PERMISSION", "settings opened brand=${detectBrand().name} target=${intent.component?.packageName ?: intent.action}") }
                 return true
             }
         }

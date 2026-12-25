@@ -15,9 +15,12 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+internal const val KG_APP = "kugou_music"
+internal fun Song.forKugou(id: String): Song =
+    if (id == KG_APP && provider == KG) copy(provider = KG_APP, uri = uri.replaceFirst("aura://catalog/kugou/", "aura://catalog/$KG_APP/")) else this
 internal const val KG = "kugou"
 internal const val QS = "qishui"
-internal val catalogSources = listOf(KG, QS, BD, KW)
+internal val catalogSources = listOf(KG, QS, BD, KW, KG_APP)
 internal val nativeSources = listOf("netease", PROVIDER_QQ) + catalogSources
 
 internal fun accountSettingsProvider(target: String): String? =
@@ -29,7 +32,7 @@ internal fun catalogUriFromKey(key: String): String? {
     if (provider !in catalogSources || !key.startsWith("cloud:$provider:")) return null
     val raw = key.substringAfter("cloud:$provider:")
     return when (provider) {
-        KG -> "aura://catalog/kugou/0/$raw"
+        KG, KG_APP -> "aura://catalog/$provider/0/$raw"
         QS -> "aura://catalog/qishui/$raw"
         BD -> "aura://catalog/bodian/$raw"
         else -> "aura://catalog/kuwo/$raw"
@@ -50,22 +53,47 @@ internal object CatalogClient {
     fun quality(c:Context,id:String) = when (prefs(c).getString("$id.quality", "128")) {
         "320" -> StreamQuality.HIGH
         "flac" -> StreamQuality.LOSSLESS
-        else -> StreamQuality.STANDARD
+        else -> StreamQuality.entries.firstOrNull { it.level == prefs(c).getString("$id.quality", null) } ?: StreamQuality.STANDARD
+    }
+    fun preferencesFor(c: Context, id: String): List<StreamQuality> =
+        (qualities + declaredPreferences(c, id)).distinct().sorted()
+
+    fun declaredPreferences(c: Context, id: String): List<StreamQuality> {
+        return declaredPreferences(c, setOf(id), FusionScript.playbackPlugins(c))
+    }
+    fun declaredPreferences(c:Context, providers:Collection<String>, plugins:List<PlaybackInputs.Plugin>):List<StreamQuality> =
+        declaredCodes(c,providers,plugins).map(PlaybackSelection::level).distinct().sorted()
+
+    fun declaredCodes(c:Context,providers:Collection<String>,plugins:List<PlaybackInputs.Plugin>):List<MusicQuality> {
+        if (plugins.isEmpty()) return emptyList()
+        val ids=plugins.mapTo(hashSetOf()) { it.id }
+        val platforms=providers.mapNotNullTo(hashSetOf(),FusionScript::sourcePlatform)
+        return MusicSourceController.get(c).state().enabledRecords.asSequence().filter { it.id in ids }
+            .flatMap { record -> platforms.flatMap(record::qualitiesFor) }
+            .distinct().toList()
     }
     val qualities = listOf(StreamQuality.STANDARD, StreamQuality.HIGH, StreamQuality.LOSSLESS)
     fun setQuality(c:Context,id:String,value:StreamQuality) {
-        val raw = when (value) { StreamQuality.HIGH -> "320"; StreamQuality.LOSSLESS -> "flac"; else -> "128" }
+        val raw = when (value) { StreamQuality.HIGH -> "320"; StreamQuality.LOSSLESS -> "flac"; else -> value.level }
         prefs(c).edit().putString("$id.quality",raw).apply()
     }
     fun serviceLevels(target: StreamQuality) = when(target) {
-        StreamQuality.LOSSLESS -> listOf("flac", "320", "128")
+        StreamQuality.STANDARD, StreamQuality.HIGHER -> listOf("128")
         StreamQuality.HIGH -> listOf("320", "128")
-        else -> listOf("128")
+        else -> listOf("flac","320","128")
     }
     const val SIZE = 24
     const val FEATURED = "7200303561195061287"
+    // The public song search answers with unofficial covers when called bare.
+    // These are the fields kugou.com's own search page sends; with them the official
+    // recordings (and their album ids) come back first.
+    internal val kugouSearchParams = listOf(
+        "platform" to "WebFilter", "userid" to "-1", "clientver" to "2000", "iscorrection" to "1",
+        "privilege_filter" to "0", "filter" to "10", "area_code" to "1", "tag" to "em",
+    )
     private val hashPattern = Regex("[a-fA-F0-9]{32}")
     private val sodaPattern = Regex("[0-9]{10,22}")
+    private val kugouAlbumPattern = Regex("[0-9]{1,18}")
     private val client by lazy { CloudHttpClient.api.newBuilder().callTimeout(9, TimeUnit.SECONDS).build() }
     fun prefs(c: Context) = c.getSharedPreferences("aura.catalog", Context.MODE_PRIVATE)
     fun endpoint(c: Context, id: String) = prefs(c).getString("$id.base", "").orEmpty()
@@ -141,17 +169,13 @@ internal object CatalogClient {
                 row.field("AlbumName","album_name","albumname","albumName").ifBlank {
                     item.optJSONObject("album_info")?.field("name","album_name").orEmpty()
                 }, albumRemoteId = row.field("AlbumID","AlbumId","album_id","albumid"), duration = conceptDuration(row),
-                artists = row.field("SingerID", "singer_id", "singerid").takeIf { it.toLongOrNull() != null }?.let { singerId ->
-                    val name = row.field("SingerName", "singername", "singerName", "singer_name")
-                    if (name.isBlank() || name.any { it in "、/;&" }) emptyList()
-                    else listOf(SongArtist(singerId.toLong(), name, remoteId = singerId))
-                }.orEmpty(),
                 uri = "aura://catalog/kugou/$id/$hash", artwork = row.art(), cloud = true, provider = KG,
                 vip = row.optInt("PayType") > 0 || row.optInt("Privilege") > 0 || row.optInt("pay_type") > 0 || row.optInt("privilege") > 0 ||
                     (row.optJSONObject("privilege")?.optInt("privilege") ?: 0) > 0 || (row.optJSONObject("privilege")?.optInt("pay_type") ?: 0) > 0)
         }.distinctBy { it.key }
         val total = data.optInt("total",-1).takeIf { it >= 0 }
-        return CloudPage(songs, offset+SIZE, rows.length() >= SIZE && (total == null || offset+SIZE < total), total)
+        val next = offset + limit
+        return CloudPage(songs, next, searchWindowHasMore(rows.length(), next, limit, total), total)
     }
     internal fun sodaSong(t: JSONObject): Song? {
         val id = sequenceOf("track_id", "trackId", "id").map { t.field(it) }
@@ -169,7 +193,6 @@ internal object CatalogClient {
         return Song(id.toLongOrNull() ?: id.takeLast(15).toLong(),name,artist.ifBlank { t.field("artistName","artist") },
             album?.field("name").orEmpty().ifBlank { t.field("albumName","album_name") },
             albumRemoteId = album?.field("id","album_id").orEmpty().ifBlank { t.field("album_id","albumId") },
-            artists = nativeArtists(singers),
             duration = ms.coerceAtLeast(0), uri = "aura://catalog/qishui/$id",
             artwork = cover ?: t.art(), cloud = true, provider = QS,
             vip = t.optBoolean("vip") || t.optJSONObject("label_info")?.optBoolean("only_vip_playable") == true,
@@ -232,7 +255,7 @@ internal object CatalogClient {
     // Public, timed text only. Never reuse the audio URL or the account session for lyrics.
     internal fun publicSodaLines(song: Song): List<btm.m.auraplayer.lyrics.LyricLine> {
         if (!song.cloud || song.provider != QS || !song.uri.startsWith("aura://catalog/qishui/")) return emptyList()
-        val id = song.uri.substringBefore('?').removePrefix("aura://catalog/qishui/")
+        val id = song.uri.substringBefore('?').substringBefore('#').removePrefix("aura://catalog/qishui/")
         if (!sodaPattern.matches(id)) return emptyList()
         val info = track(id)
         if (info.optInt("status_code",-1) != 0 || !info.optBoolean("hasCopyright")) return emptyList()
@@ -275,21 +298,28 @@ internal object CatalogClient {
         require(sodaPattern.matches(id))
         val now = System.currentTimeMillis()
         snapshot?.takeIf { it.id == id && now-it.time in 0..900000 }?.let { return it.songs }
+        val full = runCatching { SodaClient.playlistTracks(id) }.getOrNull()
+        if (!full.isNullOrEmpty()) {
+            snapshot = Snapshot(id, now, full)
+            MusicSourceLog.resolve("soda playlist rows=${full.size} paged=true")
+            return full
+        }
         val p = pageData(get("https://music.douyin.com/qishui/share/playlist", "playlist_id" to id),"playlist")
         val rows = p.getJSONArray("medias")
         val result = (0 until rows.length()).mapNotNull { i ->
             rows.optJSONObject(i)?.optJSONObject("entity")?.optJSONObject("track")?.let(::sodaSong)
         }.distinctBy { it.key }
-        if (result.isNotEmpty()) snapshot = Snapshot(id,now,result)
+        val count = p.optJSONObject("playlistInfo")?.optInt("count_tracks") ?: 0
+        if (result.isNotEmpty() && result.size >= count) snapshot = Snapshot(id,now,result)
+        MusicSourceLog.resolve("soda playlist rows=${result.size} total=$count paged=false")
         return result
     }
     internal fun chartTracks(page: JSONObject): List<Song> {
         val rows = page.optJSONArray("chartTracks") ?: return emptyList()
-        return (0 until minOf(rows.length(), 100)).mapNotNull { index ->
+        return (0 until rows.length()).mapNotNull { index ->
             rows.optJSONObject(index)?.optJSONObject("track")?.let(::sodaSong)
         }.distinctBy { it.key }
     }
-    internal fun sodaChart(publicTrack: String): List<Song> = chartTracks(track(publicTrack))
     internal fun relatedSodaTracks(page: JSONObject): List<Song> = buildList<Song> {
         for (field in listOf("relatedTracks", "artistTracks", "albumTracks", "chartTracks")) {
             val rows = page.optJSONArray(field) ?: continue
@@ -301,24 +331,69 @@ internal object CatalogClient {
     }.distinctBy { it.key }
     internal fun sodaExpansion(id:String) = relatedSodaTracks(track(id))
     internal fun sodaById(id:String):Song? = runCatching { WorkshopClient.publicSoda(id) }.getOrNull() ?: sodaSong(track(id))
+    private val expansionLock = Any()
+    @Volatile private var lastExpansion = 0L
+    private val publicSearchClient by lazy { client.newBuilder().callTimeout(1800,TimeUnit.MILLISECONDS).build() }
+
+    // Bound cold misses. No query or private listening history leaves the device here.
+    private fun expandPublicDirectory(seeds: List<Song>): List<Song> {
+        if (seeds.isEmpty()) return emptyList()
+        synchronized(expansionLock) {
+            val now=System.currentTimeMillis()
+            if (now-lastExpansion in 0..60000) return emptyList()
+            lastExpansion=now
+        }
+        val offset=(System.currentTimeMillis()/60000L%seeds.size).toInt()
+        val found=runBlocking(CatalogueCalls.inherit()) {
+            List(minOf(3,seeds.size)) { index ->
+                async(Dispatchers.IO) {
+                    val seed=seeds[(index*37+offset)%seeds.size]
+                    val id=seed.uri.substringBefore('?').substringAfterLast('/')
+                    if (!sodaPattern.matches(id)) return@async emptyList<Song>()
+                    runCatching {
+                        val req=Request.Builder().url("https://music.douyin.com/qishui/share/track?track_id=$id").build()
+                        publicSearchClient.newCall(req).execute().use { reply ->
+                            if(!reply.isSuccessful) return@use emptyList<Song>()
+                            val page=pageData(reply.peekBody(4194304L).string(),"track")
+                            val info=page.getJSONObject("audioWithLyricsOption")
+                            if (info.optString("track_id")!=id) emptyList() else relatedSodaTracks(info)
+                        }
+                    }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten().distinctBy { it.key }
+        }
+        rememberSodaTracks(found)
+        MusicSourceLog.resolve("qishui public expansion rows="+found.size)
+        return found
+    }
+
     internal fun sodaDirectory(q:String):List<Song> {
         val playlistId = Regex("(?:[?&]playlist_id=|^playlist:)([0-9]{10,22})(?:[&#\\s]|$)").find(q)?.groupValues?.get(1)
         if (playlistId!=null) return playlist(playlistId)
-        val words=Recording.caption(q).split(' ').map(Recording::canonical).filter(String::isNotBlank)
-        if (q.isNotBlank() && words.isEmpty()) return emptyList()
         val extras = publicExtras?.takeIf { System.currentTimeMillis()-it.time in 0..900000 }?.songs.orEmpty()
         val featured = try { playlist(FEATURED) } catch(e:Exception) { if (extras.isEmpty()) throw e else emptyList() }
         val directory = SodaModes.expand(featured,extras)
-        if(words.isEmpty()) return directory
+        val matches=filterSoda(directory,q)
+        if (matches.isNotEmpty() || q.isBlank() || q.contains("://")) return matches
+        return filterSoda(expandPublicDirectory(featured),q)
+    }
+    internal fun filterSoda(directory:List<Song>, q:String):List<Song>{
+        val words=Recording.caption(q).split(' ').map(Recording::canonical).filter(String::isNotBlank)
+        if(words.isEmpty()) return if(q.isBlank()) directory else emptyList()
         return directory.filter { song ->
             val text=Recording.canonical(song.title+song.artist+song.album)
             words.all { it in text }
         }
     }
-    internal fun query(c:Context,id:String,q:String,offset:Int):CloudPage<Song> {
+    private fun queryKugouDirectory(c:Context,q:String,offset:Int) = query(c,KG,q,offset,publicOnly=true)
+    internal fun query(c:Context,id:String,q:String,offset:Int,publicOnly:Boolean=false):CloudPage<Song> {
+        if (id == KG_APP) {
+            val page = queryKugouDirectory(c,q,offset)
+            return page.copy(items=page.items.map { it.forKugou(KG_APP) })
+        }
         if (id == BD) return BodianClient.search(c, q, offset)
         if (id == KW) return KuwoClient.search(c, q, offset)
-        val base = endpoint(c,id)
+        val base = if(publicOnly) "" else endpoint(c,id)
         val trackId = Recording.sodaId(q) ?: q.takeIf(sodaPattern::matches)
         val playlistId = Regex("(?:[?&]playlist_id=|^playlist:)([0-9]{10,22})(?:[&#\\s]|$)").find(q)?.groupValues?.get(1)
         if (id == QS && trackId != null) {
@@ -333,21 +408,96 @@ internal object CatalogClient {
             }
         }
         if (id == QS && (base.isBlank() || playlistId != null || q.isBlank())) {
-            val filtered = sodaDirectory(q)
+            val filtered = if (q.isNotBlank() && playlistId == null && !q.contains("://")) {
+                val hits = runCatching { WorkshopClient.accountSearch(q,"") }.getOrDefault(emptyList())
+                val library = if(c is AuraApplication) {
+                    val keys = c.history.playlists().flatMap { it.songKeys } + c.history.favorites() + c.history.catalogHistory(QS)
+                    keys.asSequence().filter { it.startsWith("cloud:$QS:") }.distinct()
+                        .mapNotNull { c.history.savedWorkshopSong(it) }.filter { it.provider==QS }.toList()
+                } else emptyList()
+                val local = filterSoda(library,q)
+                val directory = if (hits.isEmpty() && local.isEmpty()) runCatching { sodaDirectory(q) }.getOrDefault(emptyList()) else emptyList()
+                val result = (hits + local + directory).distinctBy { it.key }
+                MusicSourceLog.resolve("catalog search platform=$QS online=${hits.size} local=${local.size} public=${directory.size}")
+                result
+            } else sodaDirectory(q)
             return CloudPage(filtered.drop(offset).take(SIZE),offset+SIZE,filtered.size>offset+SIZE,filtered.size)
         }
         val public = base.isBlank()
         val target = if (public) "https://songsearch.kugou.com/song_search_v2" else "$base/search"
         val data = get(target,(if (public) "keyword" else "keywords") to q.ifBlank { "华语新歌" }, "page" to (1+offset/SIZE).toString(),
-            "pagesize" to SIZE.toString(), *if(public) emptyArray() else arrayOf("type" to "song"))
+            "pagesize" to SIZE.toString(), *(if (public) kugouSearchParams.toTypedArray() else arrayOf("type" to "song")))
         return decode(JSONObject(data),id,offset)
+    }
+
+    internal data class KugouAlbumInfo(val name: String = "", val artist: String = "", val artwork: String = "")
+
+    private fun JSONObject.plainText(vararg keys: String) = keys.firstNotNullOfOrNull { k ->
+        optString(k).takeUnless { it.isBlank() || it == "null" }?.replace(Regex("<[^>]*>"), "")?.trim()
+    }.orEmpty()
+
+    private fun kugouCover(raw: String): String {
+        val fixed = raw.replace("{size}", "400").replaceFirst("http://", "https://")
+        return safeHttps(fixed)?.toString().orEmpty()
+    }
+
+    internal fun kugouAlbumInfo(response: JSONObject): KugouAlbumInfo? {
+        val data = response.optJSONObject("data") ?: return null
+        val id = data.optLong("albumid", 0L)
+        val name = data.plainText("albumname", "album_name")
+        if (id <= 0L && name.isBlank()) return null
+        return KugouAlbumInfo(name, data.plainText("singername", "singer_name"), kugouCover(data.plainText("imgurl", "img_url")))
+    }
+
+    /** One album/song row from mobilecdn: "歌手 - 歌名" in filename, seconds in duration. */
+    internal fun kugouAlbumSong(row: JSONObject, album: KugouAlbumInfo, albumId: String): Song? {
+        val hash = row.field("hash", "FileHash", "Hash", "320hash", "sqhash").lowercase()
+            .takeIf(hashPattern::matches) ?: return null
+        val file = row.field("filename", "FileName").replace(Regex("[.](mp3|flac|m4a|wav|ogg|ape|aac|opus)$", RegexOption.IGNORE_CASE), "")
+        val dashed = file.contains(" - ")
+        val title = (if (dashed) file.substringAfter(" - ") else file.ifBlank { row.field("songname", "SongName", "song_name", "title") })
+            .trim().ifBlank { return null }
+        val artist = row.field("singername", "SingerName", "singers").ifBlank {
+            if (dashed) file.substringBefore(" - ").trim() else ""
+        }.ifBlank { album.artist }
+        val mix = row.field("album_audio_id", "MixSongID", "mixsongid", "audio_id").toLongOrNull() ?: 0L
+        val id = mix.takeIf { it > 0L } ?: hash.take(15).toLong(16)
+        val name = album.name.ifBlank { row.field("album_name", "AlbumName") }
+        return Song(id, title, artist, name, albumRemoteId = row.field("album_id", "AlbumID").ifBlank { albumId },
+            duration = conceptDuration(row), uri = "aura://catalog/kugou/$id/$hash",
+            artwork = row.art().ifBlank { album.artwork }, cloud = true, provider = KG,
+            vip = row.optInt("privilege") > 0 || row.optInt("pay_type") > 0 || row.optInt("feetype") > 0 ||
+                row.optInt("Privilege") > 0 || row.optInt("PayType") > 0)
+    }
+
+    /** Full album track list straight from the album id, instead of guessing with a text search. */
+    internal fun kugouAlbumTracks(albumId: String): List<Song> {
+        if (!kugouAlbumPattern.matches(albumId)) return emptyList()
+        val info = try {
+            kugouAlbumInfo(JSONObject(get("https://mobileservice.kugou.com/api/v3/album/info", "albumid" to albumId)))
+        } catch (_: Exception) { null } ?: return emptyList()
+        val songs = mutableListOf<Song>()
+        var read = 0
+        var total = -1
+        for (page in 1..10) {
+            val data = try {
+                JSONObject(get("https://mobileservice.kugou.com/api/v3/album/song",
+                    "albumid" to albumId, "page" to page.toString(), "pagesize" to "100")).optJSONObject("data")
+            } catch (_: Exception) { null } ?: break
+            val rows = data.optJSONArray("info") ?: break
+            if (total < 0) total = data.optInt("total", rows.length())
+            read += rows.length()
+            for (i in 0 until rows.length()) rows.optJSONObject(i)?.let { kugouAlbumSong(it, info, albumId) }?.let(songs::add)
+            if (rows.length() < 100 || read >= total) break
+        }
+        return songs.distinctBy { it.key }
     }
     suspend fun search(m:AuraViewModel,id:String,input:String,offset:Int): CloudPage<MusicSearchHit> {
         require(id in catalogSources && offset >= 0)
         if (!m.cloudEnabled) return CloudPage(emptyList(),0,false)
         val q = input.trim().take(512)
         var unavailable = false
-        val page = try { withContext(Dispatchers.IO) { query(m.app,id,q,offset) } }
+        val page = try { CatalogueCalls.query { query(m.app,id,q,offset) } }
             catch (e:CancellationException) { throw e }
             catch (e:Exception) { unavailable = true; if (id == QS && q.isNotBlank() && offset == 0) CloudPage<Song>(emptyList(),0,false) else throw e }
         val cross = m.app.getSharedPreferences("fusion.tools",0).getBoolean("match",true)
@@ -357,7 +507,7 @@ internal object CatalogClient {
             if (alternatives.isNotEmpty()) return CloudPage(alternatives,alternatives.size,false)
         }
         if (unavailable) throw IOException("CATALOG_UNAVAILABLE")
-        val label = when (id) { KG -> "酷狗概念版"; QS -> "汽水音乐"; BD -> "波点音乐"; else -> "酷我音乐" }
+        val label = when (id) { KG -> "酷狗概念版"; KG_APP -> "酷狗音乐"; QS -> "汽水音乐"; BD -> "波点音乐"; else -> "酷我音乐" }
         val needle=Recording.canonical(q)
         return CloudPage(page.items.sortedByDescending { searchScore(it,needle) }.map { hit(it, label) },page.nextOffset,page.hasMore,page.total)
     }
@@ -371,11 +521,12 @@ internal object CatalogClient {
         if (id == QS || id == BD) return CloudPage(emptyList(),offset,false)
         val q = input.trim().take(512)
         if (q.isBlank()) return CloudPage(emptyList(),offset,false)
-        val page = try { withContext(Dispatchers.IO) { if (id == KG) kugouMvPage(m.app, q, offset) else KuwoClient.searchMv(q, offset) } }
+        val page = try { withContext(Dispatchers.IO) { if (id == KG || id == KG_APP) kugouMvPage(m.app, q, offset) else KuwoClient.searchMv(q, offset) } }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { throw IOException("CATALOG_UNAVAILABLE", e) }
         val needle = Recording.canonical(q)
-        return CloudPage(page.items.sortedByDescending { mvSearchScore(it, needle) }, page.nextOffset, page.hasMore, page.total)
+        val mapped = if (id == KG_APP) page.items.map { it.copy(mvProvider = KG_APP) } else page.items
+        return CloudPage(mapped.sortedByDescending { mvSearchScore(it, needle) }, page.nextOffset, page.hasMore, page.total)
     }
 
     private fun kugouMvSignature(params: Map<String, String>): String {
@@ -442,14 +593,14 @@ internal object CatalogClient {
     // an eligible fallback, with track identifiers, never the platform session.
     internal fun configuredAudio(app: AuraApplication, song: Song): Song? {
         val id = song.provider
-        if (id !in listOf(KG, QS) || id !in app.settings.value.activePlatforms ||
+        if (id !in listOf(KG, KG_APP, QS) || id !in app.settings.value.activePlatforms ||
             app.settings.value.cloudDisabled) return null
         val base = endpoint(app, id).takeIf { it.isNotBlank() } ?: return null
         val parts = Uri.parse(song.uri).pathSegments
         if (parts.firstOrNull() != id) return null
         val key = parts.last()
         val params = when {
-            id == KG && parts.size == 3 && hashPattern.matches(key) ->
+            (id == KG || id == KG_APP) && parts.size == 3 && hashPattern.matches(key) ->
                 arrayOf("hash" to key, "album_audio_id" to parts[1])
             id == QS && parts.size == 2 && sodaPattern.matches(key) -> arrayOf("id" to key)
             else -> return null
@@ -465,14 +616,14 @@ internal object CatalogClient {
         try {
             val parts = uri.pathSegments
             val id = parts.first(); val key = parts.last()
-            require((id==KG && parts.size==3 && hashPattern.matches(key)) || (id==QS && parts.size==2 && sodaPattern.matches(key)) ||
+            require(((id==KG || id==KG_APP) && parts.size==3 && hashPattern.matches(key)) || (id==QS && parts.size==2 && sodaPattern.matches(key)) ||
                 (id==BD && parts.size==2 && bodianPattern.matches(key)) || (id==KW && parts.size==2 && kuwoPattern.matches(key)))
             if (id !in app.settings.value.activePlatforms) throw IOException("CATALOG_DISABLED")
-            val requested = qualities.firstOrNull { it.level == uri.getQueryParameter("quality") } ?: quality(app, id)
+            val requested = StreamQuality.entries.firstOrNull { it.level == uri.getQueryParameter("quality") } ?: quality(app, id)
             val target = PlaybackPreferences(app).effectiveQuality(requested, NetworkTrafficPolicy.isMetered(app))
             if (id==BD || id==KW) {
                 val level = when (target) {
-                    StreamQuality.LOSSLESS -> "flac"; StreamQuality.HIGH -> "320"; else -> "128" }
+                    StreamQuality.STANDARD, StreamQuality.HIGHER -> "128"; StreamQuality.HIGH -> "320"; else -> "flac" }
                 val guest = window?.takeUnless { prefs(app).getBoolean("$id.saved", false) }
                 val resolved = when {
                     id == BD -> BodianClient.audio(app,key,level,guest)
@@ -485,10 +636,14 @@ internal object CatalogClient {
             if (id == QS) {
                 // A public full track is preferable to a configured third-party resolver.
                 publicAudio(track(key))?.let { return it }
-            } else if (id == KG && prefs(app).getBoolean("$id.saved", false)) {
-                val session = catalogVault(app, KG).read()
+            } else if (id == KG || id == KG_APP) {
+                val session = if(prefs(app).getBoolean("$id.saved",false)) catalogVault(app,id).read() else ""
+                if (session.isBlank()) app.concept.publicTrackAudio(key)?.let { return it }
                 if (session.isNotBlank()) {
-                    app.concept.audio(session, key, parts[1], serviceLevels(target).first())?.let { return it }
+                    val levels = serviceLevels(target)
+                    val audio = if (id == KG_APP) app.concept.regularAudio(session,key,parts[1],levels)
+                        else app.concept.audio(session,key,parts[1],levels.first())
+                    if (audio != null) return audio
                 }
             }
         } catch (e: CatalogNoStream) { throw e }

@@ -1,0 +1,6 @@
+<resources>
+    <item type="drawable" name="scene_flow_auto">@drawable/scene_flow_dark</item>
+    <item type="drawable" name="scene_echo_auto">@drawable/scene_echo_dark</item>
+    <item type="drawable" name="scene_haze_auto">@drawable/scene_haze_dark</item>
+    <item type="drawable" name="scene_ink_auto">@drawable/scene_ink_dark</item>
+</resources>

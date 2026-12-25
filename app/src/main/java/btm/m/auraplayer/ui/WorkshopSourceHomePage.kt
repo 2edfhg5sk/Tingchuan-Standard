@@ -96,8 +96,7 @@ internal fun WorkshopSourceHomePage(
     val isQishui = source.protocol == WorkshopSourceProtocol.QISHUI_BUILTIN
 
     // Align Home Banner & Immersive Pull with CloudHomePage (NetEase)
-    val bannerSource = settings.effectiveBannerTarget(HomeBannerTarget.NETEASE)
-    val bannerConfig = settings.displayBanner(HomeBannerTarget.NETEASE)
+    val bannerConfig = settings.displayBanner(HomeBannerTarget.WORKSHOP)
     val profile = HomeBannerProfile("",plugin.manifest.localizedName(lang),tr("aura_workshop","Aura 工坊"))
     val styleConfig = bannerConfig.styleConfig(bannerConfig.style)
     val immersiveBanner = (bannerConfig.style == LocalBannerStyle.IMMERSIVE ||
@@ -116,7 +115,7 @@ internal fun WorkshopSourceHomePage(
     var error by remember(source, creds) { mutableStateOf<String?>(null) }
     var showExplorerSheet by remember(pluginId) { mutableStateOf(false) }
     var refreshNonce by remember(pluginId) { mutableIntStateOf(0) }
-    var singlesShuffleSeed by remember { mutableIntStateOf(0) }
+    var singlesShuffleSeed by remember(pluginId,credentialRevision) { mutableIntStateOf(0) }
 
     fun openTracks(id: String, title: String, subtitle: String, artwork: String, tracks: List<WorkshopTrackResult>) {
         model.openCollection(MusicCollection(
@@ -285,7 +284,7 @@ internal fun WorkshopSourceHomePage(
                                             artworkUrl = dailyArtwork,
                                             accentColor = Color(0xFF4F6BF6),
                                             onClick = { openTracks("daily", dailyTitle, sourceName, dailyArtwork, content.dailyTracks) },
-                                            onPlay = { if (dailySongs.isNotEmpty()) model.play(dailySongs, start = 0) },
+                                            onPlay = { if (dailySongs.isNotEmpty()) model.play(dailySongs) },
                                         )
                                     }
                                     item("card_radar") {
@@ -307,13 +306,12 @@ internal fun WorkshopSourceHomePage(
                             val songs = remember(displayedSingles, plugin.manifest.id) {
                                 displayedSingles.map { it.toSong(plugin.manifest.id) }
                             }
-                            val lastDisplayedKey = songs.lastOrNull()?.key
-                            var lastAutoSinglesKey by remember(displayedSingles) { mutableStateOf<String?>(null) }
-                            LaunchedEffect(lastDisplayedKey, model.current?.key) {
-                                val currentKey = model.current?.key
-                                if (lastDisplayedKey != null && currentKey == lastDisplayedKey && lastAutoSinglesKey != currentKey) {
-                                    lastAutoSinglesKey = currentKey
+                            val sourceQueue = model.poolSource(songs, songs.size, singlesShuffleSeed, pluginId, credentialRevision)
+                            val changeBatch: () -> Unit = {
+                                if (songs.size > 1) {
                                     singlesShuffleSeed++
+                                    val next = content.singleTracks.shuffled(kotlin.random.Random(singlesShuffleSeed)).map { it.toSong(pluginId) }
+                                    model.recommendationRefresh(sourceQueue)?.invoke(next, singlesShuffleSeed)
                                 }
                             }
                             Column(
@@ -342,10 +340,10 @@ internal fun WorkshopSourceHomePage(
                                             color = scheme.primary,
                                             modifier = Modifier
                                                 .clip(CircleShape)
-                                                .clickable { if (songs.isNotEmpty()) model.play(songs, start = 0) }
+                                                .clickable { if (songs.isNotEmpty()) model.playRecommendations(songs, -1, sourceQueue) }
                                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                                         )
-                                        IconButton(onClick = { singlesShuffleSeed++ }) {
+                                        IconButton(onClick = changeBatch) {
                                             Icon(
                                                 imageVector = MiuixIcons.Symbol.Refresh.toImageVector(),
                                                 contentDescription = tr("refresh", "刷新"),
@@ -355,14 +353,15 @@ internal fun WorkshopSourceHomePage(
                                         }
                                     }
                                 }
-                                SeamlessCard(Modifier.fillMaxWidth(), cornerRadius = 26.dp, insideMargin = PaddingValues(0.dp)) {
+                                SeamlessCard(Modifier.fillMaxWidth().recommendationSwipe(singlesShuffleSeed,
+                                    changeBatch.takeIf { songs.size>1 }), cornerRadius = 26.dp, insideMargin = PaddingValues(0.dp)) {
                                     displayedSingles.take(6).forEachIndexed { idx, track ->
                                         val song = songs[idx]
                                         WorkshopTrackRowItem(
                                             title = track.title,
                                             subtitle = listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "),
                                             artworkUrl = track.artworkUrl,
-                                            onClick = { model.play(songs, start = idx) },
+                                            onClick = { model.playRecommendations(songs, idx, sourceQueue) },
                                             onMore = { showSongActions(SongActionRequest(song, backdrop)) },
                                         )
                                         if (idx < displayedSingles.take(6).lastIndex) {
@@ -474,7 +473,7 @@ internal fun WorkshopSourceHomePage(
                                                     color = scheme.primary,
                                                     modifier = Modifier
                                                         .clip(CircleShape)
-                                                        .clickable { if (chartSongs.isNotEmpty()) model.play(chartSongs, start = 0) }
+                                                        .clickable { if (chartSongs.isNotEmpty()) model.play(chartSongs) }
                                                         .padding(horizontal = 8.dp, vertical = 3.dp),
                                                 )
                                             }

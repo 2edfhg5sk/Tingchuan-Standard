@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.playback
 
@@ -75,6 +76,9 @@ import kotlin.math.max
 
 enum class HyperIslandPostResult {
     POSTED,
+    NOTIFICATION_ACTIVE,
+    LIVE_ACTIVE,
+    NOT_CONFIRMED,
     POSTED_WITH_BYPASS,
     NO_NOTIFICATION_PERMISSION,
     CHANNEL_DISABLED,
@@ -105,12 +109,15 @@ class HyperIslandLyricsController(
 ) {
     companion object {
         private const val LEGACY_CHANNEL_ID = "aura.hyper_island_lyrics"
-        private const val CHANNEL_ID = "aura.hyper_island_lyrics_v2"
+        internal const val CHANNEL_ID = "aura.hyper_island_lyrics_v2"
         private const val LEGACY_NOTIFICATION_TAG = "aura_hyper_island_lyrics"
         private const val NOTIFICATION_ID = 9008
         private const val PAUSE_HIDE_GRACE_MS = 2_400L
         private const val LIVE_UPDATE_TEST_DURATION_MS = 15_000L
+        // Limit orphan lifetime if the ROM kills the process without a task-removal callback.
+        private const val LYRIC_NOTICE_TIMEOUT_MS = 60_000L
         private const val COVER_ICON_SIZE_PX = 224
+        private const val COVER_RETRY_DELAY_MS = 4_000L
         private const val APP_ICON_SIZE_PX = 192
     }
 
@@ -124,6 +131,7 @@ class HyperIslandLyricsController(
         val coverKey: String?,
         val isPlaying: Boolean,
         val config: HyperIslandLyricsConfig,
+        val promote: Boolean,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -137,6 +145,9 @@ class HyperIslandLyricsController(
     @Volatile private var themePrimaryArgb: Int = resolveFallbackThemeAccent()
     @Volatile private var coverAccentArgb: Int? = null
     @Volatile private var coverArtworkKey: String? = null
+    @Volatile private var coverLoadingKey: String? = null
+    @Volatile private var coverFailedKey: String? = null
+    @Volatile private var coverFailedAt: Long = 0L
     @Volatile private var coverIconCache: Icon? = null
     @Volatile private var appIconCache: Icon? = null
     @Volatile private var uiPlaybackFallback: FloatingLyricsPlaybackSnapshot? = null
@@ -147,6 +158,45 @@ class HyperIslandLyricsController(
     private var lastObservedEnabled: Boolean = store.state.value.enabled
     private var lastObservedProvider = store.state.value.effectiveProvider
     private var lastIslandStateLog: String = ""
+    private val visibility=IslandVisibility()
+    private var lastPermissionRead=-1L
+    private var notificationsAllowed=false
+    private var promoteAllowed=false
+    private var channelAllowed=true
+    private var manualDismissedKey:String?=null
+    private var lastPostFailure=-1L
+    private var checkJob:Job?=null
+    private var deliveryVersion=0L
+    private var legacyChannelCleaned=false
+    private val hasOutput get() = store.state.value.let { it.enabled || it.lyricon.enabled }
+    private val lyriconConnected get() = app.lyriconProviderController.connection.value == LyriconProviderConnection.CONNECTED
+
+    fun channelEnabled():Boolean = runCatching {
+        app.getSystemService(NotificationManager::class.java)?.getNotificationChannel(CHANNEL_ID)?.importance !=
+            NotificationManager.IMPORTANCE_NONE
+    }.getOrDefault(false)
+
+    // Playback callbacks and the lyric clock can both fire several times per second.
+    // Refresh on return from settings, and periodically for external permission changes.
+    private fun refreshPermission(force:Boolean=false) {
+        val now=SystemClock.elapsedRealtime()
+        if(!force && lastPermissionRead>=0 && now-lastPermissionRead<10_000L)return
+        lastPermissionRead=now
+        notificationsAllowed=hasNotificationPermission()
+        channelAllowed=channelEnabled()
+        promoteAllowed=notificationsAllowed && store.state.value.effectiveProvider==HyperIslandLyricsProvider.LIVE_UPDATE &&
+            btm.m.auraplayer.ui.canPostPromotedNotifications(app)
+    }
+    fun refreshNotificationAccess() {
+        val cfg = store.state.value
+        if (cfg.wantsNotification()) refreshPermission(true)
+        app.lyriconProviderController.setEnabled(cfg.lyriconOutput() != null)
+        if (hasOutput) reconcileRunningState(forceImmediate = true)
+    }
+    fun dismissForCurrentTrack() {
+        manualDismissedKey=currentPlaybackSnapshot()?.song?.key
+        dismissCurrentIsland()
+    }
 
     private var currentLyricSongKey: String? = null
     private var currentResolvedLyrics: ResolvedLyrics? = null
@@ -181,10 +231,9 @@ class HyperIslandLyricsController(
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
                 if (activity is MainActivity) {
+                    visibility.resumeTask()
                     mainActivityForeground = true
-                    if (store.state.value.enabled && store.state.value.hideInApp) {
-                        reconcileRunningState(forceImmediate = false)
-                    }
+                    if (hasOutput) refreshNotificationAccess()
                 }
             }
 
@@ -201,7 +250,12 @@ class HyperIslandLyricsController(
             override fun onActivityStarted(activity: Activity) = Unit
             override fun onActivityStopped(activity: Activity) = Unit
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                // A bound-only service may not receive onTaskRemoved. Ignore configuration changes
+                // and the separate lock screen task, and never treat a plain Home press as removal.
+                if (activity is MainActivity && activity.isFinishing && !activity.isChangingConfigurations &&
+                    !mainActivityForeground) onMainTaskRemoved()
+            }
         })
 
         scope.launch {
@@ -212,10 +266,10 @@ class HyperIslandLyricsController(
                     lastObservedProvider = provider
                     dismissCurrentIsland()
                 }
+                if(cfg.enabled!=lastObservedEnabled)manualDismissedKey=null
                 lastObservedEnabled = cfg.enabled
-                app.lyriconProviderController.setEnabled(
-                    cfg.enabled && provider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED,
-                )
+                lastPermissionRead=-1L
+                app.lyriconProviderController.setEnabled(cfg.lyriconOutput(provider) != null)
                 if (turnedOff) {
                     manualTestActive = false
                 }
@@ -225,9 +279,14 @@ class HyperIslandLyricsController(
                 ) {
                     HyperIslandXmsfBypass.restoreNow(app)
                 }
-                if (cfg.enabled || turnedOff) {
+                if (hasOutput || turnedOff || receiversRegistered) {
                     reconcileRunningState(forceImmediate = true)
                 }
+            }
+        }
+        scope.launch {
+            app.lyriconProviderController.connection.collect {
+                if (hasOutput || receiversRegistered) reconcileRunningState(forceImmediate = true)
             }
         }
         scope.launch {
@@ -240,7 +299,7 @@ class HyperIslandLyricsController(
         scope.launch {
             app.llmTranslation.revision.drop(1).collect {
                 currentLyricSongKey = null
-                if (store.state.value.enabled) {
+                if (hasOutput) {
                     refreshIslandNotification(forceImmediate = true)
                 }
             }
@@ -278,14 +337,35 @@ class HyperIslandLyricsController(
 
     internal fun updateUiPlaybackFallback(snapshot: FloatingLyricsPlaybackSnapshot?) {
         uiPlaybackFallback = snapshot
-        if (store.state.value.enabled) {
+        if (hasOutput && (store.state.value.enabled || lyriconConnected)) {
             refreshIslandNotification(forceImmediate = false)
         }
     }
 
     fun notifyPlaybackChanged() {
-        if (!store.state.value.enabled) return
-        mainHandler.post { reconcileRunningState(forceImmediate = true) }
+        if (!hasOutput) return
+        mainHandler.post {
+            if (PlaybackService.activeInstance != null)
+                app.lyriconProviderController.setEnabled(store.state.value.lyriconOutput() != null)
+            reconcileRunningState(forceImmediate = true)
+        }
+    }
+
+    fun onPlaybackStopped() {
+        if (PlaybackService.activeInstance != null) return
+        uiPlaybackFallback = null
+        dismissCurrentIsland()
+        app.lyriconProviderController.setEnabled(false)
+        if (hasOutput) reconcileRunningState(forceImmediate = true)
+    }
+
+    fun onMainTaskRemoved() {
+        if (visibility.removed) return
+        visibility.removeTask()
+        uiPlaybackFallback = null
+        dismissCurrentIsland()
+        reconcileRunningState(forceImmediate = false)
+        AppJournal.activity("ISLAND_STATE", "task_removed lyric_card=cancelled")
     }
 
     internal fun updateResolvedLyrics(songKey: String, resolved: ResolvedLyrics) {
@@ -298,7 +378,7 @@ class HyperIslandLyricsController(
     fun notifyTranslationSourceChanged() {
         val resolved = currentResolvedLyrics ?: return
         currentLyrics = resolved.select(playbackPrefs.translationSource)
-        if (store.state.value.enabled) {
+        if (hasOutput) {
             mainHandler.post { refreshIslandNotification(forceImmediate = true) }
         }
     }
@@ -313,7 +393,7 @@ class HyperIslandLyricsController(
         }
     }
 
-    fun dismissCurrentIsland() {
+    @Synchronized fun dismissCurrentIsland() {
         manualTestActive = false
         testExpiryJob?.cancel()
         testExpiryJob = null
@@ -322,8 +402,11 @@ class HyperIslandLyricsController(
         lastSignature = null
         lastPostedSongKey = null
         mutableIslandPosted.value = false
+        deliveryVersion++
+        checkJob?.cancel()
+        if(!visibility.cancelOnce())return
         val nm = app.getSystemService(NotificationManager::class.java) ?: return
-        runCatching { nm.cancel(LEGACY_NOTIFICATION_TAG, NOTIFICATION_ID) }
+        if(visibility.cleanLegacyOnce())runCatching { nm.cancel(LEGACY_NOTIFICATION_TAG, NOTIFICATION_ID) }
         runCatching { nm.cancel(NOTIFICATION_ID) }
     }
 
@@ -333,13 +416,16 @@ class HyperIslandLyricsController(
      * Shizuku XMSF bypass.
      */
     suspend fun sendTestIsland(): HyperIslandPostResult {
+        val ticket = visibility.generation
         val config = store.state.value
         val provider = config.effectiveProvider
         if (provider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED) return HyperIslandPostResult.FAILED
-        if (!hasNotificationPermission()) return HyperIslandPostResult.NO_NOTIFICATION_PERMISSION
+        refreshPermission(true)
+        if (!notificationsAllowed) return testResult(provider,HyperIslandPostResult.NO_NOTIFICATION_PERMISSION)
         val nm = app.getSystemService(NotificationManager::class.java)
             ?: return HyperIslandPostResult.FAILED
-        if (!ensureNotificationChannel(nm)) return HyperIslandPostResult.CHANNEL_DISABLED
+        if (!ensureNotificationChannel(nm))return testResult(provider,HyperIslandPostResult.CHANNEL_DISABLED)
+        manualDismissedKey=null
 
         val playback = currentPlaybackSnapshot()
         val song = playback?.song
@@ -405,7 +491,7 @@ class HyperIslandLyricsController(
             ?.takeIf { provider == HyperIslandLyricsProvider.AURA_PLAYER }
         val useBypass = bypassDuration != null && HyperIslandXmsfBypass.isBypassCapable(app)
         val post = {
-            postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, preview = true)
+            postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, ticket, preview = true)
         }
         val posted = when {
             provider == HyperIslandLyricsProvider.LIVE_UPDATE -> post()
@@ -414,6 +500,7 @@ class HyperIslandLyricsController(
             }
             else -> withContext(Dispatchers.IO) { post() }
         }
+        if (!visibility.accepts(ticket)) return HyperIslandPostResult.NOT_CONFIRMED
         if (posted) {
             manualTestActive = true
             if (provider == HyperIslandLyricsProvider.LIVE_UPDATE) {
@@ -421,39 +508,68 @@ class HyperIslandLyricsController(
                 testExpiryJob?.cancel()
                 testExpiryJob = scope.launch {
                     delay(LIVE_UPDATE_TEST_DURATION_MS)
-                    if (manualTestActive) dismissCurrentIsland()
+                    if (manualTestActive) {
+                        manualTestActive=false
+                        lastSignature=null
+                        if(store.state.value.enabled)reconcileRunningState(forceImmediate=true) else dismissCurrentIsland()
+                    }
                 }
             }
         }
         val result = when {
             !posted -> HyperIslandPostResult.FAILED
+            provider == HyperIslandLyricsProvider.LIVE_UPDATE -> verifyDelivery(nm,deliveryVersion,true)
             useBypass -> HyperIslandPostResult.POSTED_WITH_BYPASS
             else -> HyperIslandPostResult.POSTED
         }
-        runCatching { AppJournal.activity("ISLAND_TEST", "provider=${provider.name} result=${result.name}") }
+        return testResult(provider,result)
+    }
+
+    private fun testResult(provider:HyperIslandLyricsProvider,result:HyperIslandPostResult):HyperIslandPostResult {
+        AppJournal.activity("ISLAND_TEST", "provider=${provider.name} result=${result.name} notif=$notificationsAllowed promotion=$promoteAllowed channel=$channelAllowed")
+        return result
+    }
+
+    // notify() returning normally is not evidence of a promoted or even retained card.
+    // Query only this application's active notification, on demand and on mode transitions.
+    private suspend fun verifyDelivery(nm:NotificationManager,version:Long,preview:Boolean):HyperIslandPostResult {
+        var result=HyperIslandPostResult.NOT_CONFIRMED
+        for(wait in listOf(350L,850L)) {
+            delay(wait)
+            if(deliveryVersion!=version)return HyperIslandPostResult.NOT_CONFIRMED
+            val flags=withContext(Dispatchers.IO) { runCatching {
+                nm.activeNotifications.firstOrNull { it.tag==null && it.id==NOTIFICATION_ID }?.notification?.flags
+            }.getOrNull() }
+            if(deliveryVersion!=version)return HyperIslandPostResult.NOT_CONFIRMED
+            if(flags!=null) {
+                result=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.BAKLAVA &&
+                    flags and Notification.FLAG_PROMOTED_ONGOING!=0)HyperIslandPostResult.LIVE_ACTIVE
+                    else HyperIslandPostResult.NOTIFICATION_ACTIVE
+                break
+            }
+        }
+        mutableIslandPosted.value=result!=HyperIslandPostResult.NOT_CONFIRMED
+        AppJournal.activity("ISLAND_DELIVERY","preview=$preview result=${result.name} requested=$promoteAllowed")
         return result
     }
 
     private fun reconcileRunningState(forceImmediate: Boolean) {
         val config = store.state.value
-        val needsAuraNotification = config.effectiveProvider != HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED
-        val liveUpdateUnavailable = config.effectiveProvider == HyperIslandLyricsProvider.LIVE_UPDATE &&
-            !btm.m.auraplayer.ui.canPostPromotedNotifications(app)
-        val stateKey = "${config.enabled}|${config.effectiveProvider.name}|${hasNotificationPermission()}|${!liveUpdateUnavailable}"
+        val wantsNotice = !visibility.removed && config.wantsNotification()
+        if (wantsNotice) refreshPermission()
+        val sendLyrics = config.lyriconOutput() != null && lyriconConnected
+        val mode=IslandDelivery.choose(wantsNotice,notificationsAllowed,channelAllowed,promoteAllowed,true)
+        val stateKey = "${config.enabled}|${config.effectiveProvider.name}|$mode"
         if (stateKey != lastIslandStateLog) {
             lastIslandStateLog = stateKey
-            runCatching {
-                AppJournal.activity("ISLAND_STATE", "controller | enabled=${config.enabled} provider=${config.effectiveProvider.name}" +
-                    " notif=${hasNotificationPermission()} liveUpdateUnavailable=$liveUpdateUnavailable " +
-                    btm.m.auraplayer.ui.promotedPermissionDiagnostics(app))
-            }
+            AppJournal.activity("ISLAND_STATE", "controller enabled=${config.enabled} provider=${config.effectiveProvider.name} mode=$mode " +
+                (if (wantsNotice) btm.m.auraplayer.ui.promotedPermissionDiagnostics(app) else ""))
         }
-        if (!config.enabled || (needsAuraNotification && !hasNotificationPermission()) || liveUpdateUnavailable) {
+        if (!sendLyrics && !(wantsNotice && notificationsAllowed && channelAllowed)) {
             stopTickLoop()
             unregisterReceivers()
-            if (!manualTestActive || !hasNotificationPermission()) {
-                dismissCurrentIsland()
-            }
+            if (!manualTestActive) ensureLyricsLoaded(null)
+            if (!manualTestActive || !notificationsAllowed || !channelAllowed) dismissCurrentIsland()
             return
         }
 
@@ -463,8 +579,8 @@ class HyperIslandLyricsController(
     }
 
     private fun ensureTickLoopIfNeeded() {
-        val config = store.state.value
-        val shouldPoll = config.enabled && screenInteractive
+        val shouldPoll = hasOutput && screenInteractive &&
+            (!visibility.removed && store.state.value.wantsNotification() || PlaybackService.activeInstance?.currentFloatingLyricsPlayback()?.isPlaying == true)
         if (!shouldPoll) {
             stopTickLoop()
             return
@@ -475,8 +591,9 @@ class HyperIslandLyricsController(
                 refreshIslandNotification(forceImmediate = false)
                 val playback = currentPlaybackSnapshot()
                 val isPlaying = playback?.isPlaying == true
+                if (!isPlaying && (visibility.removed || !store.state.value.wantsNotification())) break
                 val delayMs = when {
-                    !store.state.value.enabled || !screenInteractive -> 800L
+                    !hasOutput || !screenInteractive -> 800L
                     isPlaying -> 250L
                     else -> 600L
                 }
@@ -509,36 +626,38 @@ class HyperIslandLyricsController(
     private fun refreshIslandNotification(forceImmediate: Boolean) {
         val config = store.state.value
         val provider = config.effectiveProvider
-        if (!config.enabled) {
+        val output = config.lyriconOutput(provider)?.takeIf { lyriconConnected }
+        val wantsNotice = !visibility.removed && config.wantsNotification(provider)
+        if (!wantsNotice && output == null) {
             if (!manualTestActive) dismissCurrentIsland()
             return
         }
-        // Non-HyperOS Live Updates are a promoted-ongoing notification. Without the system
-        // Live Updates permission the notification would appear as an extra card next to the
-        // system media notification, so suppress the regular fallback during normal playback.
-        if (provider == HyperIslandLyricsProvider.LIVE_UPDATE &&
-            !btm.m.auraplayer.ui.canPostPromotedNotifications(app) && !manualTestActive) {
-            dismissCurrentIsland()
-            return
-        }
-
-        val playback = currentPlaybackSnapshot()
+        // One lyric resolution for both sinks. Never publish a stale UI snapshot to another app.
+        val servicePlayback = PlaybackService.activeInstance?.currentFloatingLyricsPlayback()
+        val playback = servicePlayback ?: uiPlaybackFallback.takeIf { wantsNotice && mainActivityForeground }
         val song = playback?.song
         ensureLyricsLoaded(song)
-        if (provider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED) {
-            dismissCurrentIsland()
-            app.lyriconProviderController.updatePlayback(
-                song = song,
-                lyrics = currentLyrics,
-                positionMs = playback?.let(::interpolatedPositionMs) ?: 0L,
-                isPlaying = playback?.isPlaying == true,
-                translationEnabled = config.showTranslation,
-            )
+        if (output != null) {
+            app.lyriconProviderController.updatePlayback(LyriconFrame(
+                song = servicePlayback?.song, lyrics = if (servicePlayback == null) emptyList() else currentLyrics,
+                positionMs = servicePlayback?.positionMs ?: 0L, durationMs = servicePlayback?.durationMs ?: 0L,
+                playing = servicePlayback?.isPlaying == true, speed = servicePlayback?.playbackSpeed ?: 1f,
+                at = servicePlayback?.capturedElapsedMs ?: SystemClock.elapsedRealtime(), options = output,
+            ))
+        }
+        if (manualTestActive && provider == HyperIslandLyricsProvider.LIVE_UPDATE) return
+        if (!wantsNotice) {
+            if (mutableIslandPosted.value || lastSignature != null || postJob?.isActive == true) dismissCurrentIsland()
             return
         }
-        if (!hasNotificationPermission()) {
+        refreshPermission()
+        if (!notificationsAllowed || !channelAllowed) {
             dismissCurrentIsland()
             return
+        }
+        if(manualDismissedKey!=null) {
+            if(song?.key==manualDismissedKey)return
+            manualDismissedKey=null
         }
         ensureCoverLoaded(song?.artwork)
 
@@ -614,10 +733,13 @@ class HyperIslandLyricsController(
             coverKey = coverKey,
             isPlaying = isPlaying,
             config = config,
+            promote = promoteAllowed && isPlaying,
         )
 
         val prev = lastSignature
-        if (!forceImmediate && prev == nextSignature) return
+        if(prev==nextSignature && lastPostedSongKey==song.key &&
+            nowElapsed-lastPostElapsedMs < LYRIC_NOTICE_TIMEOUT_MS/2)return
+        if(lastPostFailure>=0 && nowElapsed-lastPostFailure<4000L)return
 
         val onlyProgressChanged = prev != null &&
             prev.copy(progressBucket = nextSignature.progressBucket) == nextSignature
@@ -654,17 +776,26 @@ class HyperIslandLyricsController(
         lastSignature = nextSignature
         lastPostedSongKey = song.key
         lastPostElapsedMs = nowElapsed
+        val ticket = visibility.generation
 
         if (shouldBypass) {
             postJob?.cancel()
             postJob = scope.launch(Dispatchers.IO) {
                 HyperIslandXmsfBypass.executeWithBypassWindow(app, bypassDuration) {
-                    postIslandNotificationSync(nm, config, input, coverIcon, isPlaying)
+                    postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, ticket)
                 }
             }
         } else {
-            val posted = postIslandNotificationSync(nm, config, input, coverIcon, isPlaying)
-            if (posted && provider == HyperIslandLyricsProvider.LIVE_UPDATE) {
+            val posted = postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, ticket)
+            if(!posted) {
+                lastSignature=null
+                lastPostFailure=nowElapsed
+            } else if (provider == HyperIslandLyricsProvider.LIVE_UPDATE) {
+                if(prev==null || prev.promote!=nextSignature.promote) {
+                    checkJob?.cancel()
+                    val version=++deliveryVersion
+                    checkJob=scope.launch { verifyDelivery(nm,version,false) }
+                }
                 manualTestActive = false
                 testExpiryJob?.cancel()
                 testExpiryJob = null
@@ -672,14 +803,16 @@ class HyperIslandLyricsController(
         }
     }
 
-    private fun postIslandNotificationSync(
+    @Synchronized private fun postIslandNotificationSync(
         nm: NotificationManager,
         config: HyperIslandLyricsConfig,
         input: HyperIslandLyricsRenderInput,
         coverIcon: Icon?,
         isPlaying: Boolean,
+        ticket: Long,
         preview: Boolean = false,
     ): Boolean = runCatching {
+        if (!visibility.accepts(ticket)) return false
         val provider = config.effectiveProvider
         val currentConfig = store.state.value
         if (currentConfig.effectiveProvider != provider || (!preview && !currentConfig.enabled)) return false
@@ -699,6 +832,7 @@ class HyperIslandLyricsController(
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
+            .setTimeoutAfter(if (preview) LIVE_UPDATE_TEST_DURATION_MS else LYRIC_NOTICE_TIMEOUT_MS)
             .setAutoCancel(false)
             .setCategory(Notification.CATEGORY_STATUS)
         if (provider == HyperIslandLyricsProvider.LIVE_UPDATE) {
@@ -707,14 +841,16 @@ class HyperIslandLyricsController(
                 Notification.BigTextStyle().setBigContentTitle(input.shortTrackTitle).bigText(expandedText),
             )
             if (coverIcon != null) builder.setLargeIcon(coverIcon)
-            if (preview) {
-                builder.setTimeoutAfter(LIVE_UPDATE_TEST_DURATION_MS)
-            } else {
+            if (!preview) {
                 builder.addAction(playPauseAction(input, isPlaying))
                 builder.addAction(nextTrackAction(input))
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && (isPlaying || preview)) {
-                builder.setRequestPromotedOngoing(true)
+            val mode=IslandDelivery.choose(config.enabled,notificationsAllowed,channelAllowed,promoteAllowed,isPlaying,preview)
+            if(mode==IslandDelivery.OFF || mode==IslandDelivery.CHANNEL_BLOCKED)return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && mode==IslandDelivery.LIVE_REQUEST) {
+                if (Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
+                    builder.setRequestPromotedOngoing(true)
+                }
                 builder.setShortCriticalText(liveUpdateChipText(input.summaryText))
             }
         } else {
@@ -725,8 +861,15 @@ class HyperIslandLyricsController(
             }
         }
         nm.notify(NOTIFICATION_ID, builder.build())
+        visibility.posted()
+        if(preview) {
+            checkJob?.cancel()
+            deliveryVersion++
+        }
         mutableIslandPosted.value = true
         true
+    }.onFailure {
+        AppJournal.activity("ISLAND_ERROR","cause=${it.javaClass.simpleName} preview=$preview")
     }.getOrDefault(false)
 
     private fun buildHyperOsExtras(
@@ -802,7 +945,10 @@ class HyperIslandLyricsController(
     }
 
     private fun ensureNotificationChannel(nm: NotificationManager): Boolean {
-        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
+        if(!legacyChannelCleaned) {
+            legacyChannelCleaned=true
+            runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
+        }
         val existing = nm.getNotificationChannel(CHANNEL_ID)
         val title = islandLyricsTitle()
         if (existing == null) {
@@ -825,7 +971,8 @@ class HyperIslandLyricsController(
             nm.createNotificationChannel(existing)
         }
         val channel = existing ?: nm.getNotificationChannel(CHANNEL_ID) ?: return false
-        return channel.importance != NotificationManager.IMPORTANCE_NONE
+        channelAllowed=channel.importance != NotificationManager.IMPORTANCE_NONE
+        return channelAllowed
     }
 
     private fun isIslandCurrentlyActive(nm: NotificationManager): Boolean = runCatching {
@@ -906,7 +1053,7 @@ class HyperIslandLyricsController(
                     if (currentLyricSongKey != song.key) return@collect
                     currentResolvedLyrics = resolved
                     currentLyrics = resolved.select(playbackPrefs.translationSource)
-                    if (store.state.value.enabled) {
+                    if (hasOutput) {
                         refreshIslandNotification(forceImmediate = true)
                     }
                 }
@@ -920,21 +1067,48 @@ class HyperIslandLyricsController(
 
     private fun ensureCoverLoaded(artworkUri: String?) {
         if (artworkUri.isNullOrBlank()) {
+            coverLoadJob?.cancel()
+            coverLoadJob = null
             coverArtworkKey = null
+            coverLoadingKey = null
+            coverFailedKey = null
+            coverFailedAt = 0L
             coverIconCache = null
             coverAccentArgb = null
             return
         }
-        if (artworkUri == coverArtworkKey) return
+        if (artworkUri == coverArtworkKey && coverIconCache != null) return
+        if (artworkUri == coverLoadingKey) return
+        val now = SystemClock.elapsedRealtime()
+        if (artworkUri == coverFailedKey && now - coverFailedAt in 0 until COVER_RETRY_DELAY_MS) return
+        val changed = artworkUri != coverArtworkKey
         coverArtworkKey = artworkUri
-        coverIconCache = null
-        coverAccentArgb = null
+        if (changed) {
+            coverIconCache = null
+            coverAccentArgb = null
+        }
+        coverLoadingKey = artworkUri
         coverLoadJob?.cancel()
         coverLoadJob = scope.launch {
             val loaded = loadCoverIconBlocking(artworkUri)
-            if (coverArtworkKey == artworkUri) {
-                coverIconCache = loaded?.first
-                coverAccentArgb = loaded?.second
+            if (coverLoadingKey == artworkUri) coverLoadingKey = null
+            if (coverArtworkKey != artworkUri) return@launch
+            if (loaded != null) {
+                coverIconCache = loaded.first
+                coverAccentArgb = loaded.second
+                coverFailedKey = null
+                coverFailedAt = 0L
+                if (store.state.value.enabled) {
+                    refreshIslandNotification(forceImmediate = true)
+                }
+            } else {
+                // Coil/upstream covers can fail transiently (DNS, TLS, image CDN).
+                // Remember the failure for a short backoff so later refreshes retry instead
+                // of treating the failed key as permanently loaded and hiding the cover.
+                coverIconCache = null
+                coverAccentArgb = null
+                coverFailedKey = artworkUri
+                coverFailedAt = SystemClock.elapsedRealtime()
                 if (store.state.value.enabled) {
                     refreshIslandNotification(forceImmediate = true)
                 }
@@ -944,24 +1118,29 @@ class HyperIslandLyricsController(
 
     private suspend fun loadCoverIconBlocking(artworkUri: String): Pair<Icon, Int>? =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val loader = SingletonImageLoader.get(app)
-                val request = ImageRequest.Builder(app)
-                    .data(artworkUri)
-                    .size(COVER_ICON_SIZE_PX, COVER_ICON_SIZE_PX)
-                    .allowHardware(false)
-                    .build()
-                val result = loader.execute(request) as? SuccessResult ?: return@runCatching null
-                val rawBitmap = result.image.toBitmap()
-                val rounded = createRoundedSquareBitmap(rawBitmap, COVER_ICON_SIZE_PX)
-                val accentSeed = OklabThemeEngine.extractOklabSeed(rawBitmap, themePrimaryArgb)
-                val hsv = FloatArray(3)
-                Color.colorToHSV(accentSeed, hsv)
-                hsv[1] = hsv[1].coerceIn(0.38f, 0.86f)
-                hsv[2] = hsv[2].coerceAtLeast(0.84f)
-                val accent = Color.HSVToColor(0xFF, hsv)
-                Icon.createWithBitmap(rounded.asShared()) to accent
-            }.getOrNull()
+            val loader = SingletonImageLoader.get(app)
+            repeat(2) { attempt ->
+                val loaded = runCatching {
+                    val request = ImageRequest.Builder(app)
+                        .data(artworkUri)
+                        .size(COVER_ICON_SIZE_PX, COVER_ICON_SIZE_PX)
+                        .allowHardware(false)
+                        .build()
+                    val result = loader.execute(request) as? SuccessResult ?: return@runCatching null
+                    val rawBitmap = result.image.toBitmap()
+                    val rounded = createRoundedSquareBitmap(rawBitmap, COVER_ICON_SIZE_PX)
+                    val accentSeed = OklabThemeEngine.extractOklabSeed(rawBitmap, themePrimaryArgb)
+                    val hsv = FloatArray(3)
+                    Color.colorToHSV(accentSeed, hsv)
+                    hsv[1] = hsv[1].coerceIn(0.38f, 0.86f)
+                    hsv[2] = hsv[2].coerceAtLeast(0.84f)
+                    val accent = Color.HSVToColor(0xFF, hsv)
+                    Icon.createWithBitmap(rounded.asShared()) to accent
+                }.getOrNull()
+                if (loaded != null) return@withContext loaded
+                if (attempt == 0) delay(180L)
+            }
+            null
         }
 
     private fun getOrCreateAppIcon(): Icon {

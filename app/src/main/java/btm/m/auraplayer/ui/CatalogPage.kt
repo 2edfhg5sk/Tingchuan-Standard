@@ -48,7 +48,7 @@ internal fun CatalogPage(model: AuraViewModel, id: String, padding: PaddingValue
         catch (_: Exception) { failed = true }
         finally { busy = false }
     }
-    val kugouLiked = if (id == KG) model.kugouLikedSongs else emptyList()
+    val kugouLiked = if (id == KG) model.kugouLikedSongs else if (id == KG_APP) model.kugouAppLikedSongs else emptyList()
     val qqLiked = if (id == PROVIDER_QQ) model.qqLikedSongs else emptyList()
     val qqMuted = if (id == PROVIDER_QQ) model.qqMutedLikes else emptySet()
     val songs = remember(hits, saved, model.history.revision, enabled, kugouLiked, qqLiked, qqMuted) {
@@ -56,6 +56,7 @@ internal fun CatalogPage(model: AuraViewModel, id: String, padding: PaddingValue
             val local = model.savedWorkshopSongs(model.history.favorites()).filter { it.provider == id }
             when (id) {
                 KG -> (local + model.effectiveKugouLiked()).distinctBy { it.key }
+                KG_APP -> (local + model.effectiveKugouAppLiked()).distinctBy { it.key }
                 PROVIDER_QQ -> (local + model.effectiveQqLiked()).distinctBy { it.key }
                 else -> local
             }

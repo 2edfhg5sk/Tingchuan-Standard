@@ -86,7 +86,7 @@ internal suspend fun extraDiscovery(model:AuraViewModel,id:String,round:Int):Lis
     val target = if (bodian) HomeSectionTarget.BODIAN else HomeSectionTarget.KUWO
     val layout = settings.homeLayout(target)
     val visible = layout.order.filterNot { it in layout.hidden }
-    val banner=settings.displayBanner(if(bodian) HomeBannerTarget.NETEASE else HomeBannerTarget.QQ)
+    val banner=settings.displayBanner(HomeBannerTarget.fromPage(id))
     val bg = banner.styleConfig(banner.style).backgroundStyle
     val theme = if (immersiveTop > 0.dp && bg != HomeBackgroundStyle.DEFAULT) rememberHomeBannerTheme(banner.imagePath) else null
     @Composable fun Tile(card: CloudSpotlightCard) {
@@ -96,8 +96,10 @@ internal suspend fun extraDiscovery(model:AuraViewModel,id:String,round:Int):Lis
     val inset=if(immersiveTop>0.dp) margin else 0.dp
     val pull=rememberImmersiveHomePullState(enabled=immersiveTop>0.dp)
     val recent=platformSongs(model,id,true)
-    val singles=rememberCloudSingles(model,limit=72) { refresh,_ -> loadSection { extraDiscovery(model,id,refresh) } }
     val owner = account.profile?.id
+    val singles=key(id,owner,account.loginEpoch,AccountWire.today()) {
+        rememberCloudSingles(model,limit=72) { refresh,_ -> loadSection { extraDiscovery(model,id,refresh) } }
+    }
     val links = remember(id, owner, account.revision, account.linkRevision) {
         slots.associateWith { account.linkedPlaylist(it) }
     }
@@ -194,7 +196,7 @@ internal suspend fun extraDiscovery(model:AuraViewModel,id:String,round:Int):Lis
                                 if (kwDaily.isNotEmpty()) run {
                                     add(CloudSpotlightCard("kw-daily","酷我","每日推荐",
                                         kwDaily.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
-                                        { model.openPlatformSongs(KW, "每日推荐", kwDaily) }, { model.playInOrder(kwDaily, 0) }))
+                                        { model.openPlatformSongs(KW, "每日推荐", kwDaily) }, { model.playInOrder(kwDaily) }))
                                 }
                                 groups.forEach { group ->
                                     val songs = details[group] ?: return@forEach
@@ -203,7 +205,7 @@ internal suspend fun extraDiscovery(model:AuraViewModel,id:String,round:Int):Lis
                                         add(CloudSpotlightCard("personal:${group.index}", if (feed == null) "波点" else "波点 · 续播", group.title,
                                             songs.firstOrNull { it.artwork.isNotBlank() }?.artwork ?: group.cover,
                                             { if (feed != null) model.openFeed(feed) else model.openPlatformSongs(id, group.title, songs) },
-                                            { if (feed != null) model.playFeed(feed) else model.playInOrder(songs, 0) }))
+                                            { if (feed != null) model.playFeed(feed) else model.playInOrder(songs) }))
                                     }
                                 }
                                 themes.filter { it.slot in rolling }.distinctBy { it.slot }.forEach { group ->
@@ -231,7 +233,7 @@ internal suspend fun extraDiscovery(model:AuraViewModel,id:String,round:Int):Lis
                                 if(batch.isNotEmpty() && owner == null) run {
                                     val heading = "曲库精选"
                                     add(CloudSpotlightCard("selection","榜单选曲",heading,batch.first().artwork,
-                                        {model.openPlatformSongs(id,heading,batch)},{model.playInOrder(batch,0)}))
+                                        {model.openPlatformSongs(id,heading,batch)},{model.playInOrder(batch)}))
                                 }
                                 charts.take(4).forEach { row ->
                                     add(CloudSpotlightCard("rank:"+row.id,label,row.title.removePrefix("酷我").replace("短视频热歌榜","短视频榜").let { if(it.length>4) it.replace("热歌榜","榜") else it },row.cover,
@@ -272,13 +274,13 @@ internal suspend fun extraDiscovery(model:AuraViewModel,id:String,round:Int):Lis
                     }
                 }
                 "local-edition" -> {
-                    if (settings.localTaste && !fetching && !singles.loading) item("local-edition") {
+                    if (settings.localTaste && (batch.isNotEmpty() || !fetching && !singles.loading)) item("local-edition") {
                         val shown = batch + kwDaily + stream?.songs.orEmpty() + details.filterKeys { it.daily }.values.flatten() + rolling.values.flatMap { it.songs }
                         LocalEditionSection(model, listOf(id), shown, inset, reserve = singles.reserve, recent = recent)
                     }
                 }
                 "singles" -> {
-                    item("singles") { CloudSinglesSection(model, singles, horizontalPadding = inset, accentOverride = theme?.takeIf { it.isCustom }?.accent, personalize = false, sectionTitle = "曲库精选") }
+                    item("singles") { CloudSinglesSection(model, singles, source = model.singlesSource(listOf(id), singles.refresh, reserve = singles.reserve), horizontalPadding = inset, accentOverride = theme?.takeIf { it.isCustom }?.accent, personalize = false, sectionTitle = "曲库精选") }
                 }
                 "channels" -> {
                     item("channels") {
@@ -442,23 +444,8 @@ internal fun RadioSection(model: AuraViewModel, content: CloudPlaylistContent, i
     }
     // 页面竖向滑到底部也自动续拉（无需手动点击）。
     if (pageState != null) AutoLoadOnPageEnd(pageState, content, content.hasMore && !content.loading && !content.failed, more)
-    // 播放/切到该栏歌曲时自动拉取下一批（同一首只触发一次；忽略首次组合/返回首页的静态值）。
-    var lastRadioPlay by remember(content) { mutableStateOf<String?>(null) }
-    val radioKeys = remember(songs) { songs.mapTo(HashSet()) { it.key } }
-    val triggeredRadioKeys = remember(content) { linkedSetOf<String>() }
-    LaunchedEffect(content, radioKeys) {
-        snapshotFlow { model.current?.key }.collect { currentKey ->
-            if (lastRadioPlay != currentKey) {
-                val previous = lastRadioPlay
-                lastRadioPlay = currentKey
-                if (currentKey == null || previous == null) return@collect
-                if (currentKey !in radioKeys) return@collect
-                if (!triggeredRadioKeys.add(currentKey)) return@collect
-                while (triggeredRadioKeys.size > 256) triggeredRadioKeys.remove(triggeredRadioKeys.first())
-                if (content.hasMore && !content.loading && !content.failed) more()
-            }
-        }
-    }
+    // playFeed owns the queue cursor. The view must not fetch on a song-key match:
+    // the same recording may also appear in other radio rows or in a static playlist.
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.padding(horizontal = inset)) {
             HomeSectionHeader(content.playlist.name, arrow = songs.isNotEmpty()) {

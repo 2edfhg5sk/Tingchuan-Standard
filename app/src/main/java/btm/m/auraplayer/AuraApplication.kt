@@ -18,6 +18,22 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import okio.Path.Companion.toOkioPath
 
 class AuraApplication : Application(), SingletonImageLoader.Factory {
+    internal lateinit var displayPower: DisplayPower
+        private set
+    private val resumedActivities = mutableSetOf<Activity>()
+    private val foreground = kotlinx.coroutines.flow.MutableStateFlow(false)
+    internal val visualChanges: kotlinx.coroutines.flow.StateFlow<Boolean> get() = foreground
+    internal val visualForeground: Boolean get() = foreground.value
+    internal val lowPower: Boolean get() = displayPower.reduced(settings.value.powerMode)
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun updateWaveformVisibility() {
+        val active = resumedActivities.isNotEmpty() && displayPower.interactive
+        if (::effects.isInitialized) effects.outputWaveform.visualsAllowed = active
+        foreground.value = active
+    }
+    internal val returnRoutes = ReturnRoutes()
+    internal val skipHistory = btm.m.auraplayer.data.SkipHistory()
     internal val concept by lazy { ConceptBridge(this) }
     internal val globalMaterial by lazy { btm.m.auraplayer.ui.GlobalMaterialStore(this) }
     internal val hdrCoverDatabase by lazy { HdrCoverDatabase(this) }
@@ -44,6 +60,7 @@ class AuraApplication : Application(), SingletonImageLoader.Factory {
     lateinit var cutoutRingController: btm.m.auraplayer.ui.CutoutRingOverlayController; private set
     lateinit var lyricLibrary: btm.m.auraplayer.lyrics.LyricLibraryStore; private set
     lateinit var lyricsRepository: btm.m.auraplayer.lyrics.LyricsRepository; private set
+    internal val surfaceSettings by lazy { btm.m.auraplayer.data.SurfaceSettings(this) }
     lateinit var floatingLyrics: FloatingLyricsSettings; private set
     lateinit var floatingLyricsController: btm.m.auraplayer.ui.FloatingLyricsOverlayController; private set
     lateinit var hyperIslandLyrics: HyperIslandLyricsSettings; private set
@@ -75,26 +92,35 @@ class AuraApplication : Application(), SingletonImageLoader.Factory {
                 AppJournal.activity("SCREEN_START", activity.javaClass.simpleName)
             }
             override fun onActivityResumed(activity: Activity) {
+                resumedActivities.add(activity)
+                displayPower.refresh()
                 AppJournal.activity("SCREEN_RESUME", activity.javaClass.simpleName)
             }
             override fun onActivityPaused(activity: Activity) {
+                resumedActivities.remove(activity)
+                updateWaveformVisibility()
                 AppJournal.activity("SCREEN_PAUSE", activity.javaClass.simpleName)
             }
             override fun onActivityStopped(activity: Activity) {
                 AppJournal.activity("SCREEN_STOP", activity.javaClass.simpleName)
             }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-            override fun onActivityDestroyed(activity: Activity) {}
+            override fun onActivityDestroyed(activity: Activity) {
+                if (resumedActivities.remove(activity)) updateWaveformVisibility()
+            }
         })
         AppLogManager.initAuthLog(this)
+        btm.m.auraplayer.playback.PlaybackPreferences.initializeQuality(this)
         settings = AuraSettings(this)
-        applyLauncherIconMode(settings.value.launcherIconMode, resources.configuration)
+        displayPower = DisplayPower(this, ::updateWaveformVisibility)
+        EntryGuard.startup(this)
         navigationMaterial = btm.m.auraplayer.ui.navigation.NavigationMaterialStore(this)
         nowPlaying = btm.m.auraplayer.playback.NowPlayingSettings(this)
         rearScreen = btm.m.auraplayer.rear.RearScreenSettings(this)
         llmTranslation = btm.m.auraplayer.lyrics.LlmTranslationSettings(this)
         rearPrivilege = btm.m.auraplayer.rear.RearScreenPrivilegeManager(this)
         effects = btm.m.auraplayer.audio.EffectsStore(this)
+        updateWaveformVisibility()
         effects.registerProcessUsbMonitor()
         auraSing = btm.m.auraplayer.sing.AuraSingEngine(this)
         auraMix = btm.m.auraplayer.auramix.AuraMixSettings(this)
@@ -126,6 +152,7 @@ class AuraApplication : Application(), SingletonImageLoader.Factory {
         cutoutRing = CutoutRingSettings(this)
         desktopWidget = DesktopWidgetSettings(this)
         workshop = WorkshopStore(this)
+        workshop.syncKugouAvailability()
         workshop.reapplyRuntimeOverlays()
         cutoutRingController = btm.m.auraplayer.ui.CutoutRingOverlayController(this, cutoutRing)
         lyricLibrary = btm.m.auraplayer.lyrics.LyricLibraryStore(this)
@@ -158,8 +185,8 @@ class AuraApplication : Application(), SingletonImageLoader.Factory {
     }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (settings.value.launcherIconMode == LauncherIconMode.SYSTEM) {
-            applyLauncherIconMode(LauncherIconMode.SYSTEM, newConfig)
+        if (!EntryGuard.hidden(this) && settings.value.launcherIconMode in listOf(LauncherIconMode.SYSTEM, LauncherIconMode.APP)) {
+            applyLauncherIconMode(settings.value.launcherIconMode, newConfig)
         }
         cutoutRingController.onConfigurationChanged()
         floatingLyricsController.onConfigurationChanged()
@@ -168,22 +195,27 @@ class AuraApplication : Application(), SingletonImageLoader.Factory {
         }
     }
 
-    internal fun setLauncherIconMode(mode: LauncherIconMode): Boolean {
-        if (!applyLauncherIconMode(mode, resources.configuration)) return false
-        settings.update { it.copy(launcherIconMode = mode) }
+    internal fun syncEntry(hide: Boolean) = applyLauncherIconMode(settings.value.launcherIconMode, resources.configuration, hide = hide)
+
+    internal fun setLauncherIconMode(mode: LauncherIconMode, style: IconStyle): Boolean {
+        if (EntryGuard.hidden(this) || !applyLauncherIconMode(mode, resources.configuration, style)) return false
+        settings.update {
+            if (it.linkedIcon == style) it.copy(launcherIconMode = mode)
+            else it.copy(launcherIconMode = mode, iconStyle = style,
+                introMatchIcon = it.introMatchIcon && it.linkedIcon == null)
+        }
         return true
     }
 
-    private fun applyLauncherIconMode(mode: LauncherIconMode, configuration: Configuration): Boolean {
+    private fun applyLauncherIconMode(mode: LauncherIconMode, configuration: Configuration, style: IconStyle = settings.value.visibleIcon, hide: Boolean = false): Boolean {
         val systemDark = configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        val useDarkIcon = mode.usesDarkIcon(systemDark)
+        val useDarkIcon = mode.usesDarkIcon(systemDark, settings.value.theme)
         val enabled = PackageManager.COMPONENT_ENABLED_STATE_ENABLED
         val disabled = PackageManager.COMPONENT_ENABLED_STATE_DISABLED
         // Give the launcher the same fixed icon for both manual and system-driven selection.
-        val aliases = listOf(
-            "LauncherLight" to if (useDarkIcon) disabled else enabled,
-            "LauncherDark" to if (useDarkIcon) enabled else disabled,
-        )
+        val selected = style.alias(useDarkIcon)
+        val aliases = IconStyle.entries.flatMap { listOf(it.alias(false), it.alias(true)) }
+            .map { it to if (!hide && it == selected) enabled else disabled }
         return runCatching {
             val pm = packageManager
             val changes = aliases.mapNotNull { (alias, state) ->
@@ -192,6 +224,14 @@ class AuraApplication : Application(), SingletonImageLoader.Factory {
                 else PackageManager.ComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
             }
             if (changes.isNotEmpty()) pm.setComponentEnabledSettings(changes)
+            val actual=pm.queryIntentActivities(android.content.Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_LAUNCHER).setPackage(packageName),
+                PackageManager.ResolveInfoFlags.of(0L)).map { it.activityInfo.name.substringAfterLast('.') }
+            val applied=if(hide) actual.isEmpty() else LauncherEntryPolicy.applied(selected,actual)
+            if(changes.isNotEmpty() || !applied) AppJournal.activity("SHORTCUT",
+                "phase=alias_change hiding=${hide} enabled=${actual.size} verified=${applied}")
+            check(applied)
+            if(!hide && changes.isNotEmpty()) PersonalIcons.rebindShortcut(this)
         }.onFailure { Log.w("AuraLauncherIcon", "Could not apply launcher icon mode $mode", it) }.isSuccess
     }
 

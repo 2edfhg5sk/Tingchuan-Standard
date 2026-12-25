@@ -15,7 +15,7 @@ class HomeMotionTest {
 
     @Test fun preserveReadability() {
         assertEquals(.10f,HomeMotion.opacity(-1),.001f)
-        assertEquals(.55f,HomeMotion.opacity(100),.001f)
+        assertEquals(1f,HomeMotion.opacity(100),.001f)
         assertFalse(Appearance().motionEnabled)
         assertEquals(.30f,HomeMotion.opacity(Appearance().motionStrength),.001f)
     }

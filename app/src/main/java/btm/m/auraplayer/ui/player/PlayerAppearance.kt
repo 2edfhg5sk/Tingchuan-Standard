@@ -36,6 +36,7 @@ import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
+import coil3.request.crossfade
 import coil3.size.Precision
 import coil3.toBitmap
 import com.materialkolor.palettes.CorePalettes
@@ -115,6 +116,9 @@ internal fun PlayerThemeBackground(
     oklabPaletteIndex: Int = 0,
     seed: Int? = null,
     weatherScene: WeatherScene? = null,
+    playing: Boolean = true,
+    showListeningScene: Boolean = false,
+    runListeningScene: Boolean = animate && playing,
 ) {
     val advancedMaterial = btm.m.auraplayer.ui.LocalAdvancedMaterialEnabled.current
     // Keep decoded pixels outside the theme Crossfade and outside Coil's loading state. A new
@@ -191,19 +195,22 @@ internal fun PlayerThemeBackground(
     val usesFlowingArt = advancedMaterial && (config.theme == PlayerTheme.AURORA_BLUR ||
         (config.theme == PlayerTheme.MATERIAL && config.materialBackground == MaterialPlayerBackground.AURORA_BLUR))
     val usesMaterialWash = advancedMaterial && config.theme == PlayerTheme.MATERIAL && config.materialBackground == MaterialPlayerBackground.MATERIAL
-    val lyricOverlayBlend = if (!advancedMaterial || config.lyricTheme == LyricTheme.BLUR) {
+    val lyricOverlayBlend = if (config.lyricTheme == LyricTheme.BLUR) {
         0f
     } else {
         (compactProgress * (1f - queueBlend)).coerceIn(0f, 1f)
     }
     var phase by remember { mutableFloatStateOf(0f) }
     val preset = if (config.weatherSettings.enabled) PlayerWeather.NONE else config.weather
-    LaunchedEffect(visible, animate, usesFlowingArt, usesMaterialWash, preset) {
+    val motionEnabled = !btm.m.auraplayer.ui.LocalLowPower.current && android.animation.ValueAnimator.areAnimatorsEnabled()
+    val illustratedEffect = preset != PlayerWeather.NONE && preset != PlayerWeather.SNOW && preset != PlayerWeather.RAIN
+    val particleTime by rememberTurn(illustratedEffect && visible && animate && playing, 120f)
+    LaunchedEffect(visible, animate, usesFlowingArt, usesMaterialWash, preset, motionEnabled) {
         if (!visible) {
             phase = 0f
             return@LaunchedEffect
         }
-        if (!animate || (!usesFlowingArt && !usesMaterialWash && preset == PlayerWeather.NONE)) return@LaunchedEffect
+        if (!animate || !motionEnabled || (!usesFlowingArt && !usesMaterialWash && (preset == PlayerWeather.NONE || illustratedEffect))) return@LaunchedEffect
         var last = withFrameNanos { it }
         while (true) {
             val now = withFrameNanos { it }
@@ -273,7 +280,7 @@ internal fun PlayerThemeBackground(
                     PlayerAmbientBackground(
                         palette = palette,
                         modifier = Modifier.fillMaxSize(),
-                        animate = animate,
+                        animate = animate && motionEnabled,
                         visible = visible,
                         isDark = isDark,
                         oklabAmbient = oklabAmbient,
@@ -338,11 +345,16 @@ internal fun PlayerThemeBackground(
             }
         }
         }
+        if (visible && showListeningScene && compactProgress < 1f && queueBlend < 1f) {
+            // Compose scenery into the same recorded background as the glass, underneath the effects.
+            ListeningScene(config.listeningScene,config.sceneMotion,isDark,
+                (1f-compactProgress)*(1f-queueBlend),runListeningScene)
+        }
         if (visible && lyricOverlayBlend > 0.001f) {
             AnimatedPlayerLyricBackdrop(
                 config = config,
                 blend = lyricOverlayBlend,
-                animate = animate,
+                animate = animate && motionEnabled && (playing || !config.lyricTheme.followsPlayback),
                 palette = palette,
                 spatialTilt = if (config.spatialLyrics) spatialTilt else Offset.Zero,
                 modifier = Modifier.fillMaxSize(),
@@ -354,7 +366,7 @@ internal fun PlayerThemeBackground(
             CustomWeatherOverlay(scene)
             if (weatherScene == null) CustomWeatherOverlay(scene, foreground = true)
         } else if (preset != PlayerWeather.NONE) {
-            PlayerWeatherOverlay(preset, { phase }, isDark = isDark)
+            PlayerWeatherOverlay(preset, { if (illustratedEffect) particleTime * 120f else phase }, isDark = isDark)
         }
     }
 }
@@ -381,19 +393,41 @@ private fun AnimatedPlayerLyricBackdrop(
     modifier: Modifier,
 ) {
     var phase by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(animate, config.lyricTheme, blend > 0.005f) {
-        if (!animate || config.lyricTheme == LyricTheme.BLUR || blend <= 0.005f) return@LaunchedEffect
-        var last = withFrameNanos { it }
-        while (true) {
-            val now = withFrameNanos { it }
-            phase = (phase + ((now - last) / 1e9f).coerceAtMost(.05f)) % 600f
-            last = now
+    val advanced=btm.m.auraplayer.ui.LocalAdvancedMaterialEnabled.current
+    val running=animate && config.lyricTheme!=LyricTheme.BLUR && blend>0.001f
+    val theme=config.lyricTheme
+    LaunchedEffect(running,theme,advanced) {
+        LyricMotionLog.event("state theme=$theme active=$running shaderAllowed=$advanced")
+        if (!running) return@LaunchedEffect
+        var last=withFrameNanos { it }
+        var start=last
+        var frames=0
+        var longest=0L
+        try {
+            while(true){
+                val now=withFrameNanos { it }
+                val elapsed=now-last
+                val minFrame = if (theme.followsPlayback) 10_000_000L else if (advanced) 1L else 30_000_000L
+                if(elapsed<minFrame)continue
+                longest=maxOf(longest,elapsed)
+                phase=(phase+elapsed.coerceAtMost(100_000_000L)/1e9f)%600f
+                last=now
+                frames++
+                if(now-start>=10_000_000_000L || elapsed>750_000_000L){
+                    LyricMotionLog.event("frames theme=$theme count=$frames intervalMs="+(now-start)/1000000+" longestMs="+longest/1000000)
+                    start=now;frames=0;longest=0
+                }
+            }
+        }finally{
+            LyricMotionLog.event("stop theme=$theme frames=$frames longestMs="+longest/1000000)
         }
     }
+    val drawClock = remember { { phase } }
     PlayerLyricThemeBackdrop(
         theme = config.lyricTheme,
         blend = blend,
-        phase = phase,
+        phase = if (theme.followsPlayback) 0f else phase,
+        drawClock = if (theme.followsPlayback) drawClock else null,
         palette = palette,
         spatialTilt = spatialTilt,
         tokyoSceneTime = config.tokyoSceneTime,
@@ -492,8 +526,27 @@ private fun PlayerWeatherOverlay(
 ) {
     val particles = remember { Random(317).let { r -> List(64) { WeatherParticle(r.nextFloat(), r.nextFloat(), .08f + r.nextFloat() * .14f, .5f + r.nextFloat()) } } }
     val particleTint = if (isDark) Color.White else Color(0xFF3E4A5C)
+    val details = if (weather != PlayerWeather.NONE && weather != PlayerWeather.SNOW &&
+        weather != PlayerWeather.RAIN) remember(isDark) { AirborneDetails(isDark) } else null
     Canvas(modifier.fillMaxSize()) {
         val time = time()
+        if (weather == PlayerWeather.NONE) return@Canvas
+        if (details != null) {
+            val limit = when (weather) {
+                PlayerWeather.FIREFLIES -> 38
+                PlayerWeather.PETALS -> 27
+                PlayerWeather.METEORS -> 12
+                PlayerWeather.MAPLE -> 16
+                else -> 21
+            }
+            with(details) {
+                for (i in 0 until limit) {
+                    val p = particles[i]
+                    particle(weather, time, i, p.x, p.y, p.speed, p.size)
+                }
+            }
+            return@Canvas
+        }
         val rain = weather == PlayerWeather.RAIN
         for ((index, p) in particles.withIndex()) {
             val y = ((p.y + time * p.speed * if (rain) 3f else 1f) % 1f) * size.height
@@ -594,7 +647,8 @@ internal fun AnimatedPlayerArtwork(
                 .build()
         }
     }
-    val currentRequest = remember(current, context, hdrDatabase, hdrGeneration, hdrLabel) {
+    val blendLockImage = LocalLockTransition.current?.animated == true
+    val currentRequest = remember(current, context, hdrDatabase, hdrGeneration, hdrLabel, blendLockImage) {
         val placeholderKey = findCachedArtworkMemoryEntry(SingletonImageLoader.get(context), current)?.key
         ImageRequest.Builder(context)
             .data(current)
@@ -602,6 +656,7 @@ internal fun AnimatedPlayerArtwork(
             .precision(Precision.INEXACT)
             .apply {
                 if (placeholderKey != null) placeholderMemoryCacheKey(placeholderKey)
+                if (blendLockImage) crossfade(LOCK_IMAGE_BLEND_MS)
                 applyPlayerHdrCover(hdrDatabase, hdrGeneration, hdrLabel, current)
             }
             .build()

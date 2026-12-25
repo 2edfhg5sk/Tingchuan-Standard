@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.ui
 
 import ui.feice.mochi.basic.MochiButton
@@ -9,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import btm.m.auraplayer.sing.readyOrFallback
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -51,14 +53,13 @@ fun AuraSingPage(padding: PaddingValues, isActive: Boolean, open: (String) -> Un
     val uiState by engine.uiState.collectAsState()
 
     var cacheTick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(isActive, uiState.trackState) {
+    LaunchedEffect(isActive) {
         if (isActive) {
             SpatialModelDownloadManager.syncFromDisk(context)
-            engine.refreshReadiness()
             cacheTick++
         }
     }
-    val cacheSummaryText by produceState("", cacheTick, isActive) {
+    val cacheSummaryText by produceState("", cacheTick, isActive, (uiState.trackState as? AuraSingTrackState.Ready)?.entry?.id) {
         value = withContext(Dispatchers.IO) {
             val entries = engine.cache.listEntries()
             val bytes = engine.cache.totalCacheBytes()
@@ -71,10 +72,21 @@ fun AuraSingPage(padding: PaddingValues, isActive: Boolean, open: (String) -> Un
         }
     }
 
-    val modelReady = remember(uiState.model, isActive, SpatialModelDownloadManager.states.toMap()) {
+    val installedIds by remember { derivedStateOf {
+        SpatialModelDownloadManager.states.filterValues { it is SpatialModelDownloadState.Done }.keys.toSet()
+    } }
+    val modelReady = remember(uiState.model, isActive, installedIds) {
         SpatialModelStore.isRuntimeReady(context) && SpatialModelStore.isReady(context, uiState.model.resource)
     }
-    val qnnReady = remember(isActive, SpatialModelDownloadManager.states.toMap()) {
+    androidx.compose.runtime.LaunchedEffect(isActive,modelReady,uiState.model,installedIds){
+        if(isActive && !modelReady && SpatialModelStore.isRuntimeReady(context)){
+            uiState.model.readyOrFallback {SpatialModelStore.isReady(context,it.resource)}?.let {
+                if(it!=uiState.model)engine.setModel(it)
+            }
+        }
+        if(isActive)engine.refreshReadiness()
+    }
+    val qnnReady = remember(isActive, installedIds) {
         AuraSingQualcommNpu.isReady(context)
     }
     val isEliteSoc = remember { AuraSingQualcommNpu.isSnapdragon8EliteOrAbove() }
@@ -107,19 +119,26 @@ fun AuraSingPage(padding: PaddingValues, isActive: Boolean, open: (String) -> Un
                         selectedIndex = uiState.model.ordinal,
                         backdrop = LocalToolbarBackdrop.current,
                     ) { index ->
-                        engine.setModel(AuraSingModel.entries[index])
+                        val choice = AuraSingModel.entries[index]
+                        if (SpatialModelStore.isReady(context, choice.resource)) engine.setModel(choice)
+                        else {
+                            android.widget.Toast.makeText(context, "请先下载并校验所选模型", android.widget.Toast.LENGTH_SHORT).show()
+                            open("aura_sing_downloads")
+                        }
                     }
                     SwitchPreference(
                         title = tr("hardware_acceleration", "硬件加速"),
                         summary = tr(
                             "aura_sing_hw_accel_summary",
-                            "优先调用高通骁龙 NPU / GPU 与 XNNPACK 多核加速音轨分离（关闭则使用兼容 CPU 推理）",
+                            "天玑通过系统 NNAPI 尝试 NPU 或 GPU 加速，骁龙支持 QNN。自动比较多核 CPU 性能，关闭后仅使用 CPU。",
                         ),
                         checked = uiState.hardwareAcceleration,
                     ) { engine.setHardwareAcceleration(it) }
                     Preference(
                         title = tr("spatial_model_downloads", "模型下载"),
                         summary = when {
+                            modelReady && AuraSingQualcommNpu.isMediaTekSoC() ->
+                                "模型已就绪，天玑使用系统驱动，无需下载高通运行库"
                             modelReady && qnnReady ->
                                 tr("aura_sing_models_qnn_ready_summary", "ONNX Runtime + 骁龙 NPU (QNN) 与所选模型已就绪")
                             modelReady && isEliteSoc ->
@@ -251,7 +270,7 @@ private fun DualStemSpectrumPreview(
                 is AuraSingTrackState.MissingModels -> {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            tr("aura_sing_missing_models_hint", "尚未下载 ONNX Runtime 或当前所选 HTDemucs 模型。"),
+                            "请检查 ONNX Runtime 及所选模型是否均已通过校验",
                             style = MiuixTheme.textStyles.body2,
                             color = MiuixTheme.colorScheme.error,
                         )
@@ -446,7 +465,7 @@ fun AuraSingDownloadsPage(padding: PaddingValues) {
                 }
             }
         }
-        if (qnnResource != null) {
+        if (qnnResource != null && isQtiSoc && !AuraSingQualcommNpu.isMediaTekSoC()) {
             item(key = AuraSingQualcommNpu.QNN_RESOURCE_ID) {
                 val qnnTitle = tr("aura_sing_qnn_runtime_title", "Qualcomm QNN NPU 运行库（骁龙 8 Elite+）")
                 val qnnSummary = when {

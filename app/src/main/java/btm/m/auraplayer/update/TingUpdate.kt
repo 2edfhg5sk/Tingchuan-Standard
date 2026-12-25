@@ -16,6 +16,10 @@ import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -30,12 +34,41 @@ internal object TingUpdate {
     private val lock=Mutex()
     private val wear get()=BuildConfig.FLAVOR=="wear"
     private val independent get()=BuildConfig.APPLICATION_ID=="app.tingchuan.player"
-    val channel get()=when { wear -> "wear"; independent -> "standalone"; else -> "stable" }
-    internal fun channels(edition:String)=if(edition=="standalone")listOf("standalone","stable") else listOf(edition)
+    val channel get()=BuildConfig.UPDATE_CHANNEL.ifBlank { when { wear -> "wear"; independent -> "standalone"; else -> "stable" } }
+    internal fun channels(edition:String)=when(edition) {
+        "standalone" -> listOf("standalone","stable")
+        "parallel" -> listOf("standalone")
+        else -> listOf(edition)
+    }
+    private const val AUTO_DAILY_LIMIT = 2
+    private const val AUTO_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000L
     private fun prefs(c:Context)=c.getSharedPreferences("ting.update."+channel,Context.MODE_PRIVATE)
-    fun auto(c:Context)=prefs(c).getBoolean("auto",false)
+    fun auto(c:Context)=prefs(c).getBoolean("auto",publicCode.isNotBlank())
     fun enable(c:Context,value:Boolean){prefs(c).edit().putBoolean("auto",value).apply()}
-    fun due(c:Context)=System.currentTimeMillis()-prefs(c).getLong("last",0L) !in 0 until 86400000L
+    internal fun dayKey(now:Long=System.currentTimeMillis()):String {
+        val fmt=SimpleDateFormat("yyyy-MM-dd",Locale.US)
+        fmt.timeZone=TimeZone.getDefault()
+        return fmt.format(Date(now))
+    }
+    internal fun autoDue(storedDay:String,count:Int,lastAuto:Long,now:Long):Boolean {
+        if(storedDay==dayKey(now) && count>=AUTO_DAILY_LIMIT) return false
+        if(lastAuto>0L && now>=lastAuto && now-lastAuto<AUTO_MIN_INTERVAL_MS) return false
+        return true
+    }
+    fun due(c:Context,now:Long=System.currentTimeMillis()):Boolean {
+        val p=prefs(c)
+        return autoDue(p.getString("autoDay","").orEmpty(),p.getInt("autoCount",0),p.getLong("autoLast",0L),now)
+    }
+    @Synchronized
+    private fun claimAuto(c:Context,now:Long=System.currentTimeMillis()):Boolean {
+        val p=prefs(c)
+        val today=dayKey(now)
+        val storedDay=p.getString("autoDay","").orEmpty()
+        val count=if(storedDay==today) p.getInt("autoCount",0) else 0
+        if(!autoDue(storedDay,count,p.getLong("autoLast",0L),now)) return false
+        p.edit().putString("autoDay",today).putInt("autoCount",count+1).putLong("autoLast",now).apply()
+        return true
+    }
     internal fun url(path:String,version:String,source:String=channel)=endpoint.toHttpUrl().newBuilder().addPathSegments("api/"+path)
         .addQueryParameter("platform","android").addQueryParameter("channel",source)
         .addQueryParameter("version",version).addQueryParameter("sharecode",publicCode).build()
@@ -57,6 +90,10 @@ internal object TingUpdate {
         if(source !in channels(edition)) return false
         val n=name.lowercase()
         if(!n.matches(Regex("""tingchuan-[a-z0-9._-]+\.apk""")) || ".." in n)return false
+        // Parallel installs have a distinct application ID and certificate.
+        if (edition == "parallel") return n.endsWith("-parallel.apk") &&
+            listOf("-wear", "-standard", "-standalone").none { it in n }
+        if ("-parallel" in n) return false
         val standalone="-standalone" in n
         return when(edition) {
             "wear" -> !standalone && accepts(n,true)
@@ -96,16 +133,24 @@ internal object TingUpdate {
         return TingRelease(version,build,name,info.optLong("size"),installerHash(info.opt("sha256")),
             info.optString("changelog").take(1500),source)
     }
-    suspend fun checkNow(c:Context):TingRelease?=withContext(Dispatchers.IO) {
+    private suspend fun runCheck(c:Context):TingRelease? {
         var result:TingRelease?=null
         for(source in channels(channel)) {
-            ensureActive()
+            currentCoroutineContext().ensureActive()
             result=fetch(source)
             if(result!=null)break
         }
         AppJournal.record(AppEvent.UPDATE_CHECK)
         prefs(c).edit().putLong("last",System.currentTimeMillis()).apply()
-        result
+        return result
+    }
+    suspend fun checkNow(c:Context):TingRelease?=withContext(Dispatchers.IO) {
+        runCheck(c)
+    }
+    /** Automatic startup check, capped per local day and spaced by a minimum interval. */
+    suspend fun checkAuto(c:Context):TingRelease?=withContext(Dispatchers.IO) {
+        if(!claimAuto(c)) return@withContext null
+        runCheck(c)
     }
     private fun file(c:Context)=File(c.cacheDir,"ting-release/"+channel+".apk")
     private fun verify(c:Context,r:TingRelease,f:File) {

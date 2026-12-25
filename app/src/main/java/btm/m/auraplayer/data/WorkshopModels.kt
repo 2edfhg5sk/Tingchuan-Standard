@@ -18,11 +18,12 @@ enum class WorkshopCategory(val key: String) {
     AUDIO("AUDIO"),
     LYRICS("LYRICS"),
     LANGUAGE("LANGUAGE"),
+    WIDGET("WIDGET"), UNKNOWN("UNKNOWN"),
     ;
 
     companion object {
         fun fromKey(raw: String?): WorkshopCategory =
-            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: AUDIO
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: UNKNOWN
     }
 }
 
@@ -31,12 +32,13 @@ enum class WorkshopSourceProtocol {
     WEBDAV,
     HTTP_JSON,
     QISHUI_BUILTIN,
+    KUGOU_BUILTIN,
     ALIYUN_NAS,
     ;
 
     companion object {
         fun fromKey(raw: String?): WorkshopSourceProtocol =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: HTTP_JSON
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: error("不支持的音源协议 $raw")
     }
 }
 
@@ -272,6 +274,7 @@ data class InstalledWorkshopPlugin(
     val installedAt: Long,
     val sourceRepoId: String,
     val rawJson: String,
+    val resources: Set<String> = emptySet(),
 )
 
 private val PARENTHETICAL_SUFFIX_REGEX = Regex("\\s*[(\uff08][^)\uff09]*[)\uff09]\\s*$")
@@ -287,11 +290,16 @@ internal const val WORKSHOP_OFFICIAL_GITHUB_RAW =
 internal const val WORKSHOP_OFFICIAL_JSDELIVR =
     "https://cdn.jsdelivr.net/gh/ColdP/Aura-Workshop@main/registry.json"
 
+internal const val KUGOU_PLUGIN_ID = "aura.source.kugou-music"
 internal const val SODA_PLUGIN_ID = "aura.source.qishui-music"
 internal const val SODA_LEGACY_SOURCE = "workshop:$SODA_PLUGIN_ID"
-internal fun canonicalSource(value: String?) = if (value == SODA_LEGACY_SOURCE) QS else value
+internal fun canonicalSource(value: String?) = when (value) { SODA_LEGACY_SOURCE -> QS; "workshop:$KUGOU_PLUGIN_ID" -> KG_APP; else -> value }
 internal fun canonicalCatalogRoute(route: String) =
-    if (route == "workshop_source:$SODA_PLUGIN_ID") "catalog:$QS" else route
+    when (route) {
+        "workshop_source:$SODA_PLUGIN_ID" -> "catalog:$QS"
+        "workshop_source:$KUGOU_PLUGIN_ID" -> "catalog:$KG_APP"
+        else -> route
+    }
 
 internal object WorkshopCodec {
     private val ID_REGEX = Regex("^[a-z0-9._-]{3,64}$")
@@ -344,13 +352,22 @@ internal object WorkshopCodec {
         require(schemaVersion == 1) { "UNSUPPORTED_SCHEMA" }
         val id = j.getString("id").trim()
         require(ID_REGEX.matches(id)) { "INVALID_PLUGIN_ID" }
+        val minimum=j.optString("minAppVersion","1.0.0").substringBefore("-").split(".")
+        require(minimum.size in 1..3 && minimum.all{it.toIntOrNull()?.let{v->v>=0}==true}){"无效的最低版本"}
+        val supported=listOf(1,4,52)
+        val first=minimum.indices.firstOrNull{minimum[it].toInt()!=supported[it]}
+        require(first==null || minimum[first].toInt()<supported[first]){"此插件要求更高版本"}
         val name = j.getString("name").trim()
         require(name.isNotBlank() && name.length <= 80) { "INVALID_PLUGIN_NAME" }
         val category = WorkshopCategory.fromKey(j.getString("category"))
+        require(id != KUGOU_PLUGIN_ID || category == WorkshopCategory.SOURCE) { "酷狗插件分类不匹配" }
         val version = j.optString("version", "1.0.0").trim().ifBlank { "1.0.0" }
         val versionCode = j.optInt("versionCode", 1).coerceAtLeast(1)
         val payload = j.optJSONObject("payload") ?: JSONObject()
 
+        require(category!=WorkshopCategory.UNKNOWN){"请升级听川以支持此分类"}
+        if(category==WorkshopCategory.WIDGET) WorkshopBundle.validateWidget(payload.getJSONObject("widget"))
+        if(category==WorkshopCategory.THEME) WorkshopBundle.validateTheme(payload)
         val audioPresets = if (category == WorkshopCategory.AUDIO) {
             parseAudioPresets(payload)
         } else {
@@ -449,7 +466,7 @@ internal object WorkshopCodec {
                 glowEnabled = if (obj.has("glowEnabled")) obj.optBoolean("glowEnabled") else null,
             )
         }
-        require(np != null || ring != null) { "EMPTY_THEME_PAYLOAD" }
+        require(np != null || ring != null || payload.has("scenes") || payload.has("modVersion")) { "EMPTY_THEME_PAYLOAD" }
         return WorkshopThemePayload(nowPlaying = np, cutoutRing = ring)
     }
 
@@ -496,6 +513,11 @@ internal object WorkshopCodec {
             .ifEmpty { listOf("flac", "mp3", "m4a", "aac", "ogg", "opus", "wav") }
 
         val rawProto = WorkshopSourceProtocol.fromKey(src.optString("protocol"))
+        require((pluginId == KUGOU_PLUGIN_ID) == (rawProto == WorkshopSourceProtocol.KUGOU_BUILTIN)) { "酷狗插件协议不匹配" }
+        if (pluginId == KUGOU_PLUGIN_ID) {
+            require(src.optString("providerId") == "kugou-music" && src.optBoolean("builtinApi") &&
+                src.optString("baseUrl").isBlank() && !src.optBoolean("mountAsLocal")) { "仅支持酷狗内置授权模式" }
+        }
         val proto = if (pluginId == SODA_PLUGIN_ID) WorkshopSourceProtocol.QISHUI_BUILTIN else rawProto
         val capabilities = parseStringList(src.optJSONArray("capabilities")).ifEmpty { listOf("search", "stream") }
         val mountAsLocal = src.optBoolean("mountAsLocal", false) ||

@@ -2,6 +2,7 @@
 package btm.m.auraplayer.playback
 
 import android.content.Context
+import btm.m.auraplayer.data.AppJournal
 import android.net.wifi.WifiManager
 import androidx.compose.runtime.mutableStateOf
 import java.io.Closeable
@@ -30,7 +31,13 @@ internal class SongLibrary(context:Context, private val track:CastTrack, private
     val pending=mutableStateOf(listOf<InetAddress>())
     val allowed=mutableStateOf("")
     @Volatile private var receiver:InetAddress?=null
-    private var relay:TrackRelay?=null
+    @Volatile private var relay:TrackRelay?=null
+    @Volatile private var activity=android.os.SystemClock.elapsedRealtime()
+    fun playbackRemaining(now:Long, duration:Long):Long {
+        val first=relay?.firstTransfer ?: 0L
+        return if (first>0L) (duration-(now-first)).coerceAtLeast(0L) else 0L
+    }
+    val lastSeen get()=maxOf(activity,relay?.lastSeen?:0L)
     @Volatile private var url=""
     private fun local(ip:InetAddress)=ip!=address && sameSubnet(address.address,ip.address,lan.second)
     private fun send(msg:String,dest:SocketAddress) {
@@ -77,7 +84,9 @@ internal class SongLibrary(context:Context, private val track:CastTrack, private
                     c.close();continue
                 }
                 launch {
-                    try {c.use{serve(it)}}catch(_:Exception){}
+                    try {c.use{serve(it)}}catch(e:Exception){
+                        if(!server.isClosed)AppJournal.activity("CAST_ERROR","library_serve=${dlnaFailure(e)}")
+                    }
                     finally {synchronized(clients){clients.remove(c)}}
                 }
             }
@@ -90,9 +99,11 @@ internal class SongLibrary(context:Context, private val track:CastTrack, private
                 if(server.isClosed || receiver!=null)return@synchronized
                 val peer=Renderer("TV",okhttp3.HttpUrl.Builder().scheme("http").host(ip.hostAddress!!).port(1900).build(),cd,ip)
                 val r=TrackRelay(peer,track,scope)
+                AppJournal.activity("CAST_LIBRARY","relay_ready")
                 relay=r
                 url=r.url
                 receiver=ip
+                activity=android.os.SystemClock.elapsedRealtime()
             }
             announce()
         }
@@ -132,6 +143,7 @@ internal class SongLibrary(context:Context, private val track:CastTrack, private
         fun field(name:String)=Regex("<(?:[\\w.-]+:)?$name\\s*>([^<]{0,96})<").find(body)?.groupValues?.get(1)?.trim()
         val rootMeta=field("ObjectID")=="0" && field("BrowseFlag")=="BrowseMetadata"
         val permitted=ip==receiver
+        if(permitted)activity=android.os.SystemClock.elapsedRealtime()
         val video=track.mime=="video/mp4"
         val kind=if(video)"videoItem.movie" else "audioItem.musicTrack"
         val title=if(permitted)xml(track.title.filterNot(Char::isISOControl).take(240)) else "请在手机上允许本设备后重新进入"

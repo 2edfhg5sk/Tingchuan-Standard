@@ -32,14 +32,14 @@ class Display270Test {
         assertNotEquals(wire.getString("nameSecond"),wire.getString("nameAccent"))
     }
     @Test fun oldSettingsKeepCaptionsAndThemes() {
-        assertTrue(NowPlayingCodec.decode("{}").coverflowCaptions)
+        assertFalse(NowPlayingCodec.decode("{}").coverflowCaptions)
         val initial=NowPlayingConfig(coverTheme=CoverTheme.COVERFLOW,lyricTheme=LyricTheme.STREAMING_SHADOWS,
             coverflowTitleTheme=LyricTheme.NEON_CITY)
         val closed=NowPlayingCodec.decode(NowPlayingCodec.encode(initial.copy(coverflowCaptions=false)))
         assertFalse(closed.coverflowCaptions)
         assertEquals(initial.lyricTheme,closed.lyricTheme)
         assertEquals(initial.coverflowTitleTheme,closed.coverflowTitleTheme)
-        assertTrue(NowPlayingCodec.decode(NowPlayingCodec.encode(closed.copy(coverflowCaptions=true))).coverflowCaptions)
+        assertFalse(NowPlayingCodec.decode(NowPlayingCodec.encode(closed.copy(coverflowCaptions=true))).coverflowCaptions)
     }
     @Test fun disabledCaptionsReachTheViewerWithoutChangingLyrics() {
         for (on in listOf(false,true)) {

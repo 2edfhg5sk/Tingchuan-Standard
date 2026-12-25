@@ -60,10 +60,20 @@ internal fun HandleSettingsHighlightScroll(
     resolveGroupIndex: (String) -> Int?,
 ) {
     val request = LocalSettingsHighlight.current?.current
+    val topBar = LocalPageScroll.current?.state
     LaunchedEffect(request?.nonce) {
         val targetId = request?.targetId ?: return@LaunchedEffect
         val index = resolveGroupIndex(targetId) ?: return@LaunchedEffect
         delay(60)
+        // A programmatic list scroll skips the nested scroll connection that normally
+        // folds the large title. Keep the whole background card and its slider visible.
+        if (targetId == "home_motion" && index > 0 && topBar != null) {
+            val limit = topBar.heightOffsetLimit
+            if (limit > -Float.MAX_VALUE && limit < 0f) {
+                topBar.contentOffset = limit
+                topBar.heightOffset = limit
+            }
+        }
         runCatching { listState.animateScrollToItem(index) }
     }
 }
@@ -261,8 +271,13 @@ internal fun buildSettingsSearchEntries(
             title = "首页资料 · 全部平台与本地", path = listOf("首页与推荐"),
             keywords = listOf("头像", "昵称", "名称", "用户名", "个性签名", "首页签名", "首页展示"),
             target = SettingsSearchTarget.Route("discovery_settings")))
+        for ((id,label,words) in listOf(
+            Triple("intro_style","启动动画",listOf("开屏","启动画面","入场动画","开场动画","入场时长","自定义时长","水墨山川","中国风","GIF","WebP","MP4")),
+            Triple("global_motion","全局背景",listOf("壁纸","背景图片","动态背景")),
+            Triple("personal_font","个性化字体",listOf("导入字体","歌词字体","界面字体","TTF","OTF"))
+        )) add(SettingsSearchEntry(id=id,category=SettingsSearchCategory.FEATURES,title=label,path=listOf("外观"),keywords=words,target=SettingsSearchTarget.Route("appearance_settings")))
         add(SettingsSearchEntry(id = "home_motion", category = SettingsSearchCategory.FEATURES,
-            title = "首页动态背景", path = listOf("首页与推荐"), keywords = listOf("视频", "壁纸", "动图", "背景可见度", "动态背景高度", "MP4", "GIF", "WebP"),
+            title = "页面背景", path = listOf("首页与推荐"), keywords = listOf("首页背景", "云端背景", "本地背景", "搜索页背景", "设置页背景", "单独设置页面背景", "视频", "壁纸", "动图", "背景可见度", "背景高度", "MP4", "GIF", "WebP"),
             target = SettingsSearchTarget.Route("discovery_settings")))
         add(SettingsSearchEntry(id = "shared_home_banner", category = SettingsSearchCategory.FEATURES,
             title = "通用首页横幅", path = listOf("首页与推荐"), keywords = listOf("横幅高度", "横幅样式", "所有首页共用横幅", "横幅图片"),
@@ -345,6 +360,17 @@ internal fun buildSettingsSearchEntries(
         )
         add(
             SettingsSearchEntry(
+                id = "visual_power_mode",
+                category = SettingsSearchCategory.APPEARANCE,
+                title = tr("visual_power_mode", "低功耗模式"),
+                summary = tr("visual_power_detail", "低功耗模式下暂时停用高级材质、动态背景和频谱，保留歌词同步与音质设置"),
+                path = listOf(appearance, themeTitle),
+                keywords = listOf("省电", "性能", "低配", "游戏", "省电模式", "低性能", "低功耗", "后台", "battery", "power"),
+                target = SettingsSearchTarget.Route("theme"),
+            ),
+        )
+        add(
+            SettingsSearchEntry(
                 id = "disable_advanced_material",
                 category = SettingsSearchCategory.APPEARANCE,
                 title = tr("disable_advanced_material", "关闭高级材质"),
@@ -411,12 +437,12 @@ internal fun buildSettingsSearchEntries(
             SettingsSearchEntry(
                 id = "app_icon_color_mode",
                 category = SettingsSearchCategory.APPEARANCE,
-                title = tr("app_icon_color_mode", "应用图标颜色模式"),
+                title = tr("app_icon_color_mode", "应用图标"),
                 path = listOf(appearance, tr("appearance_theme_and_material", "主题与材质")),
                 keywords = listOf(
                     tr("app_icon_color_mode_light", "浅色图标"),
                     tr("app_icon_color_mode_dark", "深色图标"),
-                    "launcher", "桌面",
+                    "launcher", "桌面", "自定义图标", "相册", "快捷方式", "应用图标颜色模式", "角标", "原入口", "替换原图标", "图标小组件",
                 ),
                 target = SettingsSearchTarget.Route("appearance_settings"),
             ),
@@ -635,7 +661,7 @@ internal fun buildSettingsSearchEntries(
                         tr("cloud_source", "云端内容显示"),
                         tr("cloud_search_source", "云端搜索内容"),
                         tr("cloud_show_vip_level", "显示账号 VIP 等级"),
-                        "歌曲评论", "评论排序", "查看评论", "热门评论", "回复", "绑定首页和云端平台", "同步平台", "联动", "全部平台", "聚合", "首页内容", "酷狗概念版", "汽水音乐", "netease", "qq", "login", "登录", "账号", "缓存", "vip",
+                        "歌曲评论", "评论排序", "查看评论", "热门评论", "回复", "绑定首页和云端平台", "同步平台", "联动", "全部平台", "聚合", "首页内容", "酷狗概念版", "酷狗音乐", "汽水音乐", "netease", "qq", "login", "登录", "账号", "缓存", "vip",
                     ),
                     target = SettingsSearchTarget.Route("cloud_settings"),
                 ),
@@ -663,6 +689,10 @@ internal fun buildSettingsSearchEntries(
             add(SettingsSearchEntry(id = "spotlight_style", category = SettingsSearchCategory.FEATURES,
                 title = "紧凑音乐卡片", path = listOf("首页与推荐", "首页与音乐卡片"), keywords = listOf("轻触卡片封面播放", "首页", "封面", "横幅", "卡片大小"),
                 target = SettingsSearchTarget.Route("discovery_settings")))
+            add(SettingsSearchEntry(id = "playback_route_policy", category = SettingsSearchCategory.FEATURES,
+                title = "调度策略", path = listOf(workshopTitle, "匹配与高级设置"),
+                keywords = listOf("仅音源", "音源调度策略", "音源优先", "平台优先", "智能调度", "跨平台同曲匹配"),
+                target = SettingsSearchTarget.Route("aura_workshop")))
             add(SettingsSearchEntry(id = "ask_source_quality", category = SettingsSearchCategory.FEATURES,
                 title = "切换音源前询问", path = listOf(workshopTitle), keywords = listOf("音质", "提示", "不再询问", "音源", "跨平台同曲匹配", "歌词匹配"),
                 target = SettingsSearchTarget.Route("aura_workshop")))
@@ -693,7 +723,7 @@ internal fun buildSettingsSearchEntries(
                     features,
                     tr("local_home_profile", "首页展示"),
                     tr("blacklist", "黑名单"),
-                    "OriginOS", "原子岛", "媒体通知", "scan", "folder", "扫描", "文件夹", "本地音乐", "时长过滤", "内嵌歌词",
+                    "OriginOS", "原子岛", "媒体通知", "scan", "folder", "扫描", "文件夹", "本地音乐", "时长过滤", "内嵌歌词", "复杂格式", "AIFF", "CAF", "DSF", "WAV", "FLAC",
                 ),
                 target = SettingsSearchTarget.Route("local_settings"),
             ),
@@ -981,6 +1011,10 @@ internal fun buildSettingsSearchEntries(
                     playback,
                     tr("player_interface_theme", "界面主题"),
                     "场景主题", "场景动效", "青潮", "橘暮", "暮紫", "潮汐线", "微光星尘",
+                    "绸光漫流", "星环轨迹", "云起远山", "封面主题", "黑胶唱套", "琉璃镜面", "留白相纸",
+                    "炫光进度条", "彗星尾迹", "唱机刻度", "双弦水波", "流萤", "落樱", "浮泡", "声谱极光", "实时音频频谱",
+                    "透明磁带", "电影取景器", "不夜天际线", "树隙日光", "辉光电平", "沿途站点", "枫叶", "流星雨",
+                    "歌词主题", "江月行舟", "黑胶夜曲", "海岸列车", "水母之森", "日蚀沙海",
                     tr("player_glass_effect", "玻璃效果"),
                     tr("player_blur_amount", "模糊程度"),
                     tr("player_special_effect", "特殊效果"),
@@ -998,6 +1032,18 @@ internal fun buildSettingsSearchEntries(
                 target = SettingsSearchTarget.Route("now_playing_settings"),
             ),
         )
+        add(SettingsSearchEntry(
+            id="lyric_capsule",category=SettingsSearchCategory.PLAYBACK,title="灵动歌词胶囊",
+            path=listOf(lyricsTitle),keywords=listOf("灵动胶囊","歌词胶囊","听川水纹","悬浮窗","水纹进度","灵动岛","胶囊防误触","长按解锁","桌面歌词","退出收进胶囊","歌曲封面回缩","界面回缩","回缩时长","退出动画","回到桌面","双击回播放器","胶囊光效","动态背景","点外部收起","极光","潮汐","星野","呼吸光晕","掠影扫光","彗尾描边"),
+            target=SettingsSearchTarget.Route("lyric_capsule")))
+        add(SettingsSearchEntry(
+            id="lock_player",category=SettingsSearchCategory.PLAYBACK,title="锁屏播放器",
+            path=listOf("小部件与屏幕效果"),keywords=listOf("锁屏歌词","锁屏播放","亮屏","锁屏隐私","锁屏控制","歌词沉浸","完整正在播放","锁屏壁纸","沉浸播放器"),
+            target=SettingsSearchTarget.Route("lock_player")))
+        add(SettingsSearchEntry(
+            id="lock_access",category=SettingsSearchCategory.PLAYBACK,title="自动显示与机型权限",
+            path=listOf("锁屏播放器"),keywords=listOf("锁屏不显示","锁屏权限","锁屏通知","悬浮窗权限","后台弹出界面","锁屏显示","锁屏自检","后台耗电","自启动"),
+            target=SettingsSearchTarget.Route("lock_access")))
         add(
             SettingsSearchEntry(
                 id = "floating_lyrics",
@@ -1015,6 +1061,12 @@ internal fun buildSettingsSearchEntries(
                 target = SettingsSearchTarget.Route("floating_lyrics"),
             ),
         )
+        add(SettingsSearchEntry(
+            id="lyricon", category=SettingsSearchCategory.PLAYBACK, title="词幕 · Lyricon",
+            summary="同步到词幕状态栏，选择逐字、翻译、罗马音和对唱，微调时间",
+            path=listOf(lyricsTitle, tr("lyrics_group_external_lyrics", "桌面与系统歌词")),
+            keywords=listOf("状态栏歌词", "歌词提供服务", "歌词偏移", "词慕", "Lyricon", "HyperLyrics", "罗马音", "对唱", "逐字"),
+            target=SettingsSearchTarget.Route("lyricon")))
         add(
             SettingsSearchEntry(
                 id = "bluetooth_lyrics",
@@ -1067,7 +1119,7 @@ internal fun buildSettingsSearchEntries(
                     playback,
                     lyricsTitle,
                     "island", "灵动岛", "超级岛", "原子岛", "流体云", "灵动胶囊",
-                    "now bar", "实况通知", "live updates", "origin", "vivo", "小米", "miplay", "妙播",
+                    "now bar", "实况通知", "live updates", "origin", "vivo", "小米",
                 ),
                 target = SettingsSearchTarget.Route("system_island"),
             ),
@@ -1077,7 +1129,7 @@ internal fun buildSettingsSearchEntries(
                 id = "miplay",
                 category = SettingsSearchCategory.PLAYBACK,
                 title = tr("miplay_title", "小米妙播"),
-                path = listOf(lyricsTitle),
+                path = listOf("播放设备"),
                 keywords = listOf(
                     playback,
                     "miplay", "妙播", "米家", "全屋播放", "小爱音箱", "投送", "cast", "milink",
@@ -1193,7 +1245,7 @@ internal fun buildSettingsSearchEntries(
                 keywords = listOf(
                     tr("workshop_tab_local", "本地"),
                     tr("workshop_tab_cloud", "云端仓库"),
-                    tr("workshop_cat_source", "音源导入"), "MusicFree", "洛雪", "脚本",
+                    tr("workshop_cat_source", "音源"), "音源导入", "MusicFree", "洛雪", "脚本",
                     tr("workshop_cat_theme", "界面主题"),
                     tr("workshop_cat_audio", "音效调校"),
                     tr("workshop_cat_lyrics", "歌词视觉"),
@@ -1236,10 +1288,9 @@ internal fun buildSettingsSearchEntries(
                     tr("user_agreement", "用户协议"),
                     tr("disclaimer", "免责声明"),
                     tr("privacy", "隐私政策"),
-                    tr("rights_reporting", "知识产权与侵权反馈"), "版权", "投诉",
                     tr("open_source", "开源代码声明"),
                     tr("enter_oobe", "进入 OOBE"),
-                    "version", "oobe", "github", "telegram", "qq", "版本", "协议",
+                    "version", "oobe", "github", "telegram", "qq", "版本", "协议", "本版作者", "酷安", "26802284",
                 ),
                 target = SettingsSearchTarget.Route("about"),
             ),
@@ -1260,16 +1311,6 @@ internal fun buildSettingsSearchEntries(
                 path = listOf(otherTitle),
                 keywords = listOf(information, "fps", "memory", "cpu", "performance", "帧率", "内存", "监控"),
                 target = SettingsSearchTarget.Route("performance_monitor"),
-            ),
-        )
-        add(
-            SettingsSearchEntry(
-                id = "app_logs",
-                category = SettingsSearchCategory.INFORMATION,
-                title = tr("app_logs", "运行日志"),
-                path = listOf(otherTitle, tr("other_general", "常规")),
-                keywords = listOf(information, "log", "logs", "logcat", "crash", "zip", "export", "日志", "崩溃", "导出", "ログ"),
-                target = SettingsSearchTarget.Route("app_logs"),
             ),
         )
         add(
@@ -1305,7 +1346,8 @@ internal fun buildSettingsSearchEntries(
         add(
             SettingsSearchEntry(
                 id = "ting_diagnostics", category = SettingsSearchCategory.INFORMATION,
-                title = "闪退保护与诊断记录", keywords = listOf("崩溃","闪退","诊断","分享日志","导出日志"),
+                title = "诊断日志",
+                keywords = listOf("崩溃","闪退","诊断","运行日志","实时日志","授权日志","logcat","crash","zip","分享日志","导出日志"),
                 target = SettingsSearchTarget.Route("ting_diagnostics"),
             ),
         )
@@ -1314,6 +1356,13 @@ internal fun buildSettingsSearchEntries(
                 id = "ting_feedback", category = SettingsSearchCategory.INFORMATION,
                 title = "反馈与开发者会话", keywords = listOf("反馈","客服","会话","回复","上传日志"),
                 target = SettingsSearchTarget.Route("ting_feedback"),
+            ),
+        )
+        add(
+            SettingsSearchEntry(
+                id = "ting_reward", category = SettingsSearchCategory.INFORMATION,
+                title = "赞赏", keywords = listOf("赞赏码", "微信赞赏", "打赏", "支持开发者"),
+                target = SettingsSearchTarget.Route("ting_reward"),
             ),
         )
         add(

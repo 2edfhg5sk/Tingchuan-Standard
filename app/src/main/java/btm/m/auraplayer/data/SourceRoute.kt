@@ -58,7 +58,7 @@ internal object SourceRoute {
     // Caller has already applied publicTrack() to every target from the independent service.
     fun freePlaybackRecording(original:Song,candidates:List<Song>):Song? {
         val album=Recording.canonical(original.album)
-        if(original.provider !in setOf(BD,KG,QS) || album.isBlank() || Recording.canonical(original.title).isEmpty() ||
+        if((!original.isQq && original.provider !in setOf(BD,KG,KG_APP,QS)) || album.isBlank() || Recording.canonical(original.title).isEmpty() ||
             Recording.canonical(original.artist).isEmpty()) return null
         return candidates.filter { it.cloud && it.provider==KW && !it.vip && Recording.canonical(it.album)==album && Recording.same(original,it) }
             .distinctBy { it.key }.singleOrNull()
@@ -83,8 +83,8 @@ internal object SourceRoute {
     // Estimates are only used to rank alternatives until the player reports its format.
     fun approximateRank(prefix:ByteArray,total:Long,expected:Long):Int? {
         if(expected<=0L || !plausible(prefix,total,expected))return null
-        val info=AudioQuality.flacInfo(prefix)
-        if(info!=null && info.first>=16)return if(info.first>=24)4 else 3
+        val info=AudioQuality.flacStream(prefix)
+        if(info!=null && info.bits>=16)return if(info.bits>=24 && info.hz>48000)4 else 3
         if(total<=0L || prefix.take(4).toByteArray().contentEquals("fLaC".toByteArray()))return null
         val rate=total.toDouble()*8/expected
         return when{
@@ -96,25 +96,27 @@ internal object SourceRoute {
         }
     }
     // MPEG-1 Layer III frame counts distinguish previews from complete low-rate files.
-    internal fun shortSample(bytes:ByteArray,expected:Long):Boolean {
-        if(expected<90000L || bytes.size<48)return false
+    internal fun shortSample(bytes:ByteArray,expected:Long):Boolean = expected >= 90000L &&
+        (mp3HeaderDuration(bytes) ?: 0L) in 1000L..(expected*3/4)
+
+    internal fun mp3HeaderDuration(bytes:ByteArray):Long? {
+        if(bytes.size<48)return null
         fun b(i:Int)=bytes[i].toInt() and 255
         var pos=0
         if(String(bytes,0,3,Charsets.US_ASCII)=="ID3"){
             for(i in 6..9) {
-                if(b(i)>127)return false
+                if(b(i)>127)return null
                 pos=pos*128+b(i)
             }
             pos+=10
         }
-        if(pos+48>bytes.size || b(pos)!=255 || (b(pos+1) and 254)!=250)return false
-        val hz=listOf(44100,48000,32000).getOrNull((b(pos+2) shr 2) and 3) ?: return false
+        if(pos+48>bytes.size || b(pos)!=255 || (b(pos+1) and 254)!=250)return null
+        val hz=listOf(44100,48000,32000).getOrNull((b(pos+2) shr 2) and 3) ?: return null
         val x=pos+4+(if((b(pos+3) shr 6)==3)17 else 32)
-        if(String(bytes,x,4,Charsets.US_ASCII) !in listOf("Xing","Info") || (b(x+7) and 1)==0)return false
+        if(String(bytes,x,4,Charsets.US_ASCII) !in listOf("Xing","Info") || (b(x+7) and 1)==0)return null
         var frames=0L
         for(i in x+8..x+11)frames=frames*256+b(i)
-        val ms=frames*1152000L/hz
-        return ms in 1000L..(expected*3/4)
+        return frames*1152000L/hz
     }
     fun tierWarning(prefix:ByteArray,total:Long,expected:Long,quality:String?):String? {
         if(quality==null || !plausible(prefix,total,expected) || plausible(prefix,total,expected,quality))return null
@@ -132,7 +134,8 @@ internal object SourceRoute {
         // At an explicit quality request an entire 64 kb/s AAC file cannot be
         // 128 kb/s. Leave unknown lengths and short recordings to the decoder.
         if (total > 0 && expected >= 90000 && quality != null) {
-            val floor = when (quality) {
+            val floor = when (quality.lowercase()) {
+                "192k" -> 160L
                 "128k", "standard" -> 100L
                 "320k", "high" -> 240L
                 else -> 0L

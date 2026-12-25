@@ -16,19 +16,19 @@ class AuraExtractorsFactory : ExtractorsFactory {
         .setConstantBitrateSeekingEnabled(true)
 
     override fun createExtractors(): Array<Extractor> =
-        defaultFactory.createExtractors() + arrayOf(
+        arrayOf(
             AiffExtractor(),
             CafExtractor(),
             DsfExtractor(),
-        )
+        ) + defaultFactory.createExtractors()
 
     override fun createExtractors(
         uri: Uri,
         responseHeaders: MutableMap<String, MutableList<String>>,
     ): Array<Extractor> =
-        defaultFactory.createExtractors(uri, responseHeaders) + arrayOf(
+        arrayOf(
             AiffExtractor(),
             CafExtractor(),
             DsfExtractor(),
-        )
+        ) + defaultFactory.createExtractors(uri, responseHeaders)
 }

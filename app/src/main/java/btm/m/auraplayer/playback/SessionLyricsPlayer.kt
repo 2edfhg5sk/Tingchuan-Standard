@@ -45,8 +45,69 @@ internal class SessionLyricsPlayer(player: Player) : ForwardingSimpleBasePlayer(
         invalidateState()
     }
 
+    /** Re-publish session metadata so notification providers refresh asynchronously loaded artwork. */
+    private var artworkKey: String? = null
+    private var artworkBytes: ByteArray? = null
+
+    fun publishArtwork(key:String, bytes:ByteArray) {
+        if (getPlayer().currentMediaItem?.mediaMetadata?.artworkUri?.toString()!=key) return
+        artworkKey=key
+        artworkBytes=bytes
+        invalidateState()
+    }
+
+    fun notifyArtworkChanged() {
+        invalidateState()
+    }
+
+    internal var dlna: Casting? = null
+    internal var localPlay: ((Boolean) -> Boolean)? = null
+    internal var localSeek: ((Int, Long, Int) -> Boolean)? = null
+    internal var deferPrepare: (() -> Boolean)? = null
+
+    override fun handlePrepare(): com.google.common.util.concurrent.ListenableFuture<*> =
+        if (deferPrepare?.invoke() == true) completion(null) else super.handlePrepare()
+
+    fun refreshCast() = invalidateState()
+
+    private fun completion(job: kotlinx.coroutines.Job?): com.google.common.util.concurrent.ListenableFuture<*> {
+        val future = com.google.common.util.concurrent.SettableFuture.create<Void>()
+        if (job == null) future.set(null) else job.invokeOnCompletion { future.set(null) }
+        return future
+    }
+
+    override fun handleSetPlayWhenReady(playWhenReady: Boolean): com.google.common.util.concurrent.ListenableFuture<*> {
+        if (localPlay?.invoke(playWhenReady) == true) return completion(null)
+        val cast = dlna?.takeIf { it.remoteActive } ?: return super.handleSetPlayWhenReady(playWhenReady)
+        return completion(cast.setRemotePlaying(playWhenReady))
+    }
+
+    override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): com.google.common.util.concurrent.ListenableFuture<*> {
+        val cast = dlna?.takeIf { it.remoteActive }
+        if (cast != null && mediaItemIndex == getPlayer().currentMediaItemIndex && positionMs >= 0 &&
+            seekCommand in listOf(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, Player.COMMAND_SEEK_BACK,
+                Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SEEK_TO_MEDIA_ITEM)) {
+            return completion(cast.sessionSeek(positionMs))
+        }
+        if (localSeek?.invoke(mediaItemIndex, positionMs, seekCommand) == true) return completion(null)
+        return super.handleSeek(mediaItemIndex, positionMs, seekCommand)
+    }
+
     override fun getState(): State {
-        val state = super.getState()
+        val local = super.getState()
+        val clock = dlna?.clock
+        val state = if (clock == null || local.playerError != null || local.timeline.isEmpty) local else {
+            val duration = getPlayer().duration
+            val position = PositionSupplier { clock.at(android.os.SystemClock.elapsedRealtime(), duration) }
+            local.buildUpon()
+                .setPlayWhenReady(clock.playing, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                .setPlaybackState(if (clock.preparing) Player.STATE_BUFFERING else Player.STATE_READY)
+                .setPlaybackParameters(androidx.media3.common.PlaybackParameters.DEFAULT)
+                .setContentPositionMs(position)
+                .setContentBufferedPositionMs(position)
+                .setTotalBufferedDurationMs(PositionSupplier.ZERO)
+                .build()
+        }
         val mediaId = getPlayer().currentMediaItem?.mediaId ?: return state
         val colorOs = colorOsLyrics?.takeIf { it.mediaId == mediaId }?.text
         val line = bluetoothLyric?.takeIf { it.mediaId == mediaId }?.text
@@ -54,6 +115,9 @@ internal class SessionLyricsPlayer(player: Player) : ForwardingSimpleBasePlayer(
 
         val base = state.currentMetadata
         val metadata = base.buildUpon()
+        val uri=getPlayer().currentMediaItem?.mediaMetadata?.artworkUri
+        if (uri!=null && uri.toString()==artworkKey && artworkBytes!=null)
+            metadata.setArtworkData(artworkBytes,androidx.media3.common.MediaMetadata.PICTURE_TYPE_FRONT_COVER)
         if (saved != null) {
             val heart = androidx.media3.common.HeartRating(saved)
             metadata.setUserRating(heart)

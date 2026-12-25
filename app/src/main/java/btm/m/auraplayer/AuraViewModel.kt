@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer
 
 import android.Manifest
@@ -30,6 +31,16 @@ import btm.m.auraplayer.lyrics.LlmTranslationCacheEntry
 import btm.m.auraplayer.lyrics.LlmTranslationConfig
 import btm.m.auraplayer.lyrics.LlmTranslator
 import btm.m.auraplayer.playback.PlaybackService
+import btm.m.auraplayer.playback.queueSlot
+import btm.m.auraplayer.playback.adjacentSlot
+import btm.m.auraplayer.playback.QueueProbe
+import btm.m.auraplayer.playback.insufficientQuality
+import btm.m.auraplayer.playback.noSourceAudio
+import btm.m.auraplayer.playback.queueMode
+import btm.m.auraplayer.playback.nextQueueMode
+import btm.m.auraplayer.playback.applyQueueMode
+import btm.m.auraplayer.playback.replayIndex
+import btm.m.auraplayer.playback.SEQUENTIAL
 import btm.m.auraplayer.playback.PLAYBACK_SPEED_RANGE
 import btm.m.auraplayer.playback.SleepTimerEnd
 import btm.m.auraplayer.ui.tr
@@ -53,8 +64,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private data class HeartbeatQueue(
         val items: List<MediaItem>, val index: Int, val positionMs: Long, val content: CloudPlaylistContent?,
     )
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private companion object {
+        // More than one activity may observe one MediaSession. Only the queue owner
+        // may replace a failed transport or dispatch the next plugin.
+        val playbackObservers = mutableListOf<java.lang.ref.WeakReference<AuraViewModel>>()
         var originalHeartbeatQueue: HeartbeatQueue? = null
         var roamingModeActive: Boolean = false
         var lastExitedRoamingAtMs: Long = 0L
@@ -66,10 +81,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     internal val favoriteSamples = FavoriteSamples()
     internal fun knownLikedSongs(): List<Song> = if (account == null || !cloudLikesReady) emptyList()
         else knownSongs.values.filter { it.netease && it.id in cloudLikedIds }.take(500)
+    internal val regularKugouAccount = CatalogAccount(app, KG_APP, viewModelScope)
     internal val conceptAccount = CatalogAccount(app, KG, viewModelScope)
     internal val sodaAccount = CatalogAccount(app, QS, viewModelScope)
     private val extraAccounts = listOf(KW,BD).associateWith { CatalogAccount(app,it,viewModelScope) }
-    internal fun catalogAccount(id:String) = when(id) { KG -> conceptAccount; QS -> sodaAccount; else -> extraAccounts.getValue(id) }
+    internal fun catalogAccount(id:String) = when(id) { KG -> conceptAccount; KG_APP -> regularKugouAccount; QS -> sodaAccount; else -> extraAccounts.getValue(id) }
     val settings get() = app.settings
     val history get() = app.history
     val lyricBookmarks get() = app.lyricBookmarks
@@ -169,9 +185,14 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private var queueFillRetryAtMs = 0L
     private var queueFillLastTrackKey: String? = null
     private var queueFillSameTrackCount = 0
-    private var cloudQueue: CloudPlaylistContent? = null
+    private val shuffledFeedVisits = hashSetOf<String>()
+    private var recommendationQueue by mutableStateOf<RecommendationQueue?>(null)
+    private var activeCloudContent by mutableStateOf<CloudPlaylistContent?>(null)
+    private var cloudQueue: CloudPlaylistContent?
+        get() = activeCloudContent
         set(value) {
-            field = value
+            activeCloudContent = value
+            shuffledFeedVisits.clear()
             queueLocalKeys = emptySet()
             queueFillFailures = 0
             queueFillRetryAtMs = 0L
@@ -222,8 +243,14 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     fun rememberSongForLyrics(song: btm.m.auraplayer.data.Song) { knownSongs[song.key] = song }
     fun songForLyrics(key: String): btm.m.auraplayer.data.Song? = knownSongs[key] ?: current?.takeIf { it.key == key }
     private var localPosition by mutableLongStateOf(0L)
+    private var castTick by mutableLongStateOf(0L)
+    internal fun remotePosition(): Long? =
+        activeCast?.clock?.at(android.os.SystemClock.elapsedRealtime(), duration)
     var position:Long
-        get() = activeCast?.state?.value?.position ?: localPosition
+        get() {
+            val cast = activeCast ?: return localPosition
+            return cast.clock?.at(castTick, duration) ?: cast.state.value.position
+        }
         private set(value) { localPosition=value }
     var duration by mutableLongStateOf(0L); private set
     internal val mixEdition = MixEdition()
@@ -242,6 +269,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     var platformDownloadIssue by mutableStateOf(""); private set
     var downloadBusy by mutableStateOf(false); private set
     var downloadedSongs by mutableStateOf<List<Song>>(emptyList()); private set
+    internal var savedAudioDetails by mutableStateOf<Map<String,String>>(emptyMap()); private set
     private val downloadsPreferences = btm.m.auraplayer.download.MusicDownloads.completedPreferences(application)
     private var downloadsRefresh: Job? = null
     private val downloadsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> refreshDownloadedSongs() }
@@ -309,20 +337,15 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         roamingRefreshJob?.cancel()
         roamingLoadMoreJob?.cancel()
         if (playbackMode == HEARTBEAT_PLAYBACK_MODE || playbackMode == ROAMING_PLAYBACK_MODE) playbackMode = 0
+        detachRecommendations()
         cloudQueue = null
         val queueSongs = if (!song.cloud && sortedSongs.any { it.key == song.key }) sortedSongs else listOf(song)
         val startIndex = queueSongs.indexOfFirst { it.key == song.key }.coerceAtLeast(0)
         knownSongs.putAll(queueSongs.associateBy { it.key })
         val items = queueSongs.map { mediaItem(it, 0L) }
-        playbackMode = when {
-            player.repeatMode == Player.REPEAT_MODE_ONE -> 2
-            player.shuffleModeEnabled -> 1
-            else -> 0
-        }
-        player.setMediaItems(items, startIndex, targetPosition)
+        playbackMode = player.queueMode()
+        startQueue(player, items, song, startIndex, targetPosition)
         position = targetPosition
-        player.prepare()
-        player.play()
         return true
     }
     var lyricsLoading by mutableStateOf(false); private set
@@ -345,9 +368,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     var searchHasMore by mutableStateOf(false); private set
     var searchLoadingMore by mutableStateOf(false); private set
     var searchLoadMoreFailed by mutableStateOf(false); private set
+    private var mixCursors = emptyMap<String,Int>()
+    private var mixRetrying = emptySet<String>()
     private var cloudSearchOffset = 0
     private var searchJob: Job? = null
     private var cloudJob: Job? = null
+    private var pendingLibraryRefresh = false
     private var scanJob: Job? = null
     private var catalogSearchOverride by mutableStateOf<String?>(null)
     internal val searchSource: String get() = catalogSearchOverride ?: settings.value.cloudSearchSource
@@ -378,6 +404,14 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private var kugouLikedOwner: String? = null
     private var kugouLikedJob: Job? = null
     private var kugouLikedSyncedRevision = -1
+    var kugouAppLikedSongs by mutableStateOf<List<Song>>(emptyList()); private set
+    var kugouAppLikedKeys by mutableStateOf<Set<String>>(emptySet()); private set
+    var kugouAppLikedLoading by mutableStateOf(false); private set
+    private var kugouAppMutedLikes by mutableStateOf<Set<String>>(emptySet()); private set
+    private var kugouAppMutedOwner: String? = null
+    private var kugouAppLikedOwner: String? = null
+    private var kugouAppLikedJob: Job? = null
+    private var kugouAppLikedSyncedRevision = -1
     private fun refreshKugouLiked(force: Boolean = false) {
         if (!cloudEnabled || !conceptAccount.saved || conceptAccount.profile == null ||
             KG !in settings.value.activePlatforms) return
@@ -423,6 +457,76 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         kugouLikedOwner = null; kugouLikedSyncedRevision = -1; kugouLikedLoading = false
         kugouMutedLikes = emptySet(); kugouMutedOwner = null
     }
+    private fun refreshKugouAppLiked(force: Boolean = false) {
+        val account = regularKugouAccount
+        if (!cloudEnabled || !account.saved || account.profile == null ||
+            KG_APP !in settings.value.activePlatforms) return
+        if (!force && kugouAppLikedOwner == account.profile?.id &&
+            kugouAppLikedSyncedRevision == account.revision) return
+        if (!force && kugouAppLikedJob?.isActive == true && kugouAppLikedOwner == account.profile?.id &&
+            kugouAppLikedSyncedRevision == account.revision) return
+        kugouAppLikedLoading = true
+        val generation = cloudGeneration
+        kugouAppLikedJob?.cancel()
+        kugouAppLikedJob = viewModelScope.launch {
+            try {
+                val owner = account.profile?.id ?: return@launch
+                val liked = account.profile?.lists?.firstOrNull { it.liked } ?: return@launch
+                val rows = LinkedHashMap<String, Song>()
+                var offset = 0
+                var pages = 0
+                while (pages < 8 && rows.size < 600) {
+                    val page = runCatching { account.tracks(liked, offset) }.getOrNull() ?: break
+                    page.items.forEach { rows.putIfAbsent(it.key, it) }
+                    pages++
+                    if (!page.hasMore || page.items.isEmpty() || page.nextOffset <= offset) break
+                    offset = page.nextOffset
+                }
+                if (generation == cloudGeneration && account.saved && account.profile?.id == owner) {
+                    if (kugouAppMutedOwner != owner) loadKugouAppMuted(owner)
+                    kugouAppLikedSongs = rows.values.toList()
+                    kugouAppLikedKeys = rows.keys.toSet()
+                    kugouAppLikedOwner = owner
+                    kugouAppLikedSyncedRevision = account.revision
+                    refreshSystemHeart()
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* read-only fallback */ }
+            finally { kugouAppLikedLoading = false }
+        }
+    }
+    private fun clearKugouAppLiked() {
+        kugouAppLikedJob?.cancel(); kugouAppLikedJob = null
+        kugouAppLikedSongs = emptyList(); kugouAppLikedKeys = emptySet()
+        kugouAppLikedOwner = null; kugouAppLikedSyncedRevision = -1; kugouAppLikedLoading = false
+        kugouAppMutedLikes = emptySet(); kugouAppMutedOwner = null
+    }
+    private fun loadKugouAppMuted(owner: String?) {
+        val stored = runCatching {
+            val all = CatalogClient.prefs(app).getStringSet("kgapp.likedMuted", emptySet()).orEmpty()
+            all.mapNotNull { entry ->
+                val cut = entry.indexOf('\t')
+                if (cut < 0) entry else if (entry.substring(0, cut) == owner) entry.substring(cut + 1) else null
+            }.toSet()
+        }.getOrDefault(emptySet())
+        kugouAppMutedOwner = owner
+        kugouAppMutedLikes = stored
+    }
+    private fun storeKugouAppMuted(muted: Set<String>) {
+        kugouAppMutedLikes = muted
+        val owner = kugouAppMutedOwner
+        runCatching {
+            val prefs = CatalogClient.prefs(app)
+            val all = prefs.getStringSet("kgapp.likedMuted", emptySet()).orEmpty()
+            val kept = all.filter { entry ->
+                val cut = entry.indexOf('\t')
+                if (cut < 0) owner == null else owner != null && entry.substring(0, cut) == owner
+            }
+            prefs.edit().putStringSet("kgapp.likedMuted", (kept + muted.map { if (owner == null) it else "$owner\t$it" }).toSet()).apply()
+        }
+    }
+    internal fun kugouAppCloudLiked(key:String):Boolean = key in kugouAppLikedKeys && key !in kugouAppMutedLikes
+
     var followedArtistStates by mutableStateOf<Map<Long, Boolean>>(emptyMap()); private set
     private val followingArtists = mutableSetOf<Long>()
     var subscribedAlbums by mutableStateOf<List<CatalogAlbum>>(emptyList()); private set
@@ -445,7 +549,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     /** 最近一次云端写失败提示（供 UI 反馈，不改变原有错误对话框）。 */
     var cloudWriteMessage by mutableStateOf(""); private set
     fun dismissCloudWriteMessage() { cloudWriteMessage = "" }
-    private val playlistWrites = mutableSetOf<Pair<PlaylistRef, String>>()
+    private val writeByKey = mutableSetOf<String>()
     internal val showLocalCloudUpload get() = cloudEnabled && settings.value.neteaseShowCloudUpload
     internal var neteaseCloudUploadProgress by mutableStateOf<Pair<Int, Int>?>(null); private set
     private var neteaseCloudUploadJob: Job? = null
@@ -955,14 +1059,19 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val base = DefaultUpgrade.rank(info) ?: return
         upgradeChecked = true
         val target = defaultFor(song)
-        if (!DefaultUpgrade.shouldAutoProbe(base, target, sourceInput)) return
+        if (!DefaultUpgrade.shouldAutoProbe(base, target, sourceInput) || QueueProbe.offline(app)) return
         val slot = player.currentMediaItemIndex
         val priorToken = lastTransport
+        val priorId = player.currentMediaItem?.mediaMetadata?.extras?.getLong("transportId")
+        val epoch=recoveryQueue.epoch
         val sourceTrack = playbackAttempt?.takeIf { it.token == priorToken }?.sourceTrack
+            ?: playingRoute?.takeIf { sourceInput && it.original.key==song.key }?.source
         // Membership protects the working official stream, not a fallback from a failed request.
         fun eligible() = ManualQuality.automaticAllowed(hasPlaybackMembership(song),
-            FusionSearch.matching(this, song), sourceTrack != null && playbackAttempt?.token == priorToken)
-        fun valid() = cloudEnabled && eligible() && MixRank.source(song) in settings.value.activePlatforms &&
+            FusionSearch.matching(this, song), sourceTrack != null && (sourceInput || playbackAttempt?.token == priorToken))
+        fun valid() = controller===player && ownsPlayback() && activeCast==null && recoveryQueue.epoch==epoch &&
+            player.currentMediaItem?.mediaMetadata?.extras?.getLong("transportId")==priorId &&
+            cloudEnabled && eligible() && MixRank.source(song) in settings.value.activePlatforms &&
             app.getSharedPreferences("fusion.tools",0).getBoolean("match",true) &&
             player.currentMediaItemIndex == slot && player.currentMediaItem?.mediaId == song.key &&
             player.isPlaying && player.playerError == null && lastTransport == priorToken &&
@@ -975,6 +1084,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             if (!valid()) return@launch
             val wanted = qualityName(target, song.isQq)
             AppJournal.record(AppEvent.SOURCE_PREPARE, MixRank.source(song), target.ordinal)
+            AppJournal.activity("QUALITY_PLAN","sid=${MusicSourceLog.session} provider=${btm.m.auraplayer.playback.playbackProvider(song.key)} action=auto slot=$slot base=$base target=${target.level} policy=${RoutePolicy.get(app)} goal=${ListeningGoal.get(app)}")
             val pick = try {
                 DefaultUpgrade.find(this@AuraViewModel, song, target, base, sourceTrack, independentOnly, ::valid)
             } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -989,7 +1099,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 Toast.makeText(app, "低于默认 $wanted，未找到更合适的同版录音，保留当前音质", Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            val back = PlaybackService.activeInstance?.currentTransport(song.key, slot) ?: run {
+            val back = PlaybackService.activeInstance?.currentTransport(song.key, slot)
+                ?.takeIf { it.mediaMetadata.extras?.getLong("transportId")==priorId } ?: run {
                 AppJournal.record(AppEvent.SOURCE_CANCELLED, MixRank.source(song), target.ordinal)
                 return@launch
             }
@@ -1004,11 +1115,24 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     private var rescue: Job? = null
+    private var findingAudio by mutableStateOf(false)
+    internal val audioLoading: Boolean get() = activeCast == null && !localPlaying &&
+        (findingAudio || (localRequested && buffering) || recoveringAudio || replacingShortAudio)
+    private var recoveringAudio by mutableStateOf(false)
+    private fun recoverAudio(block: suspend CoroutineScope.() -> Unit): Job {
+        val work = viewModelScope.launch(start = CoroutineStart.LAZY, block = block)
+        rescue = work
+        recoveringAudio = true
+        work.invokeOnCompletion { if (rescue === work) recoveringAudio = false }
+        work.start()
+        return work
+    }
     internal var playbackIssue by mutableStateOf<PlaybackIssue?>(null)
         private set
 
     private fun PlaybackIssue.isCurrent(player: Player) = matches(
-        player.currentMediaItem?.mediaId, player.currentMediaItemIndex, player.playerError?.timestampMs
+        player.currentMediaItem?.mediaId, player.currentMediaItemIndex,
+        if (fault == PlaybackFault.LENGTH && player.playerError == null && !player.playWhenReady) timestamp else player.playerError?.timestampMs
     )
 
     internal fun dismissPlaybackIssue(issue: PlaybackIssue?) {
@@ -1040,8 +1164,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         resetTransportOnRetry = false
         // If this user-initiated prepare fails, move straight to a different catalogue.
         userRetry = if (song.cloud) song.key to index else null
-        player.prepare()
-        player.play()
+        requestSlot(player,index,QueueAction.RETRY)
+        if (canRouteFirst(song) && item.mediaMetadata.extras?.getBoolean("manualDecode") != true && manualTarget == null) {
+            moveSlot(player, index, true, player.currentPosition.coerceAtLeast(0L), refresh = true)
+        } else {
+            player.prepare()
+            player.play()
+        }
     }
 
     private var userRetry: Pair<String,Int>? = null
@@ -1052,17 +1181,21 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private var rescuedKey: String? = null
     private var rescueOriginal: Song? = null
     private val rescueTried = mutableSetOf<String>()
-    private val returnRoutes = ReturnRoutes()
+    private val tierRetried = mutableSetOf<String>()
+    private val returnRoutes get() = app.returnRoutes
     private var returnedInput: ReturnRoutes.Route? = null
     private var independentOnly = false
-    private var attemptSerial = android.os.SystemClock.elapsedRealtime()
+    private var attemptSerial = 0L
+    private fun nextTransportId(): Long = InputTransport.nextId().also { attemptSerial = it }
     private data class PendingInput(val token: Long, val target: StreamQuality, val original: MediaItem?,
                                     val position: Long, val priorAttempt: PlaybackAttempt?, val above: Int? = null,
-                                    val manualBase: Int? = null, val officialCatalog:Boolean = false)
+                                    val manualBase: Int? = null, val officialCatalog:Boolean = false, val rematch:Boolean = false,
+                                    val require24Bit:Boolean = false)
     private var pendingInput: PendingInput? = null
     private var lastTransport: Long? = null
     private var lastMeasured: androidx.media3.common.Format? = null
     internal var sourceInput by mutableStateOf(false); private set
+    internal var playingRoute by mutableStateOf<ReturnRoutes.Route?>(null); private set
     internal var inputSummary by mutableStateOf(""); private set
     internal var inputRequest by mutableStateOf(""); private set
     internal var inputCode by mutableStateOf(""); private set
@@ -1071,12 +1204,20 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     internal var fallbackPreference by mutableStateOf<StreamQuality?>(null); private set
     internal val measuredInput: AudioDetails?
         get() = streamInfo?.let { AudioDetails(it.codec, it.sampleRate, it.bits, it.bitrate) }
+    private fun declaredPlaybackCodes(song: Song): List<MusicQuality> {
+        if (!song.cloud || !cloudEnabled) return emptyList()
+        val plan=PlaybackInputs.plan(song,settings.value.activePlatforms,FusionSearch.matching(this,song),
+            FusionScript.playbackPlugins(app))
+        return CatalogClient.declaredCodes(app,plan.targets+MixRank.source(song),plan.ordered)
+    }
     internal val playbackLevels: List<btm.m.auraplayer.playback.CloudQuality>
         get() {
-            if (!sourceInput) return qualityDetails.ifEmpty { btm.m.auraplayer.ui.player.streamQuality(streamInfo)?.let(::listOf).orEmpty() }
-            // These are playback choices, not the original platform's downloadable formats.
-            return (qualityDetails.map { it.quality } + StreamQuality.entries.take(5)).distinct().sorted()
-                .map { btm.m.auraplayer.playback.CloudQuality(it, AudioDetails()) }
+            val song = current ?: return emptyList()
+            val codes = declaredPlaybackCodes(song)
+            val declared = codes.filterNot { it==MusicQuality.FLAC24BIT }.map(PlaybackSelection::level)
+            val platform = if (sourceInput) qualityDetails.map { it.copy(audio=AudioDetails()) }
+                else qualityDetails.ifEmpty { btm.m.auraplayer.ui.player.streamQuality(streamInfo)?.let(::listOf).orEmpty() }
+            return PlaybackSelection.menu(platform,declared,decodedQuality,MusicQuality.FLAC24BIT in codes)
         }
     private fun updateInput(player: Player) {
         val song = current
@@ -1097,7 +1238,22 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             streamInfo = null
         }
         sourceInput = temporary
+        playingRoute = returnRoutes.get(token,song?.key)
         if (!temporary) {
+            val replay=if(song!=null && song.key==item?.mediaId && player.playbackState==Player.STATE_READY && player.playerError==null)
+                PlaybackService.activeInstance?.currentTransport(song.key,player.currentMediaItemIndex)?.localConfiguration?.uri
+                    ?.let { btm.m.auraplayer.playback.ReplayCache.played(it) } else null
+            if(replay!=null && song!=null) {
+                // The queue keeps the catalogue URI. Restore the real source and edition so
+                // quality selection and “wrong recording” work even after a process restart.
+                sourceInput=replay.source.isNotBlank()
+                playingRoute=replay.route(song)
+                streamInfo=replay.info
+                matchedQuality=if(sourceInput) SourceQuality.decoded(replay.info) else null
+                inputSummary=if(sourceInput) SourceQuality.detail(AudioDetails(replay.info.codec,
+                    replay.info.sampleRate,replay.info.bits,replay.info.bitrate)) else ""
+                return
+            }
             streamInfo = if (song?.isCatalog == true) {
                 if (player.playbackState != Player.STATE_READY || player.playerError != null) null
                 else audioFormat?.let { format ->
@@ -1134,19 +1290,27 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         lastMeasured = input
         val audio = AudioDetails().withFormat(input)
         val actual = SourceQuality.measured(audio)
+        val source=extras.getString("sourceTag")?.removePrefix("script:")
+        if(source!=null)SourceHealth.live.issuedRoute(source,extras.getString("routeDigest"))?.let { route ->
+            SourceHealth.live.decoded(route,SourceQuality.detail(audio))
+        }
         matchedQuality = actual
         streamInfo = SourceQuality.stream(audio)
         inputSummary = SourceQuality.detail(audio)
         val pending = pendingInput?.takeIf { it.token == token } ?: return
         pendingInput = null
-        val autoMiss = pending.above != null && !DefaultUpgrade.closer(pending.above,
-            actual?.ordinal, pending.target,
-            if (NetworkTrafficPolicy.isMetered(app)) playbackPreferences.cellularQuality else null)
-        val manualMiss = DefaultUpgrade.keepPlaying(pending.manualBase, actual?.ordinal, pending.target) ||
-            (pending.officialCatalog && actual != pending.target)
-        val mismatch = song.duration > 0 && player.duration > 0 &&
-            kotlin.math.abs(player.duration - song.duration) > 6000L
-        if (pending.original != null && (autoMiss || manualMiss || mismatch)) {
+        val approved = if (pending.officialCatalog)
+            ManualQuality.keepOfficialCandidate(pending.manualBase,actual?.ordinal,pending.target)
+        else PlaybackSelection.accepts(pending.target,actual?.ordinal,pending.above ?: pending.manualBase,
+            pending.above==null,pending.rematch,ListeningGoal.get(app)==ListeningGoal.EXACT,
+            if(NetworkTrafficPolicy.isMetered(app)) playbackPreferences.cellularQuality else null,pending.require24Bit,audio.bits)
+        val mismatch = wrongRecordingLength(song.duration,player.duration)
+        val operation=extras.getString("sourceOp") ?: source?.let { SourceHealth.live.operation(it,extras.getString("routeDigest")) }
+        val action=if(pending.above!=null) "auto" else if(pending.rematch) "rematch" else "manual"
+        AppJournal.activity("QUALITY_RESULT","sid=${MusicSourceLog.session} provider=${btm.m.auraplayer.playback.playbackProvider(song.key)} op=${operation ?: "-"} transport=$token action=$action target=${if(pending.require24Bit) "flac24bit" else pending.target.level} actual=${actual?.level ?: "unknown"} accepted=${approved && !mismatch} lengthMismatch=$mismatch bits=${audio.bits} hz=${audio.sampleRate} bps=${audio.bitrate}")
+        MusicSourceLog.resolve("switch decoded op=${operation ?: "-"} transport=$token target=${pending.target.level} actual=${actual?.level ?: "unknown"} format=$inputSummary accepted=${approved && !mismatch} lengthMismatch=$mismatch")
+        if (pending.original != null && (!approved || mismatch)) {
+            if(mismatch) SourceHealth.live.reject(extras.getString("routeDigest"),true)
             val slot = player.currentMediaItemIndex
             AppJournal.record(AppEvent.SOURCE_REJECTED, MixRank.source(song), actual?.ordinal ?: -1)
             val at = maxOf(player.currentPosition, pending.position)
@@ -1164,17 +1328,20 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             Toast.makeText(app, "候选音质或时长不符，已恢复原播放", Toast.LENGTH_SHORT).show()
             return
         }
-        if (pending.officialCatalog && actual == pending.target && ManualQuality.needsVerification(song.provider))
+        if (approved && !mismatch) observeAttempt(player)
+        if (pending.officialCatalog && actual != null && ManualQuality.needsVerification(song.provider))
             CatalogClient.setQuality(app,song.provider,pending.target)
         val wanted = qualityName(pending.target, song.isQq)
         val label = actual?.let { qualityName(it, song.isQq) }
-        val event = when (actual) {
-            null -> AppEvent.SOURCE_UNVERIFIED
-            pending.target -> AppEvent.SOURCE_READY
+        val event = when {
+            actual == null -> AppEvent.SOURCE_UNVERIFIED
+            actual == pending.target || pending.require24Bit -> AppEvent.SOURCE_READY
             else -> AppEvent.SOURCE_FALLBACK
         }
         AppJournal.record(event, MixRank.source(song), actual?.ordinal)
         val message = when {
+            pending.require24Bit -> "已匹配 24 位无损 · $inputSummary"
+            pending.target > StreamQuality.HIRES -> "已请求 $wanted · 实测 $inputSummary · 特殊音效未确认"
             pending.above != null -> "默认 $wanted · 已匹配同版录音 $label · $inputSummary"
             label == null && audio.bitrate in 32000..111999 ->
                 "未匹配 $wanted，已播放相近版本 · $inputSummary"
@@ -1195,21 +1362,206 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         rescuedKey = null
         rescueOriginal = null
         rescueTried.clear()
+        tierRetried.clear()
         independentOnly = false
         playbackAttempt = null
     }
-    private fun observeAttempt(player: Player, failed: Boolean = false) {
+    private var checkedDurationToken:Long?=null
+    private var durationRecovery:Job?=null
+    private var replacingShortAudio by mutableStateOf(false)
+
+    private fun claimPlayback() {
+        playbackObservers.removeAll { it.get() == null || it.get() === this }
+        val reference = java.lang.ref.WeakReference(this)
+        playbackObservers.add(reference)
+        history.mediaOwner = reference
+    }
+
+    private fun ownsPlayback() = history.mediaOwner?.get() === this
+
+    // Early header rejection and an unexpected decoded length use identical recovery rules.
+    private suspend fun nextInput(song: Song, prior: Song, item: MediaItem, policy: RoutePolicy,
+                                  attempted: Set<String>, retryTier: Boolean): PlaybackInputs.Hit? {
+        val extras = item.mediaMetadata.extras
+        val digest = extras?.getString("routeDigest")
+        val tag = extras?.getString("sourceTag")
+        if(tag!=null && digest!=null && extras.getBoolean("alternateTier")!=true &&
+            skipPrefs.getBoolean("match",true)) {
+            // A bad media URL belongs to one route. A multi-platform source may still
+            // supply the same recording on another site, including at the target tier.
+            val hit=PlaybackInputs.resolve(app,song,policy,minOf(4600L,recoveryQueue.repairRemaining),
+                skip=attempted-tag,excludeDigest=digest,prior=prior)
+            if(hit!=null)return hit
+        }
+        if (retryTier && tag != null && extras.getBoolean("alternateTier") != true &&
+            MixRank.source(prior) in settings.value.activePlatforms) {
+            val alternate = withContext(Dispatchers.IO) {
+                FusionScript.orderedSources(app).firstOrNull { it.ready && it.tag == tag }?.let {
+                    FusionScript.resolve(app, prior, only=it, budgetMs=3200L, origin=song,
+                        excludeDigest=digest, alternateTier=true)
+                }
+            }
+            if (alternate != null) return PlaybackInputs.Hit(prior, alternate)
+        }
+        return PlaybackInputs.resolve(app, song, policy, 6500L, skip=attempted, excludeDigest=digest, prior=prior)
+    }
+
+    private fun withRejectedInputs(item: MediaItem, attempted: Set<String>): MediaItem {
+        if (attempted.isEmpty()) return item
+        val metadata = item.mediaMetadata
+        val extras = android.os.Bundle(metadata.extras ?: android.os.Bundle()).apply {
+            putStringArrayList("rejectedSources", ArrayList(attempted))
+        }
+        return item.buildUpon().setMediaMetadata(metadata.buildUpon().setExtras(extras).build()).build()
+    }
+
+    private fun checkStreamLength(player:Player):Boolean {
+        val item=player.currentMediaItem ?: return false
+        val extras = item.mediaMetadata.extras
+        val token = extras?.takeIf { it.containsKey("sourceAttempt") }?.getLong("sourceAttempt")
+        // A same-song replacement need not emit onMediaItemTransition. Bind the
+        // current attempt by the transport token, never by title or queue index alone.
+        val route = token?.let { id ->
+            playbackAttempt?.takeIf { it.token == id && it.song.key == item.mediaId }
+                ?: returnRoutes.get(id, item.mediaId)?.takeIf { it.tag.startsWith("script:") }?.let {
+                    PlaybackAttempt(it.original, it.tag, id, it.source).also { attempt -> playbackAttempt = attempt }
+                }
+        }
+        if (route == null) {
+            if (!player.playWhenReady || player.playbackState != Player.STATE_READY || activeCast != null || pendingInput != null) return false
+            val original = knownSongs[item.mediaId] ?: return false
+            if (!original.cloud || !wrongRecordingLength(original.duration, player.duration)) return false
+            // Some catalogues return a playable preview even after an adapter has
+            // returned another preview. Never mark either as a complete recording.
+            val slot = player.currentMediaItemIndex
+            val length = player.duration
+            val at = player.currentPosition.coerceAtLeast(0L)
+            val previous = extras?.getStringArrayList("rejectedSources").orEmpty().toSet() +
+                extras?.getStringArrayList("sourceChain").orEmpty() + listOfNotNull(extras?.getString("sourceTag"))
+            val transport = extras?.takeIf { it.containsKey("transportId") }?.getLong("transportId")
+            val engineMs = PlaybackService.activeInstance?.readyDuration(item.mediaId, slot, transport)
+            MusicSourceLog.resolve("durationRejected expected=" + original.duration + " actual=" + length +
+                " platform=" + MixRank.source(original) + " tried=" + previous.size + " engineMs=$engineMs transport=$transport")
+            player.pause()
+            durationRecovery?.cancel()
+            val work = viewModelScope.launch(start=CoroutineStart.LAZY) {
+                val allowMatch = FusionSearch.playbackMatching(this@AuraViewModel,original)
+                val policy = RoutePolicy.get(app)
+                val direct = if (previous.isEmpty() && cloudEnabled && MixRank.source(original) in settings.value.activePlatforms &&
+                    FusionScript.directCount(app,original)>0 && (allowMatch || policy!=RoutePolicy.PLATFORM)) {
+                    withContext(Dispatchers.IO) { FusionScript.resolve(app,original,budgetMs=6500L) }
+                } else null
+                var matched: Song? = null
+                val candidate = direct ?: if (allowMatch && item.mediaMetadata.extras?.containsKey("restartUri")!=true) {
+                    try { withTimeoutOrNull(8500L) {
+                        FusionSearch.fallback(this@AuraViewModel,original,previous + original.key,otherFirst=true) { matched=it }
+                    } } catch(e:CancellationException){throw e} catch(_:Exception){null}
+                } else null
+                ensureActive()
+                if (!ownsPlayback() || controller !== player || player.currentMediaItemIndex!=slot || player.currentMediaItem!=item ||
+                    player.playWhenReady || player.playerError!=null || activeCast!=null) return@launch
+                if (candidate != null && policy==RoutePolicy.get(app) && cloudEnabled &&
+                    (direct!=null || FusionSearch.playbackMatching(this@AuraViewModel,original)) &&
+                    (!candidate.provider.startsWith("script:") || FusionScript.sources(app).any { it.ready && it.tag==candidate.provider })) {
+                    val replacement=matchedMediaItem(original,candidate,sourceTrack=matched)
+                    player.replaceMediaItem(slot,replacement)
+                    player.seekTo(slot,if (at<length) at else 0L)
+                    player.prepare()
+                    player.play()
+                } else {
+                    lengthFailure(player,original,slot)
+                }
+            }
+            durationRecovery=work
+            replacingShortAudio=true
+            work.invokeOnCompletion { if(durationRecovery===work) replacingShortAudio=false }
+            work.start()
+            return true
+        }
+        if (route.token!=item.mediaMetadata.extras?.getLong("sourceAttempt") ||
+            route.song.key!=item.mediaId || pendingInput!=null || activeCast!=null ||
+            player.playbackState!=Player.STATE_READY || !player.playWhenReady ||
+            !wrongRecordingLength(route.song.duration,player.duration)) return false
+        if (checkedDurationToken==route.token) return durationRecovery?.isActive==true
+        checkedDurationToken=route.token
+        val slot=player.currentMediaItemIndex
+        val at=player.currentPosition.coerceAtLeast(0L)
+        val engineMs = PlaybackService.activeInstance?.readyDuration(item.mediaId, slot, route.token)
+        MusicSourceLog.resolve("durationRejected expected="+route.song.duration+" actual="+player.duration+" source="+route.tag+
+            " engineMs=$engineMs transport=" + route.token)
+        observeAttempt(player,failed=true)
+        player.pause()
+        val tried=item.mediaMetadata.extras?.getStringArrayList("sourceChain").orEmpty().toSet()+rescueTried+route.tag
+        val digest=item.mediaMetadata.extras?.getString("routeDigest")
+        SourceHealth.live.reject(digest,wrongVersion=true)
+        durationRecovery?.cancel()
+        val initial = item.mediaMetadata.extras?.getBoolean("initialInput") == true
+        val policy = RoutePolicy.get(app)
+        val work = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            fun unchanged()=ownsPlayback() && controller===player && player.currentMediaItemIndex==slot &&
+                player.currentMediaItem?.mediaMetadata?.extras?.getLong("sourceAttempt")==route.token &&
+                !player.playWhenReady && player.playerError==null && activeCast==null
+            if (!unchanged()) return@launch
+            val next=try {
+                when {
+                    initial && canRouteFirst(route.song) -> nextInput(route.song, route.sourceTrack, item,
+                        policy, tried, retryTier = true)
+                    FusionSearch.playbackMatching(this@AuraViewModel,route.song) ->
+                        FusionScript.resolve(app,route.sourceTrack,tried,origin=route.song,excludeDigest=digest)
+                            ?.let { PlaybackInputs.Hit(route.sourceTrack, it) }
+                    else -> null
+                }
+            } catch(e:CancellationException){throw e} catch(_:Exception){null}
+            if (!unchanged()) return@launch
+            ensureActive()
+            if (next!=null && policy == RoutePolicy.get(app) && FusionScript.playbackPlugins(app).any { it.tag==next.stream.provider } &&
+                MixRank.source(next.track) in settings.value.activePlatforms &&
+                ((next.track.key == route.song.key && canRouteFirst(route.song)) || FusionSearch.playbackMatching(this@AuraViewModel,route.song))) {
+                val replacement=if (initial) routedItem(mediaItem(route.song,sourceIdOf(item)),route.song,next.stream,
+                    recording=next.track,attempted=tried,alternateTier=next.stream.provider==route.tag)
+                else matchedMediaItem(route.song,next.stream,sourceTrack=next.track)
+                player.replaceMediaItem(slot,replacement)
+                player.seekTo(slot,if(at<route.song.duration) at else 0L)
+                player.prepare()
+                player.play()
+            } else if (RoutePolicy.get(app).allowsPlatform && item.mediaMetadata.extras?.getBoolean("initialInput")==true && cloudEnabled &&
+                MixRank.source(route.song) in settings.value.activePlatforms) {
+                clearRescue()
+                player.replaceMediaItem(slot, withRejectedInputs(mediaItem(route.song,sourceIdOf(item)), tried))
+                player.seekTo(slot,at)
+                player.prepare()
+                player.play()
+            } else {
+                resetTransportOnRetry = true
+                lengthFailure(player,route.song,slot)
+            }
+        }
+        durationRecovery = work
+        replacingShortAudio = true
+        work.invokeOnCompletion { if (durationRecovery === work) replacingShortAudio = false }
+        work.start()
+        return true
+    }
+
+    private fun observeAttempt(player: Player, failed: Boolean = false, remotePlaying:Boolean=false) {
         val item = player.currentMediaItem ?: return
+        if (!failed && pendingInput?.let { it.token==item.mediaMetadata.extras?.getLong("transportId") }==true) return
         matchedAttempt?.let { route ->
-            route.accept(item.mediaId, item.mediaMetadata.extras?.getLong("transportId"), player.isPlaying, failed)?.let {
+            route.accept(item.mediaId, item.mediaMetadata.extras?.getLong("transportId"), player.isPlaying && activeCast==null || remotePlaying, failed)?.let {
                 AppJournal.record(if (it) AppEvent.MATCH_PLAYING else AppEvent.MATCH_FAILED, route.tag)
             }
         }
         val attempt = playbackAttempt ?: return
         val token = item.mediaMetadata.extras?.getLong("sourceAttempt")
-        val success = attempt.accept(item.mediaId, token, player.isPlaying, failed) ?: return
+        val success = attempt.accept(item.mediaId, token, player.isPlaying && activeCast==null || remotePlaying, failed) ?: return
         FusionScript.sources(app).firstOrNull { it.enabled && it.tag == attempt.tag }?.let {
+            if (success) {
+                val route=SourceHealth.live.issuedRoute(it.key,item.mediaMetadata.extras?.getString("routeDigest"))
+                SourceHealth.live.success(it.key,FusionScript.platform(attempt.sourceTrack),route?.tier.orEmpty())
+                SourceHealth.live.opened(it.key,attempt.song,attempt.sourceTrack)
+            }
             FusionScript.outcome(app, attempt.sourceTrack, it, null, success)
+            MusicSourceLog.resolve("playback attempt " + (if (success) "ok" else "failed") + " transport=$token duration=" + player.duration + " source=${it.name} song=${attempt.sourceTrack.title.take(60)}")
         }
     }
     internal val transferSlots = AudioTransferSlots()
@@ -1217,30 +1569,160 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     internal val fileJobs = androidx.compose.runtime.mutableStateMapOf<String, Job>()
     private var warmNext: Job? = null
     private var firstRoute: Job? = null
-    private fun canRouteFirst(song:Song):Boolean =
-        song.cloud && !song.vip && activeCast==null && FusionSearch.matching(this,song) &&
-            FusionScript.hasInput(app,listOf(MixRank.source(song)))
-
-    private fun readyInput(song:Song,policy:RoutePolicy):Song? {
-        if((policy==RoutePolicy.PLATFORM && !RoutePolicy.fast(app,song)) || !canRouteFirst(song))return null
-        return FusionScript.warmInput(app,song)
-    }
-
-    // Prepare a transport without altering the currently playing track's rescue state.
-    private fun routedItem(base:MediaItem,song:Song,hit:Song,recording:Song=song):MediaItem {
-        val token=++attemptSerial
-        returnRoutes.put(token,ReturnRoutes.Route(song,recording,hit.provider,false))
-        val extras=android.os.Bundle(base.mediaMetadata.extras ?: android.os.Bundle()).apply {
-            putLong("transportId",token)
-            putLong("sourceAttempt",token)
-            putString("restartUri",base.localConfiguration?.uri?.toString() ?: song.uri)
-            putString("fallbackPreference",defaultFor(song).level)
-            putBoolean("initialInput",true)
+    private val routePrefs = application.getSharedPreferences("fusion.tools", 0)
+    private val sourcePrefs = application.getSharedPreferences("music_source", 0)
+    private val qualityPrefs = application.getSharedPreferences("aura.playback", 0)
+    private val catalogPrefs = CatalogClient.prefs(application)
+    private val qualityListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        // netease_quality and its legacy mirror are normally written in one edit.
+        when {
+            key == null -> refreshQueuedRoutes()
+            prefs === catalogPrefs && key.endsWith(".quality") -> {
+                val provider = key.removeSuffix(".quality")
+                if (provider in catalogSources) refreshQueuedRoutes(provider)
+            }
+            prefs === qualityPrefs -> when (key) {
+                "netease_quality" -> refreshQueuedRoutes("netease")
+                "quality" -> if (!prefs.contains("netease_quality")) refreshQueuedRoutes("netease")
+                "qq_quality" -> refreshQueuedRoutes(PROVIDER_QQ)
+                "cellular_quality" -> if (NetworkTrafficPolicy.isMetered(app)) refreshQueuedRoutes()
+            }
         }
-        val uri=android.net.Uri.parse(hit.uri).buildUpon().scheme("scriptmedia").fragment("input-$token").build()
-        return base.buildUpon().setUri(uri)
-            .setMediaMetadata(base.mediaMetadata.buildUpon().setExtras(extras).build()).build()
     }
+    private val routeListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == RoutePolicy.KEY || key == ListeningGoal.KEY || key == RoutePolicy.FAST || key == "match" ||
+            key == MUSIC_SOURCE_ENABLED_IDS_KEY || key == MUSIC_SOURCE_RECORDS_KEY) refreshQueuedRoutes()
+    }
+
+    // Leave the audible item alone. Already staged MediaItems otherwise bypass a new policy
+    // even though the URL cache itself checks the user's current order.
+    private fun refreshQueuedRoutes(provider: String? = null) {
+        if (!ownsPlayback()) return
+        val player = controller ?: return
+        fun affected(row: Song) = row.cloud && (provider == null || MixRank.source(row) == provider)
+        val next = player.nextMediaItemIndex
+        val refreshNext = next in 0 until player.mediaItemCount && next != player.currentMediaItemIndex &&
+            affected(songFor(player.getMediaItemAt(next)))
+        if (provider == null || refreshNext) warmNext?.cancel()
+        var reset = 0
+        for (slot in 0 until player.mediaItemCount) {
+            if (slot == player.currentMediaItemIndex) continue
+            val item = player.getMediaItemAt(slot)
+            val extras = item.mediaMetadata.extras ?: continue
+            if (!extras.containsKey("restartUri") && !extras.containsKey("rejectedSources")) continue
+            val row = songFor(item)
+            if (!affected(row)) continue
+            player.replaceMediaItem(slot, mediaItem(row, sourceIdOf(item)))
+            reset++
+        }
+        if (reset > 0) MusicSourceLog.resolve("reset staged=$reset policy=" + RoutePolicy.get(app))
+        if (findingAudio && firstRoute?.isActive == true && player.playbackState == Player.STATE_IDLE &&
+            player.currentMediaItem?.let { affected(songFor(it)) } == true) {
+            firstRoute?.cancel()
+            resumeSlot(player)
+        }
+        if (refreshNext && activeCast == null) {
+            PlaybackService.activeInstance?.refreshNextPlatform()
+            scheduleNext(player.currentMediaItem, immediate = true)
+        }
+    }
+    internal fun guestPlayback(song: Song): Boolean = when {
+        song.isQq -> !qqHasSession()
+        song.netease -> account == null
+        song.isCatalog -> !catalogLoggedIn(song.provider)
+        else -> false
+    }
+
+    private fun preferredInputCount(song: Song, policy: RoutePolicy): Int {
+        if (!song.cloud || policy == RoutePolicy.PLATFORM) return 0
+        val match = app.getSharedPreferences("fusion.tools", 0).getBoolean("match", true)
+        if (!policy.directAllowed(cloudEnabled, MixRank.source(song) in settings.value.activePlatforms, match)) return 0
+        return PlaybackInputs.count(app, song)
+    }
+    private fun canRouteFirst(song: Song) = preferredInputCount(song, RoutePolicy.get(app)) > 0
+
+    // Called on the player application thread. Already chosen transports and a
+    // platform fallback following an input failure have an explicit disposition.
+    internal fun prefersQueuedInput(item: MediaItem): Boolean {
+        if (!ownsPlayback() || controller == null || activeCast != null) return false
+        val extras = item.mediaMetadata.extras
+        if (extras?.containsKey("transportId") == true || extras?.containsKey("rejectedSources") == true) return false
+        val policy = RoutePolicy.get(app)
+        if (policy == RoutePolicy.PLATFORM) return false
+        val row = songFor(item)
+        return preferredInputCount(row, policy) > 0 &&
+            (policy.prefersSources || guestPlayback(row) || readyInput(row, policy) != null)
+    }
+
+    private fun readyInput(song: Song, policy: RoutePolicy): PlaybackInputs.Hit? =
+        if (preferredInputCount(song, policy) > 0) PlaybackInputs.warm(app, song) else null
+
+    private fun inputAllowed(song: Song, hit: PlaybackInputs.Hit, policy: RoutePolicy): Boolean =
+        policy == RoutePolicy.get(app) && preferredInputCount(song, policy)>0 &&
+            MixRank.source(hit.track) in settings.value.activePlatforms &&
+            (hit.track.key == song.key || FusionSearch.matching(this, song)) &&
+            FusionScript.playbackPlugins(app).any { it.tag == hit.stream.provider && it.supports(MixRank.source(hit.track)) }
+
+    // Route the selected slot only. Cancel stale results before they can prepare another song.
+    private fun startInput(player: Player, base: MediaItem, song: Song, slot: Int,
+                           policy: RoutePolicy, count: Int) {
+        firstRoute?.cancel()
+        findingAudio = true
+        val work = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val hit = try {
+                if(QueueProbe.hasCache(app,base)) null
+                else PlaybackInputs.resolve(app, song, policy, policy.firstPassMs(count))
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            ensureActive()
+            if (!ownsPlayback() || controller !== player || player.currentMediaItemIndex != slot ||
+                player.currentMediaItem?.mediaId != song.key || player.playbackState != Player.STATE_IDLE ||
+                activeCast != null || !cloudEnabled) return@launch
+            val at = player.currentPosition.coerceAtLeast(0L)
+            if (hit != null && inputAllowed(song, hit, policy)) {
+                player.replaceMediaItem(slot, routedItem(base, song, hit.stream, hit.track))
+                player.seekTo(slot, at)
+            }
+            if (player.mediaItemCount > 0) {
+                player.prepare()
+                player.play()
+            }
+        }
+        firstRoute = work
+        work.invokeOnCompletion { if (firstRoute === work) findingAudio = false }
+        work.start()
+    }
+
+    private fun startQueue(player: Player, items: List<MediaItem>, selected: Song, startIndex: Int, at: Long,
+                           intent:QueueAction=QueueAction.PICK) {
+        claimPlayback()
+        recoveryQueue.select(QueueSlot(startIndex,selected.key),intent)
+        stability?.cancel()
+        lastSkip=null
+        firstRoute?.cancel()
+        sodaRace?.cancel()
+        warmNext?.cancel()
+        val policy = RoutePolicy.get(app)
+        // The receiver owns its preparation. It chooses the same route in Casting, without
+        // dispatching a second local play or depending on the controller's remote READY state.
+        val count = if(activeCast==null)preferredInputCount(selected, policy) else 0
+        val cached = if (count > 0) PlaybackInputs.warm(app, selected) else null
+        val prefer = policy.tryInput(count > 0, cached != null, guestPlayback(selected))
+        MusicSourceLog.resolve("route policy=$policy provider=${selected.provider} ready=$count warm=${cached!=null} sourceFirst=$prefer")
+        if (prefer) {
+            // MediaSession may prepare an idle queue when playWhenReady is set.
+            player.pause()
+            player.stop()
+            player.setMediaItems(items, startIndex, at)
+            startInput(player, items[startIndex], selected, startIndex, policy, count)
+            return
+        } else player.setMediaItems(items, startIndex, at)
+        player.prepare()
+        player.play()
+    }
+
+    private fun routedItem(base: MediaItem, song: Song, hit: Song, recording: Song = song,
+                           attempted: Set<String> = emptySet(), alternateTier: Boolean = false): MediaItem =
+        InputTransport.routed(app, base, song, recording, hit, nextTransportId(), attempted, alternateTier, defaultFor(song).level)
     // Let Media3 open the original immediately. A slow lookup must never replace a
     // playing track, a manual quality request, a different queue or a user's pause.
     private var sodaRace:Job?=null
@@ -1262,7 +1744,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             RoutePolicy.get(app)==policy && FusionSearch.matching(this,song)
         sodaRace=viewModelScope.launch {
             delay(if(policy==RoutePolicy.PLATFORM) 550L else 100L)
-            if(!pending())return@launch
+            if(!pending() || QueueProbe.hasCache(app,item) || !pending())return@launch
             val winner=CompletableDeferred<Pair<Song,Song>>()
             val alternatives=kotlinx.coroutines.channels.Channel<Song>(capacity=4)
             suspend fun tryTrack(block:suspend ()->Song?) {
@@ -1282,7 +1764,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
             // Run metadata lookups alongside the direct stream, but do not
             // queue several parallel JS requests on the shared renderer.
-            val lookups=listOf("netease","qq",KG,BD).filter { id ->
+            val lookups=listOf("netease","qq",KG,KG_APP,BD).filter { id ->
                 FusionSearch.allowCatalogMatch(this@AuraViewModel,QS,id) &&
                     FusionScript.hasInput(app,listOf(id),includeGeneric=false)
             }.map { id -> launch {
@@ -1322,7 +1804,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }else{
                 if(hit.provider!=KW || hit.vip || !Recording.same(song,hit) ||
                     !FusionSearch.allowCatalogMatch(this@AuraViewModel,QS,KW))return@launch
-                val token=++attemptSerial
+                val token=nextTransportId()
                 returnRoutes.put(token,ReturnRoutes.Route(song,hit,hit.key,false))
                 val extras=android.os.Bundle(item.mediaMetadata.extras ?: android.os.Bundle()).apply {
                     putLong("transportId",token)
@@ -1339,19 +1821,414 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun hasPlaybackMembership(song: Song) = when {
         song.provider == KG -> conceptAccount.profile?.member == true || conceptAccount.receipt == Receipt.ACTIVE
+        song.provider == KG_APP -> regularKugouAccount.profile?.member == true
         song.isCatalog -> catalogAccount(song.provider).profile?.member == true
         song.isQq -> qqAccount != null && qqVipInfo.active
         song.netease -> account != null && cloudVipInfo.active
         else -> false
     }
 
+    private val recoveryQueue = QueueRecovery(app.skipHistory.recent) { android.os.SystemClock.elapsedRealtime() }
+    private val skipPrefs get() = app.getSharedPreferences("fusion.tools",0)
+    internal val skippedSongs get() = app.skipHistory.entries
+    internal var lastSkipCount by mutableIntStateOf(0); private set
+    internal var lastSkip by mutableStateOf<SkippedSong?>(null)
+        private set
+    private var queueRevision=0L
+    private var stability: Job?=null
+    internal fun clearSkippedSongs() {
+        app.skipHistory.clear()
+        lastSkip=null
+    }
+    internal fun dismissSkip(row:SkippedSong) { if(lastSkip==row)lastSkip=null }
+    internal fun retrySkipped(row:SkippedSong):Boolean {
+        val player=controller ?:return false
+        if(player.queueSlot(row.slot.index)!=row.slot)return false
+        lastSkip=null
+        requestSlot(player,row.slot.index,QueueAction.RETRY)
+        moveSlot(player,row.slot.index,true,refresh=true)
+        return true
+    }
+
+    private fun requestSlot(player:Player,index:Int,action:QueueAction) {
+        val slot=player.queueSlot(index) ?:return
+        rescue?.cancel()
+        durationRecovery?.cancel()
+        stability?.cancel()
+        lastSkip=null
+        recoveryQueue.select(slot,action)
+    }
+    internal fun castSelection(index:Int, action:QueueAction) {
+        val player=controller ?:return
+        if(!ownsPlayback())return
+        requestSlot(player,index,action)
+    }
+    private fun trackStability(player:Player) {
+        stability?.cancel()
+        val slot=player.queueSlot() ?:return
+        val receiver=activeCast
+        if(receiver==null && !player.isPlaying)return
+        stability=viewModelScope.launch {
+            var last=-1L
+            var advanced=0L
+            var started=android.os.SystemClock.elapsedRealtime()
+            while(controller===player && player.queueSlot()==slot && ownsPlayback() && activeCast===receiver) {
+                delay(1000)
+                if(player.playerError!=null || player.queueSlot()!=slot || activeCast!==receiver)return@launch
+                val remote=receiver?.state?.value
+                val playing=if(remote==null)player.isPlaying else !remote.paused && !remote.busy
+                val position=remote?.position ?:player.currentPosition
+                val now=android.os.SystemClock.elapsedRealtime()
+                if(!playing || (last>=0 && (position<last || position-last>4800))) {
+                    started=now
+                    advanced=0L
+                } else if(last>=0) advanced+=position-last
+                last=position
+                if(remote!=null && playing && advanced>=900L)observeAttempt(player,remotePlaying=true)
+                if(playing && now-started>=10000L && advanced>=5000L) {
+                    recoveryQueue.stable(slot)
+                    connectionRetry.reset()
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private fun offlineNow()=QueueProbe.offline(app)
+
+    private suspend fun probeItem(player:Player,slot:QueueSlot, policy:RoutePolicy,
+                                  offline:Boolean,onFault:(PlaybackFault)->Unit):MediaItem? {
+        val service=PlaybackService.activeInstance ?:return null
+        if(player.queueSlot(slot.index)!=slot)return null
+        val old=player.getMediaItemAt(slot.index)
+        val song=songFor(old)
+        return QueueProbe.candidate(app,mediaItem(song,sourceIdOf(old)),song,policy,offline,service::newSeparationSource,onFault)
+    }
+
+    private fun searchAfterFailure(player:Player, issue:PlaybackIssue, original:Song,
+                                   requested:Boolean, manualChange:Boolean,
+                                   receiver:btm.m.auraplayer.playback.Casting?,
+                                   stopped:()->Unit) {
+        val options=SkipOptions.read(skipPrefs)
+        val index=issue.index
+        val keepPaused=issue.fault==PlaybackFault.LENGTH && player.playerError==null
+        val serial=recoveryQueue.epoch
+        val revision=queueRevision
+        val mode=player.repeatMode
+        val policy=RoutePolicy.get(app)
+        fun valid() = serial==recoveryQueue.epoch && controller===player && ownsPlayback() &&
+            issue.isCurrent(player) && activeCast===receiver && if(receiver!=null)receiver.wantsTrack
+                else if(keepPaused)!player.playWhenReady else player.playWhenReady
+        if(!requested || !valid() || !recoveryQueue.allows(options,issue,mode==Player.REPEAT_MODE_ONE,
+                receiver!=null,manualChange,QueueProbe.blocked(app,original))) { stopped();return }
+        recoverAudio {
+            val advanced=QueueProbe.search(app,player,recoveryQueue,issue,options,policy,
+                { valid() && queueRevision==revision },{ slot,local,report -> probeItem(player,slot,policy,local,report) }
+            ) { candidate,verified,rows ->
+                val slot=candidate.slot
+                playbackIssue=null
+                manualTarget=null
+                clearRescue()
+                player.replaceMediaItem(slot.index,verified)
+                player.seekTo(slot.index,0L)
+                player.prepare()
+                if(receiver==null)player.play()
+                AppJournal.activity("SKIP_COMMIT","from=$index to=${slot.index} skipped=${rows.size} fault=${issue.fault} cast=${receiver!=null}")
+                if(options.notify) {
+                    lastSkipCount=rows.size
+                    val notice=rows.first()
+                    lastSkip=notice
+                    viewModelScope.launch {
+                        delay(6500L)
+                        dismissSkip(notice)
+                    }
+                }
+            }
+            if(!advanced && valid()) {
+                AppJournal.activity("SKIP_PAUSE","slot=$index fault=${issue.fault} offline=${offlineNow()}")
+                stopped()
+            }
+        }
+    }
+
+    private fun lengthFailure(player:Player,song:Song,slot:Int) {
+        val issue=PlaybackIssue(song.key,slot,android.os.SystemClock.elapsedRealtime(),PlaybackFault.LENGTH)
+        recoveryQueue.error(0L)
+        searchAfterFailure(player,issue,song,true,false,null) { playbackIssue=issue }
+    }
+
+    // Media3 can start its own next-period read as soon as the current file is
+    // buffered. Prime the prefix only outside that window, to avoid opening it twice.
+    private suspend fun primeIfNeeded(player: Player, item: MediaItem) {
+        if (player.duration > 0L && player.duration - player.currentPosition > 30000L)
+            item.localConfiguration?.uri?.let { PlaybackService.activeInstance?.primeNextInput(it) }
+    }
+
+    private fun Player.awaitingAudio() = playWhenReady && playerError == null &&
+        (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_READY)
+
+    // A controller can lag a timeline edit by a main-loop turn. Let the service
+    // inspect its actual playlist after any existing speculative pass has completed.
+    internal suspend fun awaitQueueWarmup() {
+        if (ownsPlayback() && activeCast == null) warmNext?.join()
+    }
+
+    private fun scheduleNext(mediaItem: MediaItem?, immediate: Boolean = false) {
+        warmNext?.cancel()
+        warmNext = viewModelScope.launch {
+            val player = controller ?: return@launch
+            if (!immediate) delay(750)
+            // Wait for a slow initial buffer instead of skipping the entire queue warmup.
+            if (withTimeoutOrNull(12000L) {
+                while(!player.awaitingAudio() && activeCast==null) delay(350)
+                true
+            }!=true) return@launch
+            // Media3 reports the manual skip target even when the current track repeats.
+            if (player.repeatMode == Player.REPEAT_MODE_ONE || player.nextMediaItemIndex == player.currentMediaItemIndex ||
+                player.currentMediaItem?.mediaId != mediaItem?.mediaId || player.nextMediaItemIndex < 0 ||
+                settings.value.cloudDisabled || NetworkTrafficPolicy.isMetered(app)) return@launch
+            val initialSlot=player.nextMediaItemIndex
+            val originalNext=player.getMediaItemAt(initialSlot)
+            val next = songFor(originalNext)
+            val id=MixRank.source(next)
+            if (!next.cloud || next.key == current?.key || id !in settings.value.activePlatforms) return@launch
+            if (QueueProbe.hasCache(app,InputTransport.original(originalNext))) {
+                if (player.nextMediaItemIndex==initialSlot && player.getMediaItemAt(initialSlot)==originalNext &&
+                    originalNext.mediaMetadata.extras?.getBoolean("initialInput")==true)
+                    player.replaceMediaItem(initialSlot,InputTransport.original(originalNext))
+                AppJournal.record(AppEvent.WARM_REUSED,id)
+                return@launch
+            }
+            if (player.nextMediaItemIndex!=initialSlot || player.getMediaItemAt(initialSlot)!=originalNext ||
+                player.currentMediaItem?.mediaId!=mediaItem?.mediaId || NetworkTrafficPolicy.isMetered(app))return@launch
+            if (next.vip && !canRouteFirst(next)) {
+                val activeMember = hasPlaybackMembership(next)
+                if (!activeMember && app.getSharedPreferences("fusion.tools",0).getBoolean("match",true)) {
+                    FusionSearch.prepareLocal(this@AuraViewModel,next)
+                    if (player.isPlaying && player.currentMediaItem?.mediaId == mediaItem?.mediaId)
+                        withContext(Dispatchers.IO) { FusionScript.ordered(app,next).firstOrNull { FusionScript.cachedLevels(next,it)==null } }?.let {
+                            withTimeoutOrNull(1800) { FusionScript.qualities(app,next,it) }
+                        }
+                }
+                return@launch
+            }
+            val policy=RoutePolicy.get(app)
+            // Guest Kugou cannot open a direct stream. Prepare a public
+            // recording in parallel with (not after) the bounded script pass.
+            val guest=((id==KG && !conceptAccount.saved) || (id==KG_APP && !regularKugouAccount.saved)) && policy==RoutePolicy.SMART
+            val qqGuest=id=="qq" && qqAccount==null && policy==RoutePolicy.SMART
+            suspend fun warmGuest(): Boolean {
+                val slot=player.nextMediaItemIndex
+                fun valid() = slot>=0 && player.isPlaying && player.nextMediaItemIndex==slot &&
+                    player.currentMediaItem?.mediaId==mediaItem?.mediaId &&
+                    player.getMediaItemAt(slot).mediaId==next.key &&
+                    player.getMediaItemAt(slot).mediaMetadata.extras?.containsKey("restartUri")!=true &&
+                    !NetworkTrafficPolicy.isMetered(app) && RoutePolicy.get(app)==policy &&
+                    (player.duration<=0L || player.duration-player.currentPosition>5500L)
+                if(!valid()) return false
+                FusionSearch.prepareGuest(this@AuraViewModel,next)
+                if(!valid()) return false
+                val service=PlaybackService.activeInstance ?: return false
+                // A metadata match is not evidence that the platform can open the stream.
+                val limit=android.os.SystemClock.elapsedRealtime()+3400L
+                repeat(3) {
+                    val track=FusionSearch.preparedGuest(this@AuraViewModel,next,emptySet()) ?: return false
+                    val left=limit-android.os.SystemClock.elapsedRealtime()
+                    if(left<300L || !valid())return false
+                    val count=try {
+                        withTimeoutOrNull(minOf(2200L,left)) {
+                            runInterruptible(Dispatchers.IO) { service.warmNextTrack(track) }
+                        } ?: return false
+                    } catch(e:CancellationException){throw e} catch(_:Exception){0}
+                    if(!valid() || FusionSearch.preparedGuest(this@AuraViewModel,next,emptySet())!==track)return false
+                    if(count>0) {
+                        AppJournal.record(AppEvent.WARM_READY,id,count)
+                        return true
+                    }
+                    FusionSearch.rejectGuest(next,track)
+                }
+                return false
+            }
+            if(!canRouteFirst(next) && (guest || (qqGuest && sourceInput)) && warmGuest())return@launch
+            var attemptedWarm=false
+            if(policy!=RoutePolicy.PLATFORM && canRouteFirst(next)){
+                val index=player.nextMediaItemIndex
+                if(index !in 0 until player.mediaItemCount || player.getMediaItemAt(index).mediaId!=next.key)return@launch
+                val base=player.getMediaItemAt(index)
+                if(base.mediaMetadata.extras?.containsKey("restartUri")!=true){
+                    var hit=readyInput(next,policy)
+                    // In smart mode a guest Kugou queue often needs an input
+                    // for both tracks. Avoid waiting for a second platform miss.
+                    val sameRoute=policy==RoutePolicy.SMART && sourceInput &&
+                        current?.let { MixRank.source(it)==id }==true
+                    if(hit==null && (policy.prefersSources || guestPlayback(next) || RoutePolicy.fast(app,next) || sameRoute)){
+                        attemptedWarm=true
+                        val budget = when {
+                            ListeningGoal.get(app)==ListeningGoal.QUALITY -> 9500L
+                            policy.prefersSources -> 6500L
+                            guest || sameRoute -> 4900L
+                            else -> 3600L
+                        }
+                        hit = try { withTimeoutOrNull(budget) {
+                            PlaybackInputs.resolve(app, next, policy, budget, preload = true)
+                        } } catch(e:CancellationException){throw e} catch(_:Exception){null}
+                    }
+                    if(player.nextMediaItemIndex!=index || player.currentMediaItem?.mediaId!=mediaItem?.mediaId ||
+                        player.getMediaItemAt(index)!=base)return@launch
+                    if(hit!=null && RoutePolicy.get(app)==policy && (player.awaitingAudio() || activeCast?.wantsTrack==true) && !NetworkTrafficPolicy.isMetered(app) &&
+                        inputAllowed(next,hit,policy)){
+                        val staged=routedItem(base,next,hit.stream,hit.track)
+                        player.replaceMediaItem(index,staged)
+                        primeIfNeeded(player, staged)
+                        AppJournal.record(AppEvent.WARM_SOURCE,id)
+                        return@launch
+                    }
+                }
+            }
+            if (!policy.allowsPlatform) return@launch
+            // After a bounded source miss the original is the next authorised fallback.
+            // Only SOURCE_ONLY forbids it. Keep restricted tracks on the normal entitlement path.
+            if (next.vip || policy!=RoutePolicy.get(app) || NetworkTrafficPolicy.isMetered(app))return@launch
+            if (!attemptedWarm && player.nextMediaItemIndex in 0 until player.mediaItemCount &&
+                prefersQueuedInput(player.getMediaItemAt(player.nextMediaItemIndex))) return@launch
+            // Do not launch a second script batch after an inevitable guest miss.
+            if(guest && attemptedWarm && !conceptAccount.saved) {
+                FusionSearch.prepareLocal(this@AuraViewModel,next)
+                return@launch
+            }
+            val queued=player.nextMediaItemIndex
+            if(queued<0 || player.currentMediaItem?.mediaId!=mediaItem?.mediaId ||
+                player.getMediaItemAt(queued).mediaId!=next.key ||
+                player.getMediaItemAt(queued).mediaMetadata.extras?.containsKey("restartUri")==true ||
+                (player.duration>0 && player.duration-player.currentPosition<=5500L)) return@launch
+            val service=PlaybackService.activeInstance ?: return@launch
+            try {
+                val bytes=withTimeoutOrNull(5500L) {
+                    runInterruptible(Dispatchers.IO) { service.warmNextTrack(next) }
+                } ?: 0
+                if (bytes>0) AppJournal.record(AppEvent.WARM_READY,id,bytes)
+                else throw java.io.IOException("PREFETCH_EMPTY_OR_TIMEOUT")
+            } catch(e:CancellationException){throw e}
+              catch(failed:Exception){
+                if (id==QS) android.net.Uri.parse(next.uri).lastPathSegment?.let(CatalogClient::forgetPublicTrack)
+                // A fast failure can arrive before the current track reaches STATE_READY.
+                val eligible=failed.catalogFailure()?.denied!=true && player.currentMediaItem?.mediaId==mediaItem?.mediaId &&
+                    (player.awaitingAudio() || activeCast?.wantsTrack==true) && !NetworkTrafficPolicy.isMetered(app) &&
+                    FusionSearch.matching(this@AuraViewModel,next) && player.nextMediaItemIndex>=0 &&
+                    player.getMediaItemAt(player.nextMediaItemIndex).mediaId==next.key
+                // A missing public Soda stream isn't proof that its generic
+                // adapters work. Warm an independent exact recording while the
+                // current song is still playing, even after an early input miss.
+                val sodaGuest=id==QS && !sodaAccount.saved && policy==RoutePolicy.SMART
+                if(eligible && (sodaGuest || (qqGuest && !sourceInput)) && warmGuest())return@launch
+                val remaining=if(player.duration>0L)
+                    (player.duration-player.currentPosition).coerceAtLeast(1L) else 0L
+                val late=SourceRoute.lateWarmBudget(eligible,attemptedWarm,id==QS,policy==RoutePolicy.SMART,remaining)
+                fun canStage()=player.repeatMode!=Player.REPEAT_MODE_ONE &&
+                    policy==RoutePolicy.get(app) && cloudEnabled && id in settings.value.activePlatforms &&
+                    !NetworkTrafficPolicy.isMetered(app) && (player.awaitingAudio() || activeCast?.wantsTrack==true) &&
+                    player.currentMediaItem?.mediaId==mediaItem?.mediaId && player.nextMediaItemIndex==queued &&
+                    player.getMediaItemAt(queued).mediaId==next.key &&
+                    player.getMediaItemAt(queued).mediaMetadata.extras?.containsKey("restartUri")!=true &&
+                    FusionSearch.matching(this@AuraViewModel,next)
+                var prepared=false
+                if(late>0 && canStage()) {
+                    FusionSearch.prepareLocal(this@AuraViewModel,next)
+                    // The platform was tried first and failed. Resolve against the full enabled
+                    // plan and stage its verified response, including a non-first adapter.
+                    val budget=if (ListeningGoal.get(app)==ListeningGoal.QUALITY && (remaining==0L || remaining>9500L))
+                        8200L else late
+                    val hit=try {
+                        withTimeoutOrNull(budget) { PlaybackInputs.resolve(app,next,policy,budget,preload=true) }
+                    } catch(e:CancellationException){throw e} catch(_:Exception){null}
+                    if (hit!=null && canStage() && MixRank.source(hit.track) in settings.value.activePlatforms &&
+                        FusionScript.playbackPlugins(app).any { it.tag==hit.stream.provider && it.supports(MixRank.source(hit.track)) }) {
+                        val staged=routedItem(player.getMediaItemAt(queued),next,hit.stream,hit.track)
+                        player.replaceMediaItem(queued,staged)
+                        primeIfNeeded(player,staged)
+                        prepared=true
+                    }
+                }
+                AppJournal.record(if(prepared) AppEvent.WARM_SOURCE else AppEvent.WARM_FAILED,id)
+              }
+        }
+    }
+
+    // Playback checks run for background transitions too. UI and MV work stays in the foreground.
+    private fun checkPlayingStream(player: Player) {
+        updateInput(player)
+        val song = current
+        val stream = streamInfo.takeUnless { sourceInput }
+        val target=manualTarget?.takeIf { it.first==song?.key }?.second
+        if (target!=null && song!=null && stream!=null && player.playbackState==Player.STATE_READY) {
+            manualTarget=null
+            if (ManualQuality.downgraded(target,stream.level,stream.isTrial)) {
+                reportedStream=song.key
+                offerManualSource(song,target,if(stream.isTrial) "平台仅返回试听片段。" else "平台没有返回你选择的音质或音效。")
+            }
+        }
+        if (song != null && song.cloud && stream != null && player.isPlaying && song.key != reportedStream) {
+            reportedStream = song.key
+            val member = hasPlaybackMembership(song)
+            val enabled = stream.isTrial && FusionSearch.playbackMatching(this@AuraViewModel,song)
+            if (stream.isTrial && (if (song.isCatalog) needsCatalogAlternative(song.vip, member, false, true, song.provider) else !member) && enabled && song.key != rescuedKey && manualSourceJob?.isActive != true && qualityPrompt == null) {
+                val slot = player.currentMediaItemIndex
+                rescue?.cancel()
+                recoverAudio launch@ {
+                    var sourceTrack: Song? = null
+                    val alternative = withTimeoutOrNull(26000) { FusionSearch.fallback(this@AuraViewModel,song) { sourceTrack = it } }
+                    if (alternative == null) {
+                        if (player.currentMediaItem?.mediaId == song.key && player.isPlaying) android.widget.Toast.makeText(app,"未匹配到可播放版本，继续平台试听",android.widget.Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    if (!FusionSearch.playbackMatching(this@AuraViewModel,song) || player.currentMediaItemIndex != slot || !player.isPlaying || player.currentMediaItem?.mediaId != song.key) return@launch
+                    val at = player.currentPosition
+                    val next = matchedMediaItem(song, alternative, sourceTrack = sourceTrack)
+                    matchedAttempt = PlaybackAttempt(song, MixRank.source(sourceTrack ?: alternative), attemptSerial)
+                    player.replaceMediaItem(slot,next); player.seekTo(slot,at); player.prepare(); player.play()
+                    android.widget.Toast.makeText(app,"正在尝试同版本录音",android.widget.Toast.LENGTH_SHORT).show()
+                }
+            } else if (stream.isTrial && manualSourceJob?.isActive != true && qualityPrompt == null) {
+                android.widget.Toast.makeText(app,"平台仅提供试听",android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private var backgroundReady: Job? = null
+    private fun onBackgroundReady(player: Player) {
+        backgroundReady?.cancel()
+        if (!player.isPlaying || !ownsPlayback() || current?.cloud != true) return
+        val item = player.currentMediaItem
+        backgroundReady = viewModelScope.launch {
+            // Some decoders publish the first format just after READY.
+            for (wait in listOf(0L, 250L, 750L)) {
+                if (wait == 0L) yield() else delay(wait)
+                if (app.visualForeground || !ownsPlayback() || player !== controller ||
+                    player.currentMediaItem != item || !player.isPlaying) break
+                checkPlayingStream(player)
+                if (streamInfo != null && pendingInput == null) {
+                    val song=current
+                    if (!upgradeChecked && song!=null && manualTarget?.first!=song.key)
+                        streamInfo?.let { checkDefault(player,song,it) }
+                    break
+                }
+            }
+        }
+    }
+
     private val listener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            controller?.let(::trackStability)
+        }
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason:Int) {
+            if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) queueRevision++
+        }
         override fun onEvents(player: Player, events: Player.Events) {
             if (player.isPlaying || userRetry?.let { it.first != player.currentMediaItem?.mediaId ||
                     it.second != player.currentMediaItemIndex } == true) userRetry = null
             if (playbackIssue?.isCurrent(player) == false) playbackIssue = null
             if (player.isPlaying || player.playerError!=null) sodaRace?.cancel()
-            if (player.playerError == null) observeAttempt(player)
+            if (ownsPlayback() && player.playerError == null && !checkStreamLength(player)) observeAttempt(player)
             current = player.currentMediaItem?.let(::songFor)
             if (current?.key != lastCurrentKey) {
                 lastCurrentKey = current?.key
@@ -1370,7 +2247,16 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 availableQualities = emptyList()
                 qualityDetails = emptyList()
                 streamInfo = null
-                refreshMvAvailability(current)
+                if (app.visualForeground) refreshMvAvailability(current)
+            }
+            if (events.containsAny(Player.EVENT_REPEAT_MODE_CHANGED, Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED)) {
+                warmNext?.cancel()
+                if (ownsPlayback() && player.playWhenReady && player.repeatMode!=Player.REPEAT_MODE_ONE) scheduleNext(player.currentMediaItem)
+                if (player.queueMode() != btm.m.auraplayer.playback.LIST_LOOP) {
+                    originalHeartbeatQueue = null
+                    roamingModeActive = false
+                    roamingLoadMoreJob?.cancel()
+                }
             }
             if (events.contains(Player.EVENT_TIMELINE_CHANGED) || queue.size != player.mediaItemCount) {
                 queue = (0 until player.mediaItemCount).map { songFor(player.getMediaItemAt(it)) }
@@ -1379,16 +2265,16 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             playbackMode = when {
                 originalHeartbeatQueue != null -> HEARTBEAT_PLAYBACK_MODE
                 roamingModeActive -> ROAMING_PLAYBACK_MODE
-                player.repeatMode == Player.REPEAT_MODE_ONE -> 2
-                player.shuffleModeEnabled -> 1
-                else -> 0
+                else -> player.queueMode()
             }
             duration = player.duration.takeIf { it > 0 } ?: current?.duration ?: 0
             position = player.currentPosition.coerceAtLeast(0)
             audioFormat = player.currentTracks.groups.firstOrNull { it.type == androidx.media3.common.C.TRACK_TYPE_AUDIO && it.isSelected }
                 ?.let { group -> (0 until group.length).firstOrNull(group::isTrackSelected)?.let(group::getTrackFormat) }
             updateInput(player)
-            loadLyrics(current)
+            if (app.visualForeground) loadLyrics(current)
+            else if (events.containsAny(Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_TRACKS_CHANGED,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_PLAYBACK_STATE_CHANGED)) onBackgroundReady(player)
             if (current?.cloud == false) localAudioDetails = (localAudioBase ?: btm.m.auraplayer.playback.AudioDetails()).withFormat(audioFormat)
             localPlaying = player.isPlaying
             localRequested = player.playerError == null && player.playWhenReady && player.playbackState != Player.STATE_ENDED
@@ -1400,7 +2286,15 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            connectionRetry.reset()
+            durationRecovery?.cancel()
+            stability?.cancel()
+            val key = mediaItem?.mediaId
+            val slot=controller?.queueSlot()
+            val natural=reason==Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+            val changed=natural || slot!=recoveryQueue.target
+            recoveryQueue.transition(slot,natural)
+            if(activeCast!=null || controller?.isPlaying==true)controller?.let(::trackStability)
+            if(changed) connectionRetry.reset()
             rescue?.cancel()
             playbackIssue = null
             manualSourceJob?.cancel()
@@ -1423,167 +2317,60 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     playbackAttempt = PlaybackAttempt(route.original,route.tag,transport,route.source)
             }
             if (pendingInput?.token != mediaItem?.mediaMetadata?.extras?.getLong("transportId")) pendingInput = null
-            startSodaRace(mediaItem)
             warmNext?.cancel()
-            warmNext = viewModelScope.launch {
-                val player = controller ?: return@launch
-                delay(750)
-                // Wait for a slow initial buffer instead of skipping the entire queue warmup.
-                if (withTimeoutOrNull(12000L) {
-                    while(!player.isPlaying && activeCast==null) delay(350)
-                    true
-                }!=true) return@launch
-                if (player.currentMediaItem?.mediaId != mediaItem?.mediaId || player.nextMediaItemIndex < 0 ||
-                    settings.value.cloudDisabled || NetworkTrafficPolicy.isMetered(app)) return@launch
-                val next = songFor(player.getMediaItemAt(player.nextMediaItemIndex))
-                val id=MixRank.source(next)
-                if (!next.cloud || next == current || id !in settings.value.activePlatforms) return@launch
-                if (next.vip) {
-                    val activeMember = hasPlaybackMembership(next)
-                    if (!activeMember && app.getSharedPreferences("fusion.tools",0).getBoolean("match",true)) {
-                        FusionSearch.prepareLocal(this@AuraViewModel,next)
-                        if (player.isPlaying && player.currentMediaItem?.mediaId == mediaItem?.mediaId)
-                            withContext(Dispatchers.IO) { FusionScript.ordered(app,next).firstOrNull { FusionScript.cachedLevels(next,it)==null } }?.let {
-                                withTimeoutOrNull(1800) { FusionScript.qualities(app,next,it) }
-                            }
-                    }
-                    return@launch
+            if (!ownsPlayback()) return
+            // A fast natural transition or metered connection can beat preloading. Apply the
+            // same selection as a tap, without re-resolving an already staged transport.
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && mediaItem != null) {
+                val player = controller
+                val song = songFor(mediaItem)
+                val extras = mediaItem.mediaMetadata.extras
+                val stale = extras?.getString("automaticQuality")?.let {
+                    it != FusionScript.automaticQuality(app, song).key
+                } == true
+                val policy = RoutePolicy.get(app)
+                val count = preferredInputCount(song, policy)
+                val replay=player?.let { PlaybackService.activeInstance?.currentTransport(song.key,it.currentMediaItemIndex) }
+                    ?.localConfiguration?.uri?.let { btm.m.auraplayer.playback.ReplayCache.played(it) }
+                if (player != null && replay==null && player.playWhenReady && player.playerError == null &&
+                    (stale || (extras?.containsKey("transportId") != true && count > 0 &&
+                        policy.tryInput(true, readyInput(song, policy) != null, guestPlayback(song))))) {
+                    MusicSourceLog.resolve("route automatic slot=" + player.currentMediaItemIndex + " policy=$policy")
+                    moveSlot(player, player.currentMediaItemIndex, true, refresh = true)
+                    return
                 }
-                val policy=RoutePolicy.get(app)
-                // Guest Kugou cannot open a direct stream. Prepare a public
-                // recording in parallel with (not after) the bounded script pass.
-                val guest=id==KG && !conceptAccount.saved && policy==RoutePolicy.SMART
-                val qqGuest=id=="qq" && qqAccount==null && policy==RoutePolicy.SMART
-                suspend fun warmGuest(): Boolean {
-                    val slot=player.nextMediaItemIndex
-                    fun valid() = slot>=0 && player.isPlaying && player.nextMediaItemIndex==slot &&
-                        player.currentMediaItem?.mediaId==mediaItem?.mediaId &&
-                        player.getMediaItemAt(slot).mediaId==next.key &&
-                        player.getMediaItemAt(slot).mediaMetadata.extras?.containsKey("restartUri")!=true &&
-                        !NetworkTrafficPolicy.isMetered(app) && RoutePolicy.get(app)==policy &&
-                        (player.duration<=0L || player.duration-player.currentPosition>5500L)
-                    if(!valid()) return false
-                    FusionSearch.prepareGuest(this@AuraViewModel,next)
-                    if(!valid()) return false
-                    val service=PlaybackService.activeInstance ?: return false
-                    // A metadata match is not evidence that the platform can open the stream.
-                    val limit=android.os.SystemClock.elapsedRealtime()+3400L
-                    repeat(3) {
-                        val track=FusionSearch.preparedGuest(this@AuraViewModel,next,emptySet()) ?: return false
-                        val left=limit-android.os.SystemClock.elapsedRealtime()
-                        if(left<300L || !valid())return false
-                        val count=try {
-                            withTimeoutOrNull(minOf(2200L,left)) {
-                                runInterruptible(Dispatchers.IO) { service.warmNextTrack(track) }
-                            } ?: return false
-                        } catch(e:CancellationException){throw e} catch(_:Exception){0}
-                        if(!valid() || FusionSearch.preparedGuest(this@AuraViewModel,next,emptySet())!==track)return false
-                        if(count>0) {
-                            AppJournal.record(AppEvent.WARM_READY,id,count)
-                            return true
-                        }
-                        FusionSearch.rejectGuest(next,track)
-                    }
-                    return false
-                }
-                if((guest || (qqGuest && sourceInput)) && warmGuest())return@launch
-                var attemptedWarm=false
-                if(policy!=RoutePolicy.PLATFORM && canRouteFirst(next)){
-                    val index=player.nextMediaItemIndex
-                    val base=player.getMediaItemAt(index)
-                    if(base.mediaMetadata.extras?.containsKey("restartUri")!=true){
-                        var hit=readyInput(next,policy)
-                        // In smart mode a guest Kugou queue often needs an input
-                        // for both tracks. Avoid waiting for a second platform miss.
-                        val sameRoute=policy==RoutePolicy.SMART && sourceInput &&
-                            current?.let { MixRank.source(it)==id }==true
-                        if(hit==null && (policy==RoutePolicy.SOURCE || RoutePolicy.fast(app,next) || sameRoute)){
-                            attemptedWarm=true
-                            try { withTimeoutOrNull(if (policy==RoutePolicy.SMART && id==QS) 1100L else if (guest || sameRoute) 4900L else 2900L){FusionScript.warmAvailable(app,next)} }
-                            catch(e:CancellationException){throw e} catch(_:Exception){}
-                            hit=readyInput(next,policy)
-                        }
-                        if(player.nextMediaItemIndex!=index || player.currentMediaItem?.mediaId!=mediaItem?.mediaId ||
-                            player.getMediaItemAt(index)!=base)return@launch
-                        if(hit!=null && RoutePolicy.get(app)==policy && player.isPlaying && !NetworkTrafficPolicy.isMetered(app) &&
-                            canRouteFirst(next) && FusionScript.sources(app).any { it.ready && it.tag==hit.provider }){
-                            val staged=routedItem(base,next,hit)
-                            player.replaceMediaItem(index,staged)
-                            staged.localConfiguration?.uri?.let { PlaybackService.activeInstance?.primeNextInput(it) }
-                            AppJournal.record(AppEvent.WARM_SOURCE,id)
-                            return@launch
-                        }
-                    }
-                }
-                // Do not launch a second script batch after an inevitable guest miss.
-                if(guest && attemptedWarm && !conceptAccount.saved) {
-                    FusionSearch.prepareLocal(this@AuraViewModel,next)
-                    return@launch
-                }
-                val queued=player.nextMediaItemIndex
-                if(queued<0 || player.currentMediaItem?.mediaId!=mediaItem?.mediaId ||
-                    player.getMediaItemAt(queued).mediaId!=next.key ||
-                    player.getMediaItemAt(queued).mediaMetadata.extras?.containsKey("restartUri")==true ||
-                    (player.duration>0 && player.duration-player.currentPosition<=5500L)) return@launch
-                val service=PlaybackService.activeInstance ?: return@launch
-                try {
-                    val bytes=withTimeoutOrNull(5500L) {
-                        runInterruptible(Dispatchers.IO) { service.warmNextTrack(next) }
-                    } ?: 0
-                    if (bytes>0) AppJournal.record(AppEvent.WARM_READY,id,bytes)
-                } catch(e:CancellationException){throw e}
-                  catch(failed:Exception){
-                    if (id==QS) android.net.Uri.parse(next.uri).lastPathSegment?.let(CatalogClient::forgetPublicTrack)
-                    val eligible=failed.catalogFailure()?.denied!=true && player.currentMediaItem?.mediaId==mediaItem?.mediaId &&
-                        (player.isPlaying || activeCast?.wantsTrack==true) && !NetworkTrafficPolicy.isMetered(app) &&
-                        FusionSearch.matching(this@AuraViewModel,next) && player.nextMediaItemIndex>=0 &&
-                        player.getMediaItemAt(player.nextMediaItemIndex).mediaId==next.key
-                    // A missing public Soda stream isn't proof that its generic
-                    // adapters work. Warm an independent exact recording while the
-                    // current song is still playing, even after an early input miss.
-                    val sodaGuest=id==QS && !sodaAccount.saved && policy==RoutePolicy.SMART
-                    if(eligible && (sodaGuest || (qqGuest && !sourceInput)) && warmGuest())return@launch
-                    val remaining=if(player.duration>0L)
-                        (player.duration-player.currentPosition).coerceAtLeast(1L) else 0L
-                    val late=SourceRoute.lateWarmBudget(eligible,attemptedWarm,id==QS,policy==RoutePolicy.SMART,remaining)
-                    val prepared=if(late==0L || policy!=RoutePolicy.get(app) ||
-                        player.currentMediaItem?.mediaId!=mediaItem?.mediaId || player.nextMediaItemIndex!=queued ||
-                        player.getMediaItemAt(queued).mediaId!=next.key || !player.isPlaying ||
-                        !FusionSearch.matching(this@AuraViewModel,next)) false else try {
-                        FusionSearch.prepareLocal(this@AuraViewModel,next)
-                        withTimeoutOrNull(late) { FusionScript.warmAvailable(app,next,lateSoda=id==QS && policy==RoutePolicy.SMART) }==true
-                    } catch(e:CancellationException){throw e} catch(_:Exception){false}
-                    // A late hit after failed platform prefetch must also reach the next queue slot.
-                    // Platform-first deliberately leaves the original transport untouched.
-                    if(prepared && policy!=RoutePolicy.PLATFORM && policy==RoutePolicy.get(app) &&
-                        !NetworkTrafficPolicy.isMetered(app) && player.isPlaying &&
-                        player.currentMediaItem?.mediaId==mediaItem?.mediaId && player.nextMediaItemIndex==queued) {
-                        val base=player.getMediaItemAt(queued)
-                        val hit=readyInput(next,policy)
-                        if(hit!=null && base.mediaId==next.key && base.mediaMetadata.extras?.containsKey("restartUri")!=true){
-                            val staged=routedItem(base,next,hit)
-                            player.replaceMediaItem(queued,staged)
-                            staged.localConfiguration?.uri?.let { service.primeNextInput(it) }
-                        }
-                    }
-                    AppJournal.record(if(prepared) AppEvent.WARM_SOURCE else AppEvent.WARM_FAILED,id)
-                  }
             }
+            startSodaRace(mediaItem)
+            scheduleNext(mediaItem)
         }
         override fun onPlayerError(e: PlaybackException) {
+            if (!ownsPlayback()) return
             AppJournal.record(AppEvent.PLAYBACK_FAILED, current?.let(MixRank::source).orEmpty(), e.errorCode)
             val player = controller ?: return
             val song = player.currentMediaItem?.let(::songFor) ?: return
             val index = player.currentMediaItemIndex
+            val cause = generateSequence<Throwable>(e) { it.cause }.take(4)
+                .joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
+            AppJournal.activity("PLAYBACK_ERROR_DETAIL", "${MixRank.source(song)} | ${song.title.take(60)} - ${song.artist.take(40)} | code=${e.errorCode} | ${diagnosticDetail(cause)}")
             val stuck = PlaybackService.activeInstance?.stalledState(song.key, index, e.timestampMs)
                 ?: generateSequence<Throwable>(e) { it.cause }.take(8)
                     .filterIsInstance<androidx.media3.common.util.StuckPlayerException>().firstOrNull()?.stuckType
             val offline = song.cloud && runCatching {
                 app.getSystemService(android.net.ConnectivityManager::class.java).activeNetwork == null
             }.getOrDefault(false)
-            val fault = playbackFault(e.errorCode, stuck, song.cloud, offline)
+            val originalError=PlaybackService.activeInstance?.catalogError(song.key,index,e.timestampMs) ?: e
+            val preview=originalError.previewAudio()
+            val fault=when {
+                originalError.noSourceAudio() -> PlaybackFault.SOURCE_ONLY
+                originalError.insufficientQuality() -> PlaybackFault.QUALITY
+                preview!=null -> PlaybackFault.LENGTH
+                else -> playbackFault(e.errorCode,stuck,song.cloud,offline)
+            }
             val issue = PlaybackIssue(song.key, index, e.timestampMs, fault)
             if (!issue.isCurrent(player)) return
+            val currentSlot=QueueSlot(index,song.key)
+            if(recoveryQueue.target!=currentSlot)recoveryQueue.transition(currentSlot,false)
+            recoveryQueue.error(activeCast?.state?.value?.position ?: player.currentPosition.coerceAtLeast(0L))
             val afterRetry = userRetry == (song.key to index)
             userRetry = null
             rescue?.cancel()
@@ -1593,7 +2380,19 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val pending = pendingInput?.takeIf { it.token == player.currentMediaItem?.mediaMetadata?.extras?.getLong("transportId") }
             pendingInput = null
             if (pending != null) {
+                if (!offline && (e.errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                        e.errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED || preview!=null)) {
+                    val digest=player.currentMediaItem?.mediaMetadata?.extras?.getString("routeDigest")
+                    SourceHealth.live.reject(digest,preview!=null)
+                    playbackAttempt?.takeIf { it.token==pending.token }?.let { attempt ->
+                        SourceHealth.live.issuedRoute(attempt.tag.removePrefix("script:"),digest)?.let { route ->
+                            SourceHealth.live.fail(route,SourceHealth.Problem.INVALID)
+                        }
+                    }
+                }
                 AppJournal.record(AppEvent.SOURCE_FAILED, MixRank.source(song), pending.target.ordinal)
+                AppJournal.activity("SOURCE_FAILED_DETAIL", "${MixRank.source(song)} | ${song.title.take(60)} | target=${pending.target.name} | ${diagnosticDetail(e.message ?: cause)}")
+                MusicSourceLog.resolve("playback failed ${MixRank.source(song)} | ${song.title.take(60)} | target=${pending.target.name} | ${diagnosticDetail(e.message ?: cause)}")
                 val back = pending.original
                 if (back != null && back.mediaId == song.key && cloudEnabled) {
                     val resume = player.playWhenReady
@@ -1615,20 +2414,56 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
             // A stale preheated URL must not skip the platform's original transport.
             val initialItem=player.currentMediaItem
+            if(!offline && (fault.canMatch || fault==PlaybackFault.NETWORK))
+                SourceHealth.live.reject(initialItem?.mediaMetadata?.extras?.getString("routeDigest"),preview!=null)
+            val requestedCast=activeCast?.takeIf { it.wantsTrack }
             if(initialItem?.mediaMetadata?.extras?.getBoolean("initialInput")==true && cloudEnabled &&
-                MixRank.source(song) in settings.value.activePlatforms && !offline && activeCast==null) {
-                val pos=player.currentPosition.coerceAtLeast(0L)
-                observeAttempt(player,failed=true)
-                clearRescue()
-                player.replaceMediaItem(index,mediaItem(song,sourceIdOf(initialItem)))
-                player.seekTo(index,pos)
-                player.prepare()
-                return
+                MixRank.source(song) in settings.value.activePlatforms && !offline && activeCast===requestedCast) {
+                if (fault.canChangeTransport(false) || fault == PlaybackFault.FORMAT) {
+                    val pos = requestedCast?.state?.value?.position ?:player.currentPosition.coerceAtLeast(0L)
+                    val policy = RoutePolicy.get(app)
+                    val attempted = initialItem.mediaMetadata.extras?.getStringArrayList("sourceChain").orEmpty().toSet()
+                    val base = mediaItem(song, sourceIdOf(initialItem))
+                    val failedSource = initialItem.mediaMetadata.extras?.getString("sourceTag")
+                    observeAttempt(player,failed=true)
+                    recoverAudio {
+                        val prior = returnRoutes.get(initialItem.mediaMetadata.extras?.getLong("transportId"), song.key)?.source ?: song
+                        val hit = if (attempted.isNotEmpty() && preferredInputCount(song, policy) > 0) {
+                            withTimeoutOrNull(recoveryQueue.repairRemaining) {
+                                nextInput(song,prior,initialItem,policy,attempted,retryTier=preview!=null)
+                            }
+                        } else null
+                        ensureActive()
+                        if (!issue.isCurrent(player) || !cloudEnabled || activeCast!==requestedCast ||
+                            !(requestedCast?.wantsTrack ?: player.playWhenReady)) return@recoverAudio
+                        val replacement = if (hit != null && inputAllowed(song, hit, policy))
+                            routedItem(base, song, hit.stream, hit.track, attempted = attempted,
+                                alternateTier = hit.stream.provider == failedSource)
+                        else if (RoutePolicy.get(app).allowsPlatform) withRejectedInputs(base, attempted)
+                        else {
+                            val exhausted = issue.copy(fault = PlaybackFault.SOURCE_ONLY)
+                            searchAfterFailure(player, exhausted, song, true, afterRetry, requestedCast) {
+                                if (issue.isCurrent(player)) {
+                                    resetTransportOnRetry = true
+                                    player.pause()
+                                    if (requestedCast == null) playbackIssue = exhausted
+                                }
+                            }
+                            return@recoverAudio
+                        }
+                        clearRescue()
+                        player.replaceMediaItem(index, replacement)
+                        if(requestedCast==null)player.seekTo(index,pos)
+                        player.prepare()
+                    }
+                    return
+                }
             }
             val requested = manualTarget?.takeIf { it.first == song.key }?.second
             manualTarget = null
             val original = rescueOriginal?.takeIf { song.key == rescuedKey } ?: song
-            val skipped = rescueTried.toSet()
+            val priorInputs = initialItem?.mediaMetadata?.extras?.getStringArrayList("rejectedSources").orEmpty()
+            val skipped = rescueTried.toSet() + priorInputs
             // Local audio is paused during a DLNA handoff. Keep the same recovery
             // policy, but never resume on this phone if the selected device is gone.
             val receiver = activeCast?.takeIf { it.wantsTrack }
@@ -1637,7 +2472,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val wasRequested = stillRequested()
             // MediaSession may serialize away the exception subtype. Use only the live
             // service error for this exact queue slot, recording and error timestamp.
-            val unavailable = if (original.isCatalog && skipped.isEmpty())
+            val unavailable = if (original.isCatalog && rescueTried.isEmpty())
                 PlaybackService.activeInstance?.catalogError(song.key, index, e.timestampMs)?.catalogFailure()
                     ?: e.catalogFailure() else null
             if (unavailable?.denied == true) {
@@ -1646,13 +2481,20 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
             fun stopForRetry() {
                 if (!issue.isCurrent(player)) return
-                resetTransportOnRetry = fault.canChangeTransport(unavailable != null) && skipped.isNotEmpty()
-                player.pause()
-                if (wasRequested && receiver==null) playbackIssue = when {
-                    independentOnly && skipped.isNotEmpty() -> issue.copy(fault = PlaybackFault.ALTERNATIVES_FAILED)
-                    unavailable == null -> issue
+                val resolvedIssue=when {
+                    independentOnly && skipped.isNotEmpty() && fault.trackSpecific() -> issue.copy(fault = PlaybackFault.ALTERNATIVES_FAILED)
+                    unavailable == null || !fault.trackSpecific() -> issue
                     unavailable.denied -> issue.copy(fault = PlaybackFault.CATALOG_REFUSED)
                     else -> issue.copy(fault = PlaybackFault.CATALOG)
+                }
+                searchAfterFailure(player,resolvedIssue,original,wasRequested,
+                    requested!=null || afterRetry || pending!=null ||
+                    e.errorCode==PlaybackException.ERROR_CODE_IO_NO_PERMISSION,receiver) {
+                    if (issue.isCurrent(player) && wasRequested && stillRequested()) {
+                        resetTransportOnRetry = fault.canChangeTransport(unavailable != null) && skipped.isNotEmpty()
+                        player.pause()
+                        if (receiver==null) playbackIssue=resolvedIssue
+                    }
                 }
             }
             // Do not let a generic stream retry silently drop the manual tier.
@@ -1665,16 +2507,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             fun matchingEnabled() = FusionSearch.playbackMatching(this@AuraViewModel, original)
             // Only the original connection gets a short retry. A second online failure
             // must reach recording matching, even for non-Qishui catalogues.
-            if (!afterRetry && original.cloud && original.provider != QS && skipped.isEmpty() &&
+            if (!afterRetry && original.cloud && skipped.isEmpty() && recoveryQueue.repairRemaining>1000L &&
                 unavailable == null && !independentOnly && fault == PlaybackFault.NETWORK &&
-                matchingEnabled() && connectionRetry.take(fault,!offline,wasRequested,requested == null && pending == null)) {
-                rescue = viewModelScope.launch {
-                    delay(450)
+                connectionRetry.take(fault,!offline,wasRequested,requested == null && pending == null)) {
+                recoverAudio launch@ {
+                    delay(950)
                     if (!issue.isCurrent(player) || !stillRequested()) return@launch
-                    if (!matchingEnabled()) {
-                        stopForRetry()
-                        return@launch
-                    }
+                    if(recoveryQueue.resumeAt>0L && receiver==null)player.seekTo(index,recoveryQueue.resumeAt)
                     player.prepare()
                 }
                 return
@@ -1693,38 +2532,60 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (fault.canMatch && !offline) observeAttempt(player, failed = true)
             if (!shouldMatchPlayback(fault, unavailable != null, original.cloud, !offline,
-                    wasRequested, original.cloud && !offline && matchingEnabled(), skipped.size)) {
+                    wasRequested, original.cloud && !offline && matchingEnabled(), 0)) {
                 stopForRetry()
                 return
             }
             AppJournal.record(AppEvent.MATCH_START)
-            rescue = viewModelScope.launch {
+            recoverAudio launch@ {
                 var sourceTrack: Song? = null
-                val replacement = try {
-                    withTimeoutOrNull(26000) {
+                var replacement = try {
+                    if(rescueTried.size>=3) null else withTimeoutOrNull(recoveryQueue.repairRemaining) {
                         // Returning to an old queue slot may reopen an expired temporary URL.
                         // Resolve the previous recording once, never a denied original or a disabled source.
+                        val failedRoute = playbackAttempt
+                        val failedDigest = player.currentMediaItem?.mediaMetadata?.extras?.getString("routeDigest")
                         val prior = returnedInput
                         returnedInput = null
                         val fresh = if (prior != null && fault == PlaybackFault.STREAM &&
                             (!independentOnly || MixRank.source(original) != MixRank.source(prior.source)) &&
                             MixRank.source(prior.source) in settings.value.activePlatforms) {
                             FusionScript.sources(app).firstOrNull { it.ready && it.tag == prior.tag }?.let { src ->
-                                FusionScript.resolve(app,prior.source,only=src,budgetMs=4500L)?.takeIf {
+                                FusionScript.resolve(app,prior.source,only=src,budgetMs=4500L,excludeDigest=failedDigest)?.takeIf {
                                     matchingEnabled() && src in FusionScript.sources(app) &&
                                         MixRank.source(prior.source) in settings.value.activePlatforms
                                 }?.also { sourceTrack = prior.source }
                             }
                         } else null
-                        fresh ?: FusionSearch.fallback(this@AuraViewModel, original, skipped, independentOnly, afterRetry) { sourceTrack = it }
+                        val adjacent = if (fresh == null && failedRoute != null && failedDigest != null &&
+                            !independentOnly && fault == PlaybackFault.STREAM && requested == null &&
+                            tierRetried.add(failedRoute.tag) &&
+                            MixRank.source(failedRoute.sourceTrack) in settings.value.activePlatforms) {
+                            FusionScript.sources(app).firstOrNull { it.ready && it.tag == failedRoute.tag }?.let { src ->
+                                FusionScript.resolve(app,failedRoute.sourceTrack,only=src,budgetMs=3800L,
+                                    excludeDigest=failedDigest)?.also { sourceTrack = failedRoute.sourceTrack }
+                            }
+                        } else null
+                        fresh ?: adjacent ?: FusionSearch.fallback(this@AuraViewModel, original, skipped, independentOnly, afterRetry) { sourceTrack = it }
                     }
                 } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
                 ensureActive()
                 if (!issue.isCurrent(player) || !stillRequested()) return@launch
+                if (replacement==null && matchingEnabled() && requested==null) {
+                    val final=try { withTimeoutOrNull(recoveryQueue.repairRemaining) {
+                        FusionSearch.lastPass(this@AuraViewModel,original,skipped,independentOnly)
+                    } ?: FusionSearch.LastPass() }
+                        catch(e:CancellationException){throw e} catch(_:Exception){FusionSearch.LastPass()}
+                    ensureActive()
+                    if (!issue.isCurrent(player) || !stillRequested()) return@launch
+                    replacement=final.result
+                    sourceTrack=final.track
+                }
                 AppJournal.record(if (replacement == null) AppEvent.MATCH_EMPTY else AppEvent.MATCH_READY,
                     (sourceTrack ?: replacement)?.let(MixRank::source).orEmpty(), skipped.size)
                 val chosen = sourceTrack ?: replacement
                 if (replacement == null || !matchingEnabled() ||
+                    (!RoutePolicy.get(app).allowsPlatform && !replacement.provider.startsWith("script:")) ||
                     (chosen != null && chosen.cloud && MixRank.source(chosen) in nativeSources &&
                         MixRank.source(chosen) !in settings.value.activePlatforms) ||
                     (replacement.provider.startsWith("script:") &&
@@ -1732,7 +2593,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     stopForRetry()
                     return@launch
                 }
-                val at = player.currentPosition.coerceAtLeast(0)
+                val at = if(receiver==null) maxOf(recoveryQueue.resumeAt,player.currentPosition) else 0L
                 val next = matchedMediaItem(original, replacement, sourceTrack = sourceTrack)
                 matchedAttempt = PlaybackAttempt(original, MixRank.source(sourceTrack ?: replacement), attemptSerial)
                 player.replaceMediaItem(index, next)
@@ -1749,7 +2610,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         override fun onChange(selfChange: Boolean) { refreshLibrary(debounce = true) }
     }
     init {
-        history.mediaOwner=java.lang.ref.WeakReference(this)
+        claimPlayback()
         // 酷狗概念版账号态变化（登录/同步/退出/关闭云端）时同步只读的云端「我喜欢」收藏。
         viewModelScope.launch {
             snapshotFlow {
@@ -1759,6 +2620,17 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }.collect { (account, enabled) ->
                 if (enabled && account.first && account.second != null) refreshKugouLiked()
                 else clearKugouLiked()
+            }
+        }
+        // 酷狗音乐 App（普通版）账号态变化时同步其独立云端「我喜欢」。
+        viewModelScope.launch {
+            snapshotFlow {
+                val st = settings.value
+                Triple(regularKugouAccount.saved, regularKugouAccount.profile?.id, regularKugouAccount.revision) to
+                    (!st.cloudDisabled && KG_APP in st.activePlatforms)
+            }.collect { (account, enabled) ->
+                if (enabled && account.first && account.second != null) refreshKugouAppLiked()
+                else clearKugouAppLiked()
             }
         }
         // QQ 音乐账号态/平台开关变化时同步只读的云端「我喜欢」收藏。
@@ -1781,58 +2653,57 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 .onFailure { error = tr("player_connect_error", "无法连接播放服务") }
         }, ContextCompat.getMainExecutor(app))
         viewModelScope.launch {
-            while (isActive) {
-                controller?.let { player ->
-                    updateInput(player)
-                    val song = current
-                    val stream = streamInfo.takeUnless { sourceInput }
-                    val target=manualTarget?.takeIf { it.first==song?.key }?.second
-                    if (target!=null && song!=null && stream!=null && player.playbackState==Player.STATE_READY) {
-                        manualTarget=null
-                        if (ManualQuality.downgraded(target,stream.level,stream.isTrial)) {
-                            reportedStream=song.key
-                            offerManualSource(song,target,if(stream.isTrial) "平台仅返回试听片段。" else "平台没有返回你选择的音质或音效。")
-                        }
+            var returning = false
+            app.visualChanges.collectLatest { visible ->
+                if (!visible) {
+                    returning = true
+                    // The foreground playback service still owns the queue with the screen off.
+                    mvProbeJob?.cancel()
+                    if (lyricJob?.isActive == true || audioJob?.isActive == true) {
+                        lyricGeneration++
+                        lyricJob?.cancel()
+                        audioJob?.cancel()
+                        lyricKey = null
+                        lyricsLoading = false
                     }
-                    if (song != null && song.cloud && stream != null && player.isPlaying && song.key != reportedStream) {
-                        reportedStream = song.key
-                        val member = hasPlaybackMembership(song)
-                        val enabled = stream.isTrial && FusionSearch.playbackMatching(this@AuraViewModel,song)
-                        if (stream.isTrial && (if (song.isCatalog) needsCatalogAlternative(song.vip, member, false, true, song.provider) else !member) && enabled && song.key != rescuedKey && manualSourceJob?.isActive != true && qualityPrompt == null) {
-                            val slot = player.currentMediaItemIndex
-                            rescue?.cancel()
-                            rescue = viewModelScope.launch {
-                                var sourceTrack: Song? = null
-                                val alternative = withTimeoutOrNull(26000) { FusionSearch.fallback(this@AuraViewModel,song) { sourceTrack = it } }
-                                if (alternative == null) {
-                                    if (player.currentMediaItem?.mediaId == song.key && player.isPlaying) android.widget.Toast.makeText(app,"未匹配到可播放版本，继续平台试听",android.widget.Toast.LENGTH_SHORT).show()
-                                    return@launch
-                                }
-                                if (!FusionSearch.playbackMatching(this@AuraViewModel,song) || player.currentMediaItemIndex != slot || !player.isPlaying || player.currentMediaItem?.mediaId != song.key) return@launch
-                                val at = player.currentPosition
-                                val next = matchedMediaItem(song, alternative, sourceTrack = sourceTrack)
-                                matchedAttempt = PlaybackAttempt(song, MixRank.source(sourceTrack ?: alternative), attemptSerial)
-                                player.replaceMediaItem(slot,next); player.seekTo(slot,at); player.prepare(); player.play()
-                                android.widget.Toast.makeText(app,"正在尝试同版本录音",android.widget.Toast.LENGTH_SHORT).show()
-                            }
-                        } else if (stream.isTrial && manualSourceJob?.isActive != true && qualityPrompt == null) {
-                            android.widget.Toast.makeText(app,"平台仅提供试听",android.widget.Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    if (!upgradeChecked && song != null && target == null)
-                        streamInfo?.let { checkDefault(player, song, it) }
-                    position = player.currentPosition.coerceAtLeast(0)
-                    duration = player.duration.takeIf { it > 0 } ?: current?.duration ?: 0
-                    sleepRemaining = (playbackPreferences.sleepDeadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-                    sleepTimerEnd = PlaybackService.activeInstance?.sleepTimerEnd
+                    controller?.let(::onBackgroundReady)
+                    return@collectLatest
                 }
-                delay(if (controller?.isPlaying == true) 100L else 1000L)
+                backgroundReady?.cancel()
+                if (returning) {
+                    loadLyrics(current)
+                    refreshMvAvailability(current)
+                    controller?.takeIf { ownsPlayback() && it.isPlaying }?.let { scheduleNext(it.currentMediaItem) }
+                    returning = false
+                }
+                while (isActive) {
+                    controller?.let { player ->
+                        checkPlayingStream(player)
+                        val song = current
+                        if (!upgradeChecked && song != null && manualTarget?.first != song.key)
+                            streamInfo?.let { checkDefault(player, song, it) }
+                        if (activeCast?.clock?.playing == true) castTick = android.os.SystemClock.elapsedRealtime()
+                        position = player.currentPosition.coerceAtLeast(0)
+                        duration = player.duration.takeIf { it > 0 } ?: current?.duration ?: 0
+                        sleepRemaining = (playbackPreferences.sleepDeadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                        sleepTimerEnd = PlaybackService.activeInstance?.sleepTimerEnd
+                    }
+                    delay(btm.m.auraplayer.data.positionPollMs(controller?.isPlaying == true,
+                        true, app.lowPower, activeCast != null))
+                }
             }
         }
         refreshLibrary()
         restoreAccount()
         refreshDownloadedSongs()
         downloadsPreferences.registerOnSharedPreferenceChangeListener(downloadsListener)
+        routePrefs.registerOnSharedPreferenceChangeListener(routeListener)
+        sourcePrefs.registerOnSharedPreferenceChangeListener(routeListener)
+        qualityPrefs.registerOnSharedPreferenceChangeListener(qualityListener)
+        catalogPrefs.registerOnSharedPreferenceChangeListener(qualityListener)
+        viewModelScope.launch(Dispatchers.IO) {
+            if (sourcePrefs.contains(MUSIC_SOURCE_RECORDS_KEY)) ScriptKinds.prepare(app)
+        }
         viewModelScope.launch {
             var lastWorkshopLocalRev = app.workshop.state.value.localLibraryRevision
             app.workshop.state.collect { ws ->
@@ -1868,12 +2739,23 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         val page = if (request.cloud) cloudSearch(request.query, request.category, 0, request.source) else localSearch(request)
                         ensureActive()
                         if (request != queries.value) return@collectLatest
-                        searchHits = page.items; searchHasMore = page.hasMore; cloudSearchOffset = page.nextOffset
-                        searchResults = page.items.filter { it.kind == SearchCategory.SONG || it.kind == SearchCategory.LYRICS }.mapNotNull { it.song }
+                        searchHits = combineSearchHits(emptyList(), page.items)
+                        searchHasMore = page.hasMore; cloudSearchOffset = page.nextOffset
+                        searchResults = searchHits.filter { it.kind == SearchCategory.SONG || it.kind == SearchCategory.LYRICS }.mapNotNull { it.song }
                         knownSongs.putAll(searchResults.associateBy { it.key })
                     }
                 } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { if (queries.value == request) error = tr("cloud_search_failed", "云端搜索失败，请重试") }
+                catch (e: Exception) {
+                    if (queries.value == request) {
+                        if (request.cloud && searchHits.isEmpty()) {
+                            cloudSearchOffset = 0
+                            searchHasMore = true
+                            searchLoadMoreFailed = true
+                        }
+                        AppJournal.activity("SEARCH_FAILED", "provider=${request.source} category=${request.category} type=${e.javaClass.simpleName}")
+                        error = tr("cloud_search_failed", "云端搜索失败，请重试")
+                    }
+                }
                 finally { if (queries.value == request) searching = false }
             }
         }
@@ -2202,7 +3084,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                             break
                         }
                         unresolved(if (e.message=="TAG_CHANGED_AFTER_MATCH") "标签已被修改，未覆盖" else "匹配或写入失败，请核对文件和权限")
-                        AppJournal.record(AppEvent.TAGS_WRITE_FAILED)
+                        AppJournal.record(AppEvent.TAGS_WRITE_FAILED, number = when {
+                            e.message == "TAG_CHANGED_AFTER_MATCH" -> 1
+                            e is SecurityException -> 2
+                            e is java.io.IOException -> 3
+                            else -> 4
+                        })
                     }
                 }
             } catch (e: CancellationException) { reason = "已停止"; throw e }
@@ -2270,35 +3157,48 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     internal var importingMotion by mutableStateOf(false)
         private set
 
-    internal fun chooseHomeMotion(uri: android.net.Uri) {
-        if (importingMotion) return
+    internal fun chooseHomeMotion(uri: android.net.Uri,page:Int=0) {
+        if (importingMotion || page !in 0..HomeMotion.SETTINGS) return
         importingMotion = true
         viewModelScope.launch {
-            val previous = settings.value.motionKey
+            val previous = settings.value.motionAt(page)
             try {
-                val key = withContext(Dispatchers.IO) { btm.m.auraplayer.data.HomeMotion.importFile(app,uri) }
-                updateSettings { it.copy(motionKey = key, motionEnabled = true) }
-                withContext(Dispatchers.IO) { btm.m.auraplayer.data.HomeMotion.remove(app, previous) }
+                val key = withContext(Dispatchers.IO) { HomeMotion.importFile(app,uri, animationOnly = page == HomeMotion.INTRO) }
+                updateSettings { it.withMotion(page,key) }
+                releaseUnusedMotion(previous)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val reason = if (e.message == "SIZE") "文件超过 64 MB" else "无法解码动态背景，请换用短视频或动图"
+                val reason = if (e.message == "ANIMATION") "请选择 MP4、动态 GIF 或动态 WebP" else if (e.message == "SIZE") "文件超过 64 MB" else "无法解码背景，请选择 JPG、PNG、WebP、GIF 或 MP4"
                 android.widget.Toast.makeText(app,reason,android.widget.Toast.LENGTH_LONG).show()
             } finally { importingMotion = false }
         }
     }
 
-    internal fun removeHomeMotion() {
+    internal fun clearMotion(page: Int) {
         if (importingMotion) return
-        val old = settings.value.motionKey
-        updateSettings { it.copy(motionKey = "", motionEnabled = false) }
-        viewModelScope.launch(Dispatchers.IO) { btm.m.auraplayer.data.HomeMotion.remove(app, old) }
+        val old = settings.value.motionAt(page)
+        updateSettings { it.withMotion(page,"") }
+        releaseUnusedMotion(old)
     }
+
+    private fun releaseUnusedMotion(old: String) {
+        if (HomeMotion.valid(old) && !settings.value.usesMotion(old)) {
+            viewModelScope.launch(Dispatchers.IO) { HomeMotion.remove(app, old) }
+        }
+    }
+
+    internal fun removeHomeMotion() = clearMotion(0)
 
     fun updateSettings(transform: (Appearance) -> Appearance) {
         val before = settings.value
         settings.update(transform)
         val after = settings.value
+        val iconChanged = before.visibleIcon != after.visibleIcon || before.launcherIconMode != after.launcherIconMode ||
+            (before.theme != after.theme && after.launcherIconMode == LauncherIconMode.APP)
+        if (iconChanged && !EntryGuard.hidden(app) && !app.syncEntry(false)) {
+            Toast.makeText(app, "桌面图标未能切换，请在外观设置中重试", Toast.LENGTH_SHORT).show()
+        }
         if (before != after) AppJournal.activity("SETTINGS_UPDATE", "changed")
         if (before.localTaste != after.localTaste || before.cloudDisabled != after.cloudDisabled ||
             before.activePlatforms != after.activePlatforms) favoriteSamples.bind(tasteOwners())
@@ -2337,41 +3237,58 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             ) submitSearch()
         }
         if (before.whitelist != after.whitelist || before.blacklist != after.blacklist || before.filenameBlockRules != after.filenameBlockRules ||
-            before.durationFilter != after.durationFilter || before.minimumSeconds != after.minimumSeconds) refreshLibrary(debounce = true)
+            before.durationFilter != after.durationFilter || before.minimumSeconds != after.minimumSeconds ||
+            before.scanComplexFormats != after.scanComplexFormats) refreshLibrary(debounce = true)
     }
-    fun refreshLibrary(debounce: Boolean = false, onComplete: ((Int) -> Unit)? = null) {
+    private var lastLibraryScanAt = 0L
+    fun refreshLibrary(debounce: Boolean = false, throttleMs: Long = 0L, onComplete: ((Int) -> Unit)? = null) {
         hasPermission = ContextCompat.checkSelfPermission(app, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (throttleMs > 0L && lastLibraryScanAt > 0L && now - lastLibraryScanAt in 0..throttleMs &&
+            songs.isNotEmpty()) return
+        lastLibraryScanAt = now
+        if (debounce && scanJob?.isActive == true) {
+            pendingLibraryRefresh = true
+            return
+        }
+        pendingLibraryRefresh = false
         scanJob?.cancel()
+        scanning = true
         scanJob = viewModelScope.launch {
-            if (debounce) delay(300)
-            scanning = true
+            if (debounce) delay(120)
             try {
-                val blockedUris = withContext(Dispatchers.IO) { blockedSongsStore.blockedUris() }
-                val scanned = if (hasPermission) MediaLibrary(app).scan(settings.value, blockedUris) else emptyList()
-                val manual = withContext(Dispatchers.IO) { ManualImportStore(app).load() }
-                val workshopMounted = withContext(Dispatchers.IO) { app.workshop.loadMountedLocalSongs() }
-                manualImportCount = manual.size
-                val merged = mergeSongLists(mergeSongLists(scanned, manual), workshopMounted).filterNot { it.uri in blockedUris }
+                val permittedAtStart = hasPermission
+                var permitted = permittedAtStart
+                // Large local libraries: MediaStore query, merging, sorting and index creation
+                // all stay off the main thread so low-end devices and huge libraries do not jank.
+                val (merged, manualCount, known) = withContext(Dispatchers.IO) {
+                    val blockedUris = blockedSongsStore.blockedUris()
+                    val manual = ManualImportStore(app).load()
+                    val workshopMounted = app.workshop.loadMountedLocalSongs()
+                    val scanned = if (permittedAtStart) {
+                        try { MediaLibrary(app).scan(settings.value, blockedUris) }
+                        catch (_: SecurityException) { permitted = false; emptyList() }
+                    } else emptyList()
+                    val combined = if (permittedAtStart && permitted) mergeSongLists(scanned, manual + workshopMounted)
+                        else mergeSongLists(manual, workshopMounted)
+                    val filtered = combined.filterNot { it.uri in blockedUris }
+                    Triple(filtered, manual.size, filtered.associateBy { it.key })
+                }
+                hasPermission = permitted
+                manualImportCount = manualCount
                 songs = merged
                 updateSortedSongs()
                 if (error == tr("scan_error", "读取音乐失败，请重新扫描")) error = null
-                knownSongs.putAll(merged.associateBy { it.key })
+                knownSongs.putAll(known)
                 onComplete?.invoke(merged.size)
             } catch (e: CancellationException) { throw e }
-            catch (_: SecurityException) {
-                hasPermission = false
-                val blockedUris = withContext(Dispatchers.IO) { blockedSongsStore.blockedUris() }
-                val manual = withContext(Dispatchers.IO) { ManualImportStore(app).load() }
-                val workshopMounted = withContext(Dispatchers.IO) { app.workshop.loadMountedLocalSongs() }
-                manualImportCount = manual.size
-                val fallback = mergeSongLists(manual, workshopMounted).filterNot { it.uri in blockedUris }
-                songs = fallback
-                updateSortedSongs()
-                knownSongs.putAll(fallback.associateBy { it.key })
-                onComplete?.invoke(fallback.size)
+            catch (e: Exception) { android.util.Log.e("AuraMediaLibrary", "MediaStore scan failed" + " " + btm.m.auraplayer.data.DiagnosticPrivacy.scrub(e.stackTraceToString())); error = tr("scan_error", "读取音乐失败，请重新扫描") }
+            finally {
+                if (isActive) {
+                    scanning = false
+                    if (pendingLibraryRefresh) viewModelScope.launch { refreshLibrary(debounce = true) }
+                }
             }
-            catch (e: Exception) { android.util.Log.e("AuraMediaLibrary", "MediaStore scan failed", e); error = tr("scan_error", "读取音乐失败，请重新扫描") }
-            finally { scanning = false }
         }
     }
 
@@ -2401,34 +3318,40 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         scanJob = viewModelScope.launch {
             scanning = true
             try {
-                val blockedUris = withContext(Dispatchers.IO) { blockedSongsStore.blockedUris() }
-                val result = MediaLibrary(app).scanTree(treeUri, settings.value, blockedUris)
-                val manual = withContext(Dispatchers.IO) { ManualImportStore(app).load() }
-                manualImportCount = manual.size
-                val folderUris = result.folderSongs.mapTo(hashSetOf()) { it.uri }
-                val retained = songs.filterNot { existing ->
-                    if (existing.cloud || existing.uri in folderUris || existing.uri in blockedUris) return@filterNot true
-                    if (result.volume.isNotBlank() && result.relativePrefix.isNotBlank()) {
-                        val sameVolume = existing.volume.equals(result.volume, ignoreCase = true)
-                        val normPath = LibraryFilter.normalize(existing.relativePath)
-                        sameVolume && normPath.startsWith(result.relativePrefix, ignoreCase = true)
-                    } else if (result.volume.isNotBlank() && result.relativePrefix.isEmpty()) {
-                        existing.volume.equals(result.volume, ignoreCase = true)
-                    } else {
-                        false
+                val existingSongs = songs
+                val settingsNow = settings.value
+                val (merged, manualCount, known, folderCount) = withContext(Dispatchers.IO) {
+                    val blockedUris = blockedSongsStore.blockedUris()
+                    val result = MediaLibrary(app).scanTree(treeUri, settingsNow, blockedUris)
+                    val manual = ManualImportStore(app).load()
+                    val folderUris = result.folderSongs.mapTo(hashSetOf()) { it.uri }
+                    val retained = existingSongs.filterNot { existing ->
+                        if (existing.cloud || existing.uri in folderUris || existing.uri in blockedUris) return@filterNot true
+                        if (result.volume.isNotBlank() && result.relativePrefix.isNotBlank()) {
+                            val sameVolume = existing.volume.equals(result.volume, ignoreCase = true)
+                            val normPath = LibraryFilter.normalize(existing.relativePath)
+                            sameVolume && normPath.startsWith(result.relativePrefix, ignoreCase = true)
+                        } else if (result.volume.isNotBlank() && result.relativePrefix.isEmpty()) {
+                            existing.volume.equals(result.volume, ignoreCase = true)
+                        } else {
+                            false
+                        }
                     }
+                    val workshopMounted = app.workshop.loadMountedLocalSongs()
+                    val filtered = mergeSongLists(mergeSongLists(retained + result.folderSongs, manual), workshopMounted)
+                        .filterNot { it.uri in blockedUris }
+                    Quad(filtered, manual.size, filtered.associateBy { it.key }, result.folderSongs.size)
                 }
-                val workshopMounted = withContext(Dispatchers.IO) { app.workshop.loadMountedLocalSongs() }
-                val merged = mergeSongLists(mergeSongLists(retained + result.folderSongs, manual), workshopMounted).filterNot { it.uri in blockedUris }
+                manualImportCount = manualCount
                 songs = merged
                 updateSortedSongs()
                 if (error == tr("scan_error", "读取音乐失败，请重新扫描")) error = null
-                knownSongs.putAll(merged.associateBy { it.key })
-                onComplete(result.folderSongs.size)
+                knownSongs.putAll(known)
+                onComplete(folderCount)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.e("AuraMediaLibrary", "Partial folder scan failed", e)
+                android.util.Log.e("AuraMediaLibrary", "Partial folder scan failed" + " " + btm.m.auraplayer.data.DiagnosticPrivacy.scrub(e.stackTraceToString()))
                 error = tr("scan_error", "读取音乐失败，请重新扫描")
             } finally {
                 scanning = false
@@ -2505,8 +3428,24 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
      * for the same track so a provider returning duplicate/empty pages cannot spin.
      */
     private fun maybeAutoFillQueue(player: Player) {
-        if (!cloudEnabled || originalHeartbeatQueue != null || roamingModeActive) return
+        if (originalHeartbeatQueue != null || roamingModeActive) return
+        val rec = recommendationQueue
+        if (rec != null) {
+            if (player.mediaItemCount == 0) {
+                detachRecommendations()
+                return
+            }
+            val key = player.currentMediaItem?.mediaId ?: return
+            if (rec.needsMore(player.currentMediaItemIndex, player.mediaItemCount, key,
+                    player.repeatMode == Player.REPEAT_MODE_ONE, player.shuffleModeEnabled)) {
+                rec.markAttempt(key)
+                requestRecommendations(rec, replace = false)
+            }
+            return
+        }
+        if (!cloudEnabled) return
         val content = cloudQueue ?: return
+        if (content.platformPage is PlatformPage.Feed && player.repeatMode == Player.REPEAT_MODE_ONE) return
         if (content.loading || !content.hasMore) return
         val total = player.mediaItemCount
         val index = player.currentMediaItemIndex
@@ -2525,7 +3464,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val item = player.getMediaItemAt(i)
             remainingMs += knownSongs[item.mediaId]?.duration?.coerceAtLeast(0L) ?: 0L
         }
-        val nearEnd = remainingItems <= 3 || (remainingMs in 1..300_000L)
+        val nearEnd = if (content.platformPage is PlatformPage.Feed && player.shuffleModeEnabled) {
+            // Physical position in the queue says nothing about remaining shuffled tracks.
+            if (currentKey != null) shuffledFeedVisits.add(currentKey)
+            total - shuffledFeedVisits.size <= 2
+        } else remainingItems <= 3 || (remainingMs in 1..300_000L)
         if (!nearEnd) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (content.failed) {
@@ -2538,15 +3481,94 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         loadCloudSongs(content)
     }
 
-    internal fun playInOrder(tracks: List<Song>, index: Int) {
-        if(index !in tracks.indices) return
-        controller?.let { player ->
-            if(player.shuffleModeEnabled) player.shuffleModeEnabled=false
-            if(player.repeatMode==Player.REPEAT_MODE_ONE) player.repeatMode=Player.REPEAT_MODE_ALL
+    internal fun playRecommendations(tracks: List<Song>, index: Int, source: RecommendationSource, shuffle: Boolean = false) {
+        val player = controller ?: return playInOrder(tracks, index)
+        if (index.coerceAtLeast(0) !in tracks.indices || !source.valid()) return
+        if (shuffle) play(tracks, index, shuffle = true) else playInOrder(tracks, index)
+        recommendationQueue = RecommendationQueue(source, tracks)
+        maybeAutoFillQueue(player)
+    }
+
+    /** Issue the ticket on the actual gesture, before awaiting the new (possibly ranked) rows. */
+    internal fun recommendationRefresh(source: RecommendationSource): ((List<Song>, Int) -> Unit)? {
+        val rec = recommendationQueue?.takeIf { it.source.sameAs(source) && it.source.valid() } ?: return null
+        val ticket = rec.begin()
+        return { tracks, round ->
+            if (rec === recommendationQueue && rec.accepts(ticket)) {
+                rec.round = maxOf(rec.round, round)
+                applyRecommendations(rec, tracks, replace = true)
+            }
         }
+    }
+
+    internal val canRefreshRecommendations: Boolean get() = recommendationQueue?.source?.valid?.invoke() == true ||
+        (cloudQueue?.platformPage as? PlatformPage.Feed)?.let(::validFeed) == true
+    internal val refreshingRecommendations: Boolean get() = recommendationQueue?.busy == true || cloudQueue?.loading == true
+
+    internal fun refreshRecommendations() {
+        if (!canRefreshRecommendations || refreshingRecommendations) return
+        val rec = recommendationQueue
+        if (rec != null) requestRecommendations(rec, replace = true)
+        else cloudQueue?.let { it.hasMore = true; loadCloudSongs(it) }
+    }
+
+    private fun requestRecommendations(rec: RecommendationQueue, replace: Boolean) {
+        val player = controller ?: return
+        if (rec.busy || rec !== recommendationQueue) return
+        if (!rec.source.valid()) {
+            detachRecommendations()
+            return
+        }
+        // A queue refresh should prioritize tracks outside the entire visible queue, even if
+        // a source always returns the same directory in the same order.
+        val skip = (0 until player.mediaItemCount).mapTo(hashSetOf()) { player.getMediaItemAt(it).mediaId }
+        val ticket = rec.begin()
+        rec.busy = true
+        rec.job = viewModelScope.launch {
+            try {
+                val rows = withTimeoutOrNull(19_000L) { rec.source.load(++rec.round, skip) }.orEmpty()
+                ensureActive()
+                if (controller !== player || rec !== recommendationQueue || !rec.accepts(ticket)) return@launch
+                if (!replace && player.repeatMode == Player.REPEAT_MODE_ONE) return@launch
+                if (!applyRecommendations(rec, rows, replace) && replace)
+                    Toast.makeText(app, "暂时没有新的推荐，已保留播放列表", Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                AppJournal.activity("RECOMMEND_FAILED", e.javaClass.simpleName)
+                if (replace && rec === recommendationQueue) Toast.makeText(app, "推荐加载失败，已保留播放列表", Toast.LENGTH_SHORT).show()
+            } finally { rec.finish(ticket) }
+        }
+    }
+
+    private fun detachRecommendations() {
+        recommendationQueue?.begin()
+        recommendationQueue = null
+    }
+
+    private fun applyRecommendations(rec: RecommendationQueue, rows: List<Song>, replace: Boolean): Boolean {
+        val player = controller ?: return false
+        if (rec !== recommendationQueue || originalHeartbeatQueue != null || roamingModeActive || !ownsPlayback() ||
+            !player.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) return false
+        val keys = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
+        val next = rec.plan(keys, player.currentMediaItemIndex, rows, replace, player.shuffleModeEnabled) ?: return false
+        knownSongs.putAll(next.additions.associateBy(Song::key))
+        val items = queueItems(next.additions)
+        warmNext?.cancel()
+        rec.applied(keys, next)
+        if (next.from == keys.size) player.addMediaItems(items)
+        else player.replaceMediaItems(next.from, keys.size, items)
+        AppJournal.activity("RECOMMEND_QUEUE", "from=${next.from} count=${items.size} manual=$replace")
+        return true
+    }
+
+    internal fun playInOrder(tracks: List<Song>, index: Int = -1) {
+        if(index!=-1 && index !in tracks.indices) return
+        // A row tap chooses the starting track without changing the user's repeat setting.
         play(tracks.toList(),index)
     }
-    fun play(queue: List<Song>, start: Int = 0, shuffle: Boolean = false, sourceId: Long = 0L) {
+    // Omitted start means "play all". An explicit zero is a tap on the first row.
+    fun play(queue: List<Song>, start: Int = -1, shuffle: Boolean = false, sourceId: Long = 0L) {
+        pendingSearchPlayer = null
         if (queue.isEmpty()) return
         AppJournal.record(AppEvent.PLAY, MixRank.source(queue[start.coerceIn(queue.indices)]), queue.size)
         queue.getOrNull(start.coerceIn(queue.indices))?.let { song ->
@@ -2567,20 +3589,17 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         if (playbackMode == HEARTBEAT_PLAYBACK_MODE || playbackMode == ROAMING_PLAYBACK_MODE) playbackMode = 0
         sodaModeTitle = null
         pendingSodaPlayer = null
+        detachRecommendations()
         cloudQueue = null
         knownSongs.putAll(queue.associateBy { it.key })
-        val items = queue.map { mediaItem(it, sourceId) }
+        val items = queueItems(queue, sourceId)
         val startIndex = if (shuffle) items.indices.random() else start.coerceIn(0, items.lastIndex)
         if (shuffle) {
             player.repeatMode = Player.REPEAT_MODE_ALL
             player.shuffleModeEnabled = true
             playbackMode = 1
         } else {
-            playbackMode = when {
-                player.repeatMode == Player.REPEAT_MODE_ONE -> 2
-                player.shuffleModeEnabled -> 1
-                else -> 0
-            }
+            playbackMode = player.queueMode()
         }
         upgradeJob?.cancel()
         upgradeChecked = false
@@ -2590,41 +3609,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             player.currentMediaItem?.mediaId==selected.key && player.playbackState!=Player.STATE_ENDED -> player.currentPosition.coerceAtLeast(0L)
             else -> history.resume(selected.key,selected.duration)
         }
-        firstRoute?.cancel()
-        sodaRace?.cancel()
-        warmNext?.cancel()
-        val policy=RoutePolicy.get(app)
-        val cached=readyInput(selected,policy)
-        if(cached!=null){
-            AppJournal.record(AppEvent.WARM_REUSED,MixRank.source(selected))
-            val routed=items.toMutableList()
-            routed[startIndex]=routedItem(items[startIndex],selected,cached)
-            player.setMediaItems(routed,startIndex,at)
-        } else if(policy==RoutePolicy.SOURCE && !RoutePolicy.fast(app,selected) && policy.tryInput(canRouteFirst(selected),false)){
-            player.stop()
-            player.setMediaItems(items,startIndex,at)
-            player.playWhenReady=true
-            firstRoute=viewModelScope.launch {
-                val hit=try { FusionScript.resolve(app,selected,budgetMs=2400L) }
-                    catch(e:CancellationException){throw e} catch(_:Exception){null}
-                ensureActive()
-                if(controller!==player || player.playbackState!=Player.STATE_IDLE)return@launch
-                if(hit!=null && player.playWhenReady && player.currentMediaItemIndex==startIndex &&
-                    player.currentMediaItem?.mediaId==selected.key && canRouteFirst(selected) &&
-                    RoutePolicy.get(app)==policy && FusionScript.sources(app).any { it.ready && it.tag==hit.provider }){
-                    player.replaceMediaItem(startIndex,routedItem(items[startIndex],selected,hit))
-                }
-                if(player.mediaItemCount>0)player.prepare()
-            }
-            return
-        } else player.setMediaItems(items, startIndex, at)
-        player.prepare()
-        player.play()
+        startQueue(player, items, selected, startIndex, at,
+            if (shuffle || start<0) QueueAction.CONTINUE else QueueAction.PICK)
     }
     // A script URL is temporary: keep the original library key, metadata and restart URI.
     private fun matchedMediaItem(original: Song, replacement: Song, targetLevel: StreamQuality? = null, code: String? = null, sourceTrack: Song? = null): MediaItem {
         returnedInput = null
-        val transportId = ++attemptSerial
+        val transportId = nextTransportId()
         playbackAttempt = if (replacement.provider.startsWith("script:")) {
             PlaybackAttempt(original, replacement.provider, transportId, sourceTrack ?: original)
         } else null
@@ -2642,26 +3633,48 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             if (targetLevel == null && playbackAttempt != null)
                 putString("fallbackPreference", defaultFor(original).level)
             code?.let { putString("inputCode", it) }
-            playbackAttempt?.let { putLong("sourceAttempt", it.token) }
+            playbackAttempt?.let {
+                putLong("sourceAttempt", it.token)
+                putString("sourceTag", it.tag)
+                putStringArrayList("sourceChain", ArrayList((rescueTried - it.tag) + replacement.sourceAttempts + it.tag))
+                val digest=FusionScript.routeDigest(replacement)
+                putString("routeDigest",digest)
+                SourceHealth.live.operation(it.tag.removePrefix("script:"),digest)?.let { op -> putString("sourceOp",op) }
+            }
             putString("restartUri", base.localConfiguration?.uri?.toString() ?: original.uri)
         }
         // Transport may change, but queue, history, likes and resume all belong to the selected recording.
         val target = if(replacement.provider.startsWith("script:"))
             // The same URL can serve multiple tiers. Give Media3 a distinct local identity;
             // the fragment is removed by the service before constructing the network request.
-            android.net.Uri.parse(replacement.uri).buildUpon().scheme("scriptmedia").fragment("input-$transportId").build()
+            InputTransport.scriptUri(app, replacement,"input-$transportId",original,recording,targetLevel)
         else if (ManualQuality.needsVerification(original.provider) && replacement.key==original.key && targetLevel!=null)
             android.net.Uri.parse(original.uri).buildUpon().appendQueryParameter("quality",targetLevel.level).build()
         else requireNotNull(mediaItem(replacement).localConfiguration).uri
         return base.buildUpon().setUri(target)
             .setMediaMetadata(base.mediaMetadata.buildUpon().setExtras(extras).build()).build()
     }
+    // Scope the snapshot to this command. A later enqueue must see changed favorites.
+    private fun queueItems(rows: List<Song>, sourceId: Long = 0L): List<MediaItem> {
+        if (rows.isEmpty()) return emptyList()
+        val refs = likeRefs()
+        val added = refs.flatMapTo(hashSetOf()) { history.additions(it) }
+        val muted = mutableMapOf<PlaylistRef,Set<String>>()
+        return rows.map { song ->
+            val ref = refs.firstOrNull { it.platform == MixRank.source(song) }
+            val liked = history.isSaved(song.key) || song.key in added ||
+                (remoteHeart(song, ref) && (ref == null || song.key !in muted.getOrPut(ref) { mutedLikes(ref) }))
+            mediaItem(song, sourceId, favorite = liked)
+        }
+    }
+
     private fun mediaItem(song: Song): MediaItem = mediaItem(song, 0L, false, null)
     private fun mediaItem(
         song: Song,
         sourceId: Long = 0L,
         manualQuality: Boolean = false,
         qualityOverride: btm.m.auraplayer.playback.StreamQuality? = null,
+        favorite: Boolean = isFavorite(song),
     ): MediaItem {
         val targetQuality = qualityOverride ?: if (song.isQq) qqQuality else neteaseQuality
         val uri = if (song.isCatalog && manualQuality) {
@@ -2684,14 +3697,16 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             song.workshopPluginId?.let { WorkshopClient.mediaUri(it, song.uri) } ?: song.uri
         }
         return MediaItem.Builder().setMediaId(song.key).setUri(uri)
-        .setMediaMetadata(MediaMetadata.Builder().setTitle(song.title).setArtist(song.artist).setAlbumTitle(song.album)
+            // The routing data source consumes this hint before delegating to the platform cache.
+            .setCustomCacheKey(if (song.cloud && uri.startsWith("aura://")) AudioPrefixDuration.key(song.key, song.duration) else null)
+            .setMediaMetadata(MediaMetadata.Builder().setTitle(song.title).setArtist(song.artist).setAlbumTitle(song.album)
             // Legacy controllers determine rating type from the queue item on transition.
-            .setUserRating(androidx.media3.common.HeartRating(isFavorite(song)))
+            .setUserRating(androidx.media3.common.HeartRating(favorite))
             // OriginOS 原子随身听读 framework RATING（overallRating 映射），收藏态需同时写入。
-            .setOverallRating(androidx.media3.common.HeartRating(isFavorite(song)))
+            .setOverallRating(androidx.media3.common.HeartRating(favorite))
             .setExtras(android.os.Bundle().apply {
                 if (manualQuality && song.cloud) {
-                    putLong("transportId", ++attemptSerial)
+                    putLong("transportId", nextTransportId())
                     putBoolean("manualDecode",true)
                 }
                 putLong("albumId", song.albumId); putLong("artistId", song.artistId)
@@ -2712,11 +3727,9 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         knownSongs.putAll(tracks.associateBy { it.key })
         if (player.mediaItemCount == 0) { play(tracks); return }
         val next = (player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount)
-        player.addMediaItems(next, tracks.map(::mediaItem))
+        player.addMediaItems(next, queueItems(tracks))
         if (!player.isPlaying) {
-            player.seekToDefaultPosition(next)
-            player.prepare()
-            player.play()
+            moveSlot(player, next, true)
         }
     }
     private fun songFor(item: MediaItem): Song = knownSongs.getOrPut(item.mediaId) {
@@ -2769,6 +3782,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         lyricKey = song?.key; lyricJob?.cancel(); lyrics = emptyList(); resolvedLyricsVariant = null; hasDualTranslationSources = false; lyricsLoading = song != null
         if (song == null) return
         lyricJob = viewModelScope.launch {
+            val started = android.os.SystemClock.elapsedRealtime()
+            var reported = false
+            fun report(stage: String, count: Int) {
+                if (reported) return
+                reported = true
+                AppJournal.activity("LYRIC_LOOKUP", "provider=${MixRank.source(song)} stage=$stage count=$count retry=$retryMiss elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}")
+            }
             try {
                 lyricRepository.resolveLyrics(song, alternate, retryMiss).collect { resolved ->
                     if (generation != lyricGeneration || current?.key != song.key) return@collect
@@ -2782,6 +3802,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                             PlaybackService.activeInstance?.supplyBluetoothLyrics(song.key,it.primaryLines)
                         } ?: resolved
                     } else resolved
+                    report(when {
+                        selected.primaryLines.isEmpty() -> "empty"
+                        selected !== resolved -> "fallback"
+                        else -> "primary"
+                    }, selected.primaryLines.size)
                     resolvedLyricsVariant = selected
                     hasDualTranslationSources = selected.hasDualTranslationSources
                     lyrics = selected.select(lyricTranslationSource)
@@ -2792,7 +3817,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { android.util.Log.w("AuraLyrics", "Lyrics lookup failed", e) }
+            catch (e: Exception) { report("error", 0); android.util.Log.w("AuraLyrics", "Lyrics lookup failed" + " " + btm.m.auraplayer.data.DiagnosticPrivacy.scrub(e.stackTraceToString())) }
             finally { if (generation == lyricGeneration) lyricsLoading = false }
         }
     }
@@ -2904,10 +3929,20 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         controller?.seekTo(at)
         position=at
     }
-    fun queueTo(index: Int) { controller?.let { if (index in 0 until it.mediaItemCount) { if(index!=it.currentMediaItemIndex) {
-            val target=it.getMediaItemAt(index)
-            it.seekTo(index,history.resume(target.mediaId,target.mediaMetadata.durationMs?:0L))
-        }; it.play() } } }
+    fun queueTo(index: Int) {
+        val player = controller ?: return
+        if (index !in 0 until player.mediaItemCount) return
+        requestSlot(player,index,QueueAction.PICK)
+        if (index == player.currentMediaItemIndex) {
+            if (player.playerError != null) restartCurrent(player)
+            else if (player.playbackState == Player.STATE_ENDED) moveSlot(player, index, true, refresh = true)
+            else if (!findingAudio && player.playbackState == Player.STATE_IDLE) resumeSlot(player)
+            else if (!findingAudio) player.play()
+            return
+        }
+        val target = player.getMediaItemAt(index)
+        moveSlot(player, index, true, history.resume(target.mediaId,target.mediaMetadata.durationMs ?: 0L))
+    }
     internal fun editQueue(snapshot: List<Song>, at: Int, removeAt: Int?): btm.m.auraplayer.playback.QueueUndo? {
         if (controller == null || queue !== snapshot || queueIndex != at) return null
         if (removeAt == null && (roamingModeActive || originalHeartbeatQueue != null || heartbeatLoading)) return null
@@ -2943,8 +3978,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 playbackMode = 0
                 setListRepeat(player)
             }
-            playbackMode == 0 -> { player.repeatMode = Player.REPEAT_MODE_ALL; player.shuffleModeEnabled = true }
-            playbackMode == 1 -> { player.shuffleModeEnabled = false; player.repeatMode = Player.REPEAT_MODE_ONE }
+            player.queueMode() != SEQUENTIAL -> {
+                val next = nextQueueMode(player.queueMode())
+                player.applyQueueMode(next)
+                playbackMode = next
+            }
             lastExitedRoamingAtMs > 0L && android.os.SystemClock.elapsedRealtime() - lastExitedRoamingAtMs <= 10_000L -> {
                 lastExitedRoamingAtMs = 0L
                 roamingModeActive = true
@@ -2985,6 +4023,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }.orEmpty()
             try {
                 val fetched = when {
+                    song.provider==QS -> listOf(btm.m.auraplayer.playback.CloudQuality(StreamQuality.STANDARD,AudioDetails()))
                     song.isCatalog -> CatalogClient.qualities.map { btm.m.auraplayer.playback.CloudQuality(it,btm.m.auraplayer.playback.AudioDetails()) }
                     song.isQq -> app.qq.qualityDetails(song.qqMid())
                     else -> app.api.qualityDetails(song.id)
@@ -3007,7 +4046,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             finally { if (current?.key == song.key) qualityLoading = false }
         }
     }
-    internal data class QualityPrompt(val key:String, val level:StreamQuality, val reason:String)
+    internal data class QualityPrompt(val key:String, val level:StreamQuality, val reason:String, val require24Bit:Boolean=false)
     internal var qualityPrompt by mutableStateOf<QualityPrompt?>(null); private set
     private var manualSourceJob: Job? = null
     private var manualTarget: Pair<String, StreamQuality>? = null
@@ -3019,20 +4058,58 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val cross=app.getSharedPreferences("fusion.tools",0).getBoolean("match",true)
         return FusionScript.hasInput(app,if (cross) active else listOf(origin))
     }
-    private fun offerManualSource(song:Song, value:StreamQuality, reason:String) {
+    private fun offerManualSource(song:Song, value:StreamQuality, reason:String, require24Bit:Boolean=false) {
         manualTarget=null
         rescue?.cancel()
-        if (!hasQualityInput(song)) {
-            Toast.makeText(app, "$reason 当前没有可用音源，仅使用原平台返回的音频。", Toast.LENGTH_LONG).show()
+        if (PlaybackSelection.sourceTier(value)==null) {
+            Toast.makeText(app,"该音效仅支持原平台，当前音源没有对应档位",Toast.LENGTH_SHORT).show()
             return
         }
-        qualityPrompt=QualityPrompt(song.key,value,reason)
+        if (!hasQualityInput(song)) {
+            val msg = if (RoutePolicy.get(app).allowsPlatform) "$reason 当前没有可用音源，仅使用原平台返回的音频。"
+                else "仅音源模式下没有支持此曲的音源，已保留当前播放。"
+            Toast.makeText(app, msg, Toast.LENGTH_LONG).show()
+            return
+        }
+        qualityPrompt=QualityPrompt(song.key,value,reason,require24Bit)
         if (!settings.value.askSourceQuality) confirmSourcePrompt(false)
     }
     internal fun dismissSourcePrompt() { qualityPrompt = null }
     internal fun confirmSourcePrompt(rememberChoice:Boolean) {
         val request = qualityPrompt ?: return
         qualityPrompt = null
+        findManualSource(request,rememberChoice,null)
+    }
+
+    private fun switchingInput():Boolean {
+        if(pendingInput==null)return false
+        Toast.makeText(app,"正在确认刚切换的音质，请稍后再试",Toast.LENGTH_SHORT).show()
+        return true
+    }
+    internal fun rematchCurrent(key:String,wrongEdition:Boolean) {
+        if(switchingInput())return
+        val player=controller ?:return
+        val song=current?.takeIf { it.cloud && it.key==key && cloudEnabled } ?:return
+        val route=playingRoute?.takeIf { it.original.key==key && it.tag.startsWith("script:") } ?:return
+        if(player.currentMediaItem?.mediaId!=key || player.playerError!=null || player.playbackState!=Player.STATE_READY)return
+        if(wrongEdition) {
+            val source=route.tag.removePrefix("script:")
+            SourceHealth.live.rejectEdition(source,song,route.source)
+            viewModelScope.launch(Dispatchers.IO) {
+                btm.m.auraplayer.playback.ReplayCache.reject(app,android.net.Uri.parse(song.uri),source,route.source.key)
+            }
+        }
+        requestSlot(player,player.currentMediaItemIndex,QueueAction.CHANGE)
+        manualTarget=null
+        qualityPrompt=null
+        upgradeJob?.cancel()
+        upgradeChecked=true
+        val target=requestedInputQuality ?:fallbackPreference ?:defaultFor(song)
+        val level=playbackPreferences.effectiveQuality(target,NetworkTrafficPolicy.isMetered(app))
+        findManualSource(QualityPrompt(key,level,""),false,route)
+    }
+
+    private fun findManualSource(request:QualityPrompt, rememberChoice:Boolean, except:ReturnRoutes.Route?) {
         val song = current?.takeIf { it.key == request.key && cloudEnabled } ?: return
         val player = controller ?: return
         val index = player.currentMediaItemIndex
@@ -3046,55 +4123,71 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
         manualSourceJob?.cancel()
         val priorToken = player.currentMediaItem?.mediaMetadata?.extras?.getLong("transportId")
-        val active = playbackAttempt?.takeIf { it.token == priorToken }?.tag
+        val priorDigest=player.currentMediaItem?.mediaMetadata?.extras?.getString("routeDigest")
+        fun playingRank():Int? = if(except==null && player.playbackState==Player.STATE_READY &&
+            player.playerError==null && streamInfo?.isTrial!=true)
+            audioFormat?.let { SourceQuality.measured(AudioDetails().withFormat(it))?.ordinal } ?: streamInfo?.let(DefaultUpgrade::rank)
+            else null
+        val initialRank=playingRank()
+        AppJournal.activity("QUALITY_PLAN","sid=${MusicSourceLog.session} provider=${btm.m.auraplayer.playback.playbackProvider(song.key)} action=${if(except==null)"manual" else "rematch"} slot=$index base=$initialRank target=${if(request.require24Bit) "flac24bit" else level.level} policy=${RoutePolicy.get(app)} goal=${ListeningGoal.get(app)}")
+        // A preloader may update the following slot while resolving this one. Only a
+        // changed command, controller, cast session, current slot or transport cancels it.
+        val epoch=recoveryQueue.epoch
+        val receiver=activeCast
         manualSourceJob=viewModelScope.launch {
-            notifyUser("正在匹配音源，当前播放将继续")
+            notifyUser(if(except==null)"正在匹配音源，当前播放将继续" else "正在查找其他来源的同版录音")
             val result = try {
                 val previous = playbackAttempt?.takeIf { it.token == priorToken }?.sourceTrack
                     ?: returnRoutes.manualCandidate(priorToken,song)
-                DefaultUpgrade.manual(this@AuraViewModel, song, level, previous, active)
+                DefaultUpgrade.manual(this@AuraViewModel, song, level, previous,except,priorDigest,initialRank,request.require24Bit)
             }
                 catch (e:CancellationException) { throw e } catch (_:Exception) { null }
             ensureActive()
-            if (!cloudEnabled || player.currentMediaItemIndex!=index || player.currentMediaItem?.mediaId!=request.key) return@launch
+            if (controller!==player || !ownsPlayback() || !cloudEnabled || recoveryQueue.epoch!=epoch ||
+                activeCast!==receiver || player.currentMediaItemIndex!=index ||
+                player.currentMediaItem?.mediaId!=request.key) return@launch
             if (player.currentMediaItem?.mediaMetadata?.extras?.getLong("transportId") != priorToken) return@launch
             if (result == null || MixRank.source(result.track) !in settings.value.activePlatforms ||
                 (result.track.key != song.key && !FusionSearch.matching(this@AuraViewModel,song)) ||
                 FusionScript.sources(app).none { it.ready && it.tag == result.media.provider } ||
                 playbackPreferences.effectiveQuality(level, NetworkTrafficPolicy.isMetered(app)) != level) {
                 AppJournal.record(AppEvent.SOURCE_MISS, MixRank.source(song), level.ordinal)
-                notifyUser("未找到可用音质，未更换播放来源")
+                notifyUser(if(except!=null)"未找到其他可用的同版录音，已保留当前播放"
+                    else if(request.require24Bit) "没有找到符合 24 位要求的无损文件，已保留当前播放"
+                    else "未找到可确认的${qualityName(level,song.isQq)}，已保留当前播放")
                 return@launch
             }
-            val position = player.currentPosition.coerceAtLeast(0)
-            val resume = player.playWhenReady
+            val position = (receiver?.state?.value?.takeUnless { it.busy }?.position ?: player.currentPosition).coerceAtLeast(0)
+            val resume = receiver==null && player.playWhenReady
             val original = PlaybackService.activeInstance?.currentTransport(song.key, index)
                 ?.takeIf { player.playerError == null && player.playbackState == Player.STATE_READY &&
                     it.mediaMetadata.extras?.getLong("transportId") == priorToken }
             val previous = playbackAttempt
-            val base = if (original != null)
-                audioFormat?.let { SourceQuality.measured(AudioDetails().withFormat(it))?.ordinal } ?: streamInfo?.let(DefaultUpgrade::rank)
-                else null
-            if (DefaultUpgrade.keepPlaying(base, result.rank, level)) {
+            if (original==null) {
+                notifyUser("播放状态已变化，已取消音质切换")
+                return@launch
+            }
+            val base=playingRank()
+            if (!PlaybackSelection.accepts(level,result.rank,base,true,except!=null,ListeningGoal.get(app)==ListeningGoal.EXACT,
+                    if(NetworkTrafficPolicy.isMetered(app)) playbackPreferences.cellularQuality else null,
+                    request.require24Bit,result.bits)) {
                 notifyUser("没有更接近所选音质的版本，继续播放当前音频")
                 return@launch
             }
             rescue?.cancel(); clearRescue()
             val media = matchedMediaItem(song, result.media, level, result.code, result.track)
-            pendingInput = PendingInput(attemptSerial, level, original, position, previous, manualBase=base)
-            AppJournal.record(AppEvent.SOURCE_PREPARE, MixRank.source(song), AudioQuality.labels.keys.indexOf(result.code))
+            pendingInput = PendingInput(attemptSerial, level, original, position, previous, manualBase=base, rematch=except!=null,require24Bit=request.require24Bit)
+            AppJournal.record(AppEvent.SOURCE_PREPARE, MixRank.source(song), level.ordinal)
+            AppJournal.record(AppEvent.SOURCE_SWITCH, MixRank.source(result.track), result.rank)
             player.replaceMediaItem(index,media)
             player.seekTo(index,position); player.prepare(); player.playWhenReady=resume
         }
     }
-    private fun verifyCatalogUpgrade(song:Song, target:StreamQuality, base:Int?) {
+    private fun switchCatalogQuality(song:Song, target:StreamQuality, base:Int?) {
         val player=controller ?: return
         val slot=player.currentMediaItemIndex
         val token=player.currentMediaItem?.mediaMetadata?.extras?.getLong("transportId") ?: return
         manualSourceJob=viewModelScope.launch {
-            val estimate=try {
-                withTimeoutOrNull(3200L) { FusionScript.officialCatalogRank(app,song,target) }
-            } catch(e:CancellationException){ throw e } catch(_:Exception){ null }
             ensureActive()
             if (controller!==player || player.currentMediaItemIndex!=slot || current?.key!=song.key ||
                 !cloudEnabled || song.provider !in settings.value.activePlatforms || player.playerError!=null ||
@@ -3102,11 +4195,6 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 playbackPreferences.effectiveQuality(target,NetworkTrafficPolicy.isMetered(app))!=target) return@launch
             val original=PlaybackService.activeInstance?.currentTransport(song.key,slot)
                 ?.takeIf { it.mediaMetadata.extras?.getLong("transportId")==token } ?: return@launch
-            if (!ManualQuality.acceptOfficial(base,estimate,target)) {
-                if(hasQualityInput(song)) offerManualSource(song,target,"${btm.m.auraplayer.ui.sourceLabel(song.provider)}未能确认所选音质。")
-                else Toast.makeText(app,"无法确认升档，继续播放当前音频",Toast.LENGTH_LONG).show()
-                return@launch
-            }
             val position=player.currentPosition.coerceAtLeast(0L)
             val resume=player.playWhenReady
             val previous=playbackAttempt
@@ -3120,20 +4208,46 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             player.playWhenReady=resume
         }
     }
-    fun selectQuality(value: btm.m.auraplayer.playback.StreamQuality) {
+    fun selectQuality(value: btm.m.auraplayer.playback.StreamQuality, require24Bit:Boolean=false, sourceOption:Boolean=false) {
+        if(switchingInput())return
+        controller?.let { requestSlot(it,it.currentMediaItemIndex,QueueAction.CHANGE) }
         upgradeChecked = true
         upgradeJob?.cancel()
         manualSourceJob?.cancel()
         manualTarget=null
         qualityPrompt=null
         val candidate=current?.takeIf { it.cloud && cloudEnabled } ?: return
-        pendingInput = null
         AppJournal.record(AppEvent.QUALITY_REQUEST, MixRank.source(candidate), value.ordinal)
         if (playbackPreferences.effectiveQuality(value, NetworkTrafficPolicy.isMetered(app)) != value) {
             Toast.makeText(app, "当前流量设置限制了此音质，请连接 Wi-Fi 或调整流量设置", Toast.LENGTH_SHORT).show()
             return
         }
+        if (require24Bit) {
+            if (value!=StreamQuality.LOSSLESS || MusicQuality.FLAC24BIT !in declaredPlaybackCodes(candidate)) return
+            if (playbackPreferences.effectiveQuality(StreamQuality.HIRES,NetworkTrafficPolicy.isMetered(app))!=StreamQuality.HIRES) {
+                Toast.makeText(app,"当前移动网络上限不允许请求 24 位音频",Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (decodedQuality==StreamQuality.LOSSLESS && (measuredInput?.bits ?: 0)>=24) return
+            AppJournal.activity("QUALITY_REQUEST_DETAIL","tier=flac24bit")
+            offerManualSource(candidate,value,"仅在核实无损文件位深至少为 24 位时才切换。",true)
+            return
+        }
+        if (!RoutePolicy.get(app).allowsPlatform) {
+            offerManualSource(candidate,value,"仅音源模式下，只在已启用的音源中查找所选音质。")
+            return
+        }
         val member = hasPlaybackMembership(candidate)
+        val platformOffers = when {
+            candidate.provider==QS -> value==StreamQuality.STANDARD
+            candidate.isCatalog -> value in CatalogClient.qualities
+            else -> qualityDetails.isEmpty() || qualityDetails.any { it.quality==value }
+        }
+        if (sourceOption || (!platformOffers && declaredPlaybackCodes(candidate).any { PlaybackSelection.level(it)==value })) {
+            AppJournal.activity("QUALITY_REQUEST_DETAIL", "tier=" + value.level + " sourceOption=true")
+            offerManualSource(candidate,value,"将按启用的音源声明尝试这一档，实际音质以文件为准。")
+            return
+        }
         // The catalog can deliver a sub-standard AAC even for a 320k request.
         // Leave the transport and preference intact until a replacement is checked.
         val measuredRank = audioFormat?.let { SourceQuality.measured(AudioDetails().withFormat(it))?.ordinal }
@@ -3141,13 +4255,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         if (ManualQuality.needsVerification(candidate.provider) && controller?.currentMediaItem?.mediaId==candidate.key &&
             controller?.playbackState==Player.STATE_READY && controller?.playerError==null) {
             if (ManualQuality.alreadyPlaying(candidate.provider,value,measuredRank,streamInfo?.isTrial==true)) {
-                if(value in CatalogClient.qualities) CatalogClient.setQuality(app,candidate.provider,value)
+                if(value in CatalogClient.preferencesFor(app,candidate.provider)) CatalogClient.setQuality(app,candidate.provider,value)
                 return
             }
             if (ManualQuality.verifyFirst(candidate.provider,value,measuredRank)) {
                 if (!hasQualityInput(candidate) || member || RoutePolicy.get(app)==RoutePolicy.PLATFORM)
-                    verifyCatalogUpgrade(candidate,value,measuredRank)
-                else offerManualSource(candidate,value,"${btm.m.auraplayer.ui.sourceLabel(candidate.provider)}无法保证返回所选音质，将先核验候选音频。")
+                    switchCatalogQuality(candidate,value,measuredRank)
+                else offerManualSource(candidate,value,"${btm.m.auraplayer.ui.sourceLabel(candidate.provider)}无法保证返回所选音质，切换后按播放器实际音质显示。")
                 return
             }
         }
@@ -3160,7 +4274,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             controller?.currentMediaItem?.takeIf { it.mediaId==candidate.key }
                 ?.mediaMetadata?.extras?.containsKey("restartUri") == true ->
                 "当前正在使用其他来源的同版录音。"
-            else -> ManualQuality.warning(candidate, value, member, false, conceptAccount.profile != null)
+            else -> ManualQuality.warning(candidate, value, member, false, conceptAccount.profile != null, regularKugouAccount.profile != null)
         }
         if (reason!=null) {
             offerManualSource(candidate,value,reason)
@@ -3234,7 +4348,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun applyDefaultQualityToQueue(targetIsQq: Boolean, value: btm.m.auraplayer.playback.StreamQuality) {
         val player = controller ?: return
-        val active = player.currentMediaItem?.let(::songFor) ?: return
+        val item = player.currentMediaItem ?: return
+        // Do not convert an active script or an explicit one-song selection into
+        // a platform-only URI. Pending script jobs restart via qualityListener.
+        if (findingAudio || item.mediaMetadata.extras?.containsKey("transportId") == true || activeCast != null) return
+        val active = songFor(item)
         if (active.cloud && !active.isCatalog && active.isQq == targetIsQq && (active.isQq || active.netease)) {
             reloadCurrentQuality(player, active, value, manual = false)
         }
@@ -3261,20 +4379,99 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         activeCast?.let { it.toggle(); return }
         val player = controller ?: return
         when {
+            findingAudio || replacingShortAudio || recoveringAudio -> pausePlayback()
+            playbackIssue?.fault == PlaybackFault.LENGTH -> restartCurrent(player)
+            checkedDurationToken != null && player.currentMediaItem?.mediaMetadata?.extras?.getLong("sourceAttempt") == checkedDurationToken -> restartCurrent(player)
+            player.playbackState == Player.STATE_IDLE && player.playerError == null -> resumeSlot(player)
             player.playerError != null -> restartCurrent(player)
+            player.playbackState == Player.STATE_ENDED -> moveSlot(player, player.replayIndex(), true, refresh = true)
             player.playWhenReady -> player.pause()
             else -> player.play()
         }
     }
     fun pausePlayback() {
         AppJournal.activity("PLAYBACK_PAUSE")
+        recoveryQueue.cancel()
+        rescue?.cancel()
+        durationRecovery?.cancel()
+        firstRoute?.cancel()
         activeCast?.let { if (!it.state.value.paused) it.toggle(); return }
         controller?.let { if (it.playWhenReady || it.isPlaying) it.pause() }
     }
+    private fun resumeSlot(player: Player) {
+        val item = player.currentMediaItem ?: return
+        val song = songFor(item)
+        val policy = RoutePolicy.get(app)
+        val count = preferredInputCount(song, policy)
+        if (item.mediaMetadata.extras?.containsKey("transportId") != true &&
+            policy.tryInput(count > 0, readyInput(song, policy) != null, guestPlayback(song))) {
+            startInput(player, item, song, player.currentMediaItemIndex, policy, count)
+        } else {
+            player.prepare()
+            player.play()
+        }
+    }
+    private fun moveSlot(player: Player, index: Int, play: Boolean, at: Long = 0L, refresh: Boolean = false) {
+        if (index !in 0 until player.mediaItemCount) return
+        firstRoute?.cancel()
+        val item = player.getMediaItemAt(index)
+        val song = songFor(item)
+        val temporary = item.mediaMetadata.extras?.containsKey("restartUri") == true
+        if (!refresh && temporary && play && activeCast==null && index==player.nextMediaItemIndex &&
+            index!=player.currentMediaItemIndex && player.playerError==null &&
+            player.playbackState!=Player.STATE_IDLE && InputTransport.canAdopt(app,item)) {
+            player.seekTo(index, at)
+            player.play()
+            AppJournal.record(AppEvent.WARM_REUSED,MixRank.source(song))
+            return
+        }
+        // A seek alone can inherit a delayed file-open failure from the previous buffering period.
+        // Stop that read before preparing an explicitly selected occurrence.
+        if (activeCast == null && (temporary || canRouteFirst(song) || player.playbackState == Player.STATE_IDLE ||
+                player.playbackState==Player.STATE_BUFFERING || player.playerError!=null)) {
+            player.pause()
+            player.stop()
+            if (temporary || refresh) player.replaceMediaItem(index,mediaItem(song,sourceIdOf(item)))
+            player.seekTo(index, at)
+            if (play) resumeSlot(player)
+        } else {
+            player.seekTo(index, at)
+            if (play) player.play()
+        }
+    }
+    // Widgets and external media controllers must use the same paused/loading semantics
+    // and current source order as a tap inside the player.
+    internal fun serviceSelect(index: Int, play: Boolean, positionMs: Long = 0L, action:QueueAction=QueueAction.PICK): Boolean {
+        val player = controller ?: return false
+        if (!ownsPlayback() || activeCast != null || index !in 0 until player.mediaItemCount) return false
+        requestSlot(player,index,action)
+        moveSlot(player, index, play || findingAudio, positionMs.coerceAtLeast(0L))
+        return true
+    }
+
+    internal fun serviceToggle(forcePlay: Boolean): Boolean {
+        val player = controller ?: return false
+        if (!ownsPlayback() || activeCast != null || player.currentMediaItem == null) return false
+        if (!forcePlay || (!findingAudio && !player.playWhenReady) || player.playbackState == Player.STATE_ENDED)
+            togglePlayback()
+        return true
+    }
+
+    internal fun cancelPendingServicePlay(): Boolean {
+        if (!ownsPlayback() || !findingAudio || activeCast != null) return false
+        pausePlayback()
+        return true
+    }
+
     fun next() {
         AppJournal.activity("PLAYBACK_NEXT")
         AppJournal.record(AppEvent.QUEUE_NEXT)
-        controller?.seekToNextMediaItem()
+        controller?.let { player ->
+            val index=player.nextMediaItemIndex
+            val resume=player.playWhenReady || findingAudio || recoveringAudio || player.playerError!=null
+            requestSlot(player,index,QueueAction.NEXT)
+            moveSlot(player,index,resume)
+        }
     }
     fun previous() {
         AppJournal.activity("PLAYBACK_PREVIOUS")
@@ -3282,7 +4479,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val player = controller ?: return
         val native = activeCast == null && app.effects.state.value.nativePreviousBehavior
         btm.m.auraplayer.audio.previousCommand(native, player.hasPreviousMediaItem(),
-            { player.seekToPreviousMediaItem() },
+            {
+                val index=player.previousMediaItemIndex
+                val resume=player.playWhenReady || findingAudio || recoveringAudio || player.playerError!=null
+                requestSlot(player,index,QueueAction.PREVIOUS)
+                moveSlot(player,index,resume)
+            },
             { if (native) player.seekToPrevious() else if (player.currentMediaItem != null) player.seekTo(0L) })
     }
     fun enqueueNext(song: Song) {
@@ -3301,7 +4503,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         if (tracks.isEmpty()) return false
         val player = controller ?: run { error = tr("player_connecting", "播放服务正在连接，请稍后重试"); return false }
         knownSongs.putAll(tracks.associateBy { it.key })
-        player.addMediaItems(tracks.map(::mediaItem))
+        player.addMediaItems(queueItems(tracks))
         if (player.playbackState == Player.STATE_IDLE) player.prepare()
         return true
     }
@@ -3310,9 +4512,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         downloadsRefresh = viewModelScope.launch {
             // A completed batch can trigger many preference callbacks in one frame.
             delay(80)
-            downloadedSongs = withContext(Dispatchers.IO) {
-                btm.m.auraplayer.download.MusicDownloads.downloadedSongs(app)
+            val (rows, details) = withContext(Dispatchers.IO) {
+                val history = btm.m.auraplayer.download.MusicDownloads.history(app)
+                history.map { it.song } to history.associate { it.song.uri to it.detail }
             }
+            downloadedSongs = rows
+            savedAudioDetails = details
         }
     }
     internal fun selectCustomPlaybackSpeed() {
@@ -3671,7 +4876,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         // 自己刚发布的评论才能在列表中被识别为本人（可删除、可点赞）。
         val neteaseCookie = if (song.netease && account != null) app.cookie else ""
         val qqCookie = if (song.isQq) app.qqCookie else ""
-        val kugouUserId = if (song.provider == KG) commentUserId(song) else ""
+        val kugouProvider = if (song.provider == KG || song.provider == KG_APP) song.provider else null
+        val kugouUserId = if (kugouProvider != null) commentUserId(song) else ""
         val pageData = withContext(Dispatchers.IO) {
             CommentsClient.load(
                 song = song,
@@ -3679,7 +4885,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 page = page,
                 cursor = cursor,
                 qishuiSession = session,
-                concept = if (song.provider == KG) app.concept else null,
+                concept = if (kugouProvider != null) app.concept else null,
                 qishuiDevice = device,
                 neteaseCookie = neteaseCookie,
                 qqCookie = qqCookie,
@@ -3712,10 +4918,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             device = dev to iid
         }
         val neteaseCookie = if (song.netease && account != null) app.cookie else ""
-        val kugouSession = if (song.provider == KG && conceptAccount.saved) {
-            runCatching { withContext(Dispatchers.IO) { catalogVault(app, KG).read() } }.getOrDefault("")
+        val kugouProvider = if (song.provider == KG || song.provider == KG_APP) song.provider else null
+        val kugouSession = if (kugouProvider != null && catalogAccount(kugouProvider).saved) {
+            runCatching { withContext(Dispatchers.IO) { catalogVault(app, kugouProvider).read() } }.getOrDefault("")
         } else ""
-        val kugouUserId = if (song.provider == KG) commentUserId(song) else ""
+        val kugouUserId = if (kugouProvider != null) commentUserId(song) else ""
         val data = withContext(Dispatchers.IO) {
             CommentsClient.loadReplies(
                 song = song,
@@ -3724,7 +4931,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 cursor = cursor,
                 page = page,
                 qishuiSession = session,
-                concept = if (song.provider == KG) app.concept else null,
+                concept = if (kugouProvider != null) app.concept else null,
                 conceptSession = kugouSession,
                 qishuiDevice = device,
                 neteaseCookie = neteaseCookie,
@@ -3791,6 +4998,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         "netease" -> account != null && app.cookie.isNotBlank()
         PROVIDER_QQ -> QqSession(app.qqCookie).hasCredentials || (qqAccount != null && app.qqCookie.isNotBlank())
         KG -> conceptAccount.saved
+        KG_APP -> regularKugouAccount.saved
         else -> false
     }
 
@@ -3800,6 +5008,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         "netease" -> account?.userId?.toString().orEmpty()
         PROVIDER_QQ -> qqAccount?.userId?.toString().orEmpty()
         KG -> conceptAccount.profile?.id.orEmpty()
+        KG_APP -> regularKugouAccount.profile?.id.orEmpty()
         else -> ""
     }
 
@@ -3809,6 +5018,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         "netease" -> account?.nickname.orEmpty()
         PROVIDER_QQ -> qqAccount?.nickname.orEmpty()
         KG -> conceptAccount.profile?.name.orEmpty()
+        KG_APP -> regularKugouAccount.profile?.name.orEmpty()
         else -> ""
     }
 
@@ -3817,6 +5027,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         "netease" -> account?.avatar.orEmpty()
         PROVIDER_QQ -> qqAccount?.avatar.orEmpty()
         KG -> conceptAccount.profile?.avatar.orEmpty()
+        KG_APP -> regularKugouAccount.profile?.avatar.orEmpty()
         else -> ""
     }
 
@@ -3824,7 +5035,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     fun commentLoginRoute(song: Song): String = when (CommentsClient.writeProvider(song)) {
         "netease" -> "login"
         PROVIDER_QQ -> "qq_login"
-        KG -> "catalog_login:$KG"
+        KG, KG_APP -> "catalog_login:${CommentsClient.writeProvider(song).orEmpty()}"
         else -> "catalog_login:$QS"
     }
 
@@ -3847,8 +5058,9 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         replyContent: String,
         rootSpecialId: String,
     ): String {
-        if (!conceptAccount.saved) throw CommentException("KUGOU_LOGIN_REQUIRED")
-        val session = runCatching { withContext(Dispatchers.IO) { catalogVault(app, KG).read() } }.getOrDefault("")
+        val provider = if (song.provider == KG_APP) KG_APP else KG
+        if (!catalogAccount(provider).saved) throw CommentException("KUGOU_LOGIN_REQUIRED")
+        val session = runCatching { withContext(Dispatchers.IO) { catalogVault(app, provider).read() } }.getOrDefault("")
         if (session.isBlank()) throw CommentException("KUGOU_LOGIN_REQUIRED")
         val mixId = song.id.toString()
         val params = linkedMapOf(
@@ -3918,7 +5130,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     throw commentAuthFailure(provider, e)
                 }
             }
-            KG -> sendKugouComment(song, clean, replyToCommentId, replyToReplyId, replyToUserName, replyToContent, rootSpecialId)
+            KG, KG_APP -> sendKugouComment(song, clean, replyToCommentId, replyToReplyId, replyToUserName, replyToContent, rootSpecialId)
             else -> throw CommentException("UNSUPPORTED")
         }
         clearCommentsCache()
@@ -3977,9 +5189,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     throw commentAuthFailure(provider, e)
                 }
             }
-            KG -> {
-                if (!conceptAccount.saved) throw CommentException("KUGOU_LOGIN_REQUIRED")
-                val session = runCatching { withContext(Dispatchers.IO) { catalogVault(app, KG).read() } }.getOrDefault("")
+            KG, KG_APP -> {
+                val kugouProvider = if (song.provider == KG_APP) KG_APP else KG
+                if (!catalogAccount(kugouProvider).saved) throw CommentException("KUGOU_LOGIN_REQUIRED")
+                val session = runCatching { withContext(Dispatchers.IO) { catalogVault(app, kugouProvider).read() } }.getOrDefault("")
                 if (session.isBlank()) throw CommentException("KUGOU_LOGIN_REQUIRED")
                 val params = linkedMapOf(
                     "cid" to replyId.ifBlank { commentId },
@@ -4011,6 +5224,59 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val data = app.api.songCredits(songId, findCloudSongForCredits(songId))
         songCreditsCache[songId] = data
         return data
+    }
+    /**
+     * Fill missing album/artist details from the song's own catalogue when the action sheet
+     * opens. Only exact recording matches are accepted; failures leave the original song intact.
+     */
+    suspend fun resolveSongMetadata(song: Song): Song {
+        if (!song.cloud) return song
+        val albumMissing = song.album.trim().lowercase() in setOf("", "-", "null", "<unknown>", "unknown", "未知专辑")
+        val artistMissing = song.artist.trim().lowercase() in setOf("", "-", "null", "<unknown>", "unknown", "未知歌手", "未知艺术家")
+        if (!albumMissing && !artistMissing) return song
+        val query = (song.title.trim() + " " + song.artist.trim()).trim().ifBlank { song.title.trim() }
+        if (query.isBlank()) return song
+        return runCatching {
+            val candidate = withTimeoutOrNull(4_000L) {
+                withContext(Dispatchers.IO) {
+                    suspend fun lookup(text: String): List<Song> {
+                        val q = text.trim().take(200)
+                        if (q.isBlank()) return emptyList()
+                        return runCatching {
+                            when {
+                                song.netease -> app.api.search(q, 0)
+                                song.isQq -> app.qq.search(q, 0).items
+                                song.provider in catalogSources -> CatalogClient.query(app, song.provider, q, 0).items
+                                else -> emptyList()
+                            }
+                        }.getOrDefault(emptyList())
+                    }
+                    val queries = listOf(query, song.title.trim()).filter { it.isNotBlank() }.distinct()
+                    val rows = ArrayList<Song>()
+                    for (text in queries) rows += lookup(text)
+                    rows.firstOrNull { it.key == song.key || it.uri == song.uri }
+                        ?: rows.firstOrNull { it.provider == song.provider && Recording.same(song, it) }
+                        ?: rows.firstOrNull { row ->
+                            // Some catalogue entries lose both album and artist before the menu
+                            // opens. Match only the same provider, canonical title, version markers
+                            // and near-identical duration so remixes/live versions are not mixed up.
+                            row.provider == song.provider &&
+                                Recording.canonical(row.title) == Recording.canonical(song.title) &&
+                                (song.duration <= 0L || row.duration <= 0L || kotlin.math.abs(song.duration - row.duration) <= 2500L) &&
+                                listOf("live", "remix", "翻唱", "现场", "伴奏", "instrumental", "加速", "降调", "纯音乐", "cover", "acoustic", "demo", "演唱会")
+                                    .all { (song.title + song.album).contains(it, true) == (row.title + row.album).contains(it, true) }
+                        }
+                }
+            }
+            if (candidate == null) song else song.copy(
+                album = if (albumMissing) candidate.album else song.album,
+                albumId = if (albumMissing && song.albumId <= 0L) candidate.albumId else song.albumId,
+                albumRemoteId = if (albumMissing && song.albumRemoteId.isBlank()) candidate.albumRemoteId else song.albumRemoteId,
+                artist = if (artistMissing) candidate.artist else song.artist,
+                artists = if (artistMissing && song.artists.isEmpty()) candidate.artists else song.artists,
+                artwork = if (song.artwork.isBlank()) candidate.artwork else song.artwork,
+            )
+        }.getOrDefault(song)
     }
     suspend fun resolveSongArtists(song: Song): List<SongArtist> = coroutineScope {
         if (song.isQq || song.isCatalog) return@coroutineScope song.creditedArtists()
@@ -4094,6 +5360,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         collection = value; cloudCollection = content; activeCollectionId = id
     }
     fun openCollection(value: MusicCollection) { pushCollection(value, null) }
+    internal fun openRecommendations(value: MusicCollection, source: RecommendationSource) {
+        pushCollection(value, null)
+        collectionDestinations[activeCollectionId]?.recommendationSource = source
+    }
     internal fun openPlatformSongs(provider: String, title: String, tracks: List<Song>, cardArtwork: String = "") {
         if (!cloudEnabled || provider !in catalogSources || tracks.isEmpty()) return
         val songs = tracks.distinctBy { it.key }
@@ -4122,8 +5392,24 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val day = AccountWire.today()
         val saved = radios[id]
         if (saved != null && saved.first == day && saved.second.platformPage == request) return saved.second
-        return feedContent(request, when (id) { KG -> "私人 FM"; KW -> "猜你喜欢"; else -> "猜你想听" }, emptyList()).also {
+        return feedContent(request, when (id) { KG, KG_APP -> "私人 FM"; KW -> "猜你喜欢"; QS -> "今日推荐"; else -> "猜你想听" }, emptyList()).also {
             radios[id] = day to it
+        }
+    }
+
+    // Home, details and the playing queue share one cursor, including a request already in flight.
+    internal suspend fun primeSodaToday(content: CloudPlaylistContent, target: Int = 30) {
+        val request = content.platformPage as? PlatformPage.Feed ?: return
+        if (request.provider != QS || request.mode.isNotEmpty()) return
+        withTimeoutOrNull(22_000L) {
+            repeat(6) {
+                if (!validFeed(request) || !content.hasMore || content.songs.size >= target) return@withTimeoutOrNull
+                val before = content.offset
+                if (!content.loading) loadCloudSongs(content)
+                content.job?.join()
+                if (content.failed || content.offset <= before || !validFeed(request)) return@withTimeoutOrNull
+                if (before == 0) catalogAccount(QS).rememberModeCover("", content.songs)
+            }
         }
     }
 
@@ -4211,8 +5497,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         if (mvSession?.routeKey == routeKey) mvSession = null
     }
 
-    internal fun startSodaMode(title: String, songs: List<Song>, index: Int = 0): Boolean {
-        val selected = songs.getOrNull(index) ?: return false
+    internal fun startSodaMode(title: String, songs: List<Song>, index: Int = -1): Boolean {
+        val selected = songs.getOrNull(index.coerceAtLeast(0)) ?: return false
         if (controller == null || selected.provider != QS || !cloudEnabled || QS !in settings.value.activePlatforms) return false
         playInOrder(songs, index)
         sodaModeTitle = title
@@ -4238,9 +5524,9 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         } else Toast.makeText(app, "已是第一首", Toast.LENGTH_SHORT).show()
     }
 
-    internal fun playFeed(content: CloudPlaylistContent, index: Int = 0): Boolean {
+    internal fun playFeed(content: CloudPlaylistContent, index: Int = -1): Boolean {
         val feed = content.platformPage as? PlatformPage.Feed ?: return false
-        if (!validFeed(feed) || index !in content.songs.indices) return false
+        if (!validFeed(feed) || index.coerceAtLeast(0) !in content.songs.indices) return false
         if (feed.provider == QS) {
             if (!startSodaMode(content.playlist.name, content.songs, index)) return false
         } else playInOrder(content.songs, index)
@@ -4252,10 +5538,23 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
 
     internal fun playDiscovery(id:String,row:CatalogShelf) {
         if(!cloudEnabled || id !in listOf(KW,BD)) return
-        val content=CloudPlaylistContent(CloudPlaylist(0L,row.title,row.count ?: 0,row.cover,provider=id),"platform")
-        content.platformPage=PlatformPage.Discover(id,row,true)
+        playPlatformPage(PlatformPage.Discover(id,row,true), row.title, row.cover, row.count ?: 0)
+    }
+
+    internal fun playPlatformShelf(row: ConceptCollection, provider: String) {
+        if (!cloudEnabled || provider !in listOf(KG,KG_APP)) return
+        playPlatformPage(PlatformPage.Shelf(row,provider), row.title, row.cover, 0)
+    }
+
+    private fun playPlatformPage(page:PlatformPage, title:String, cover:String, count:Int) {
+        if (page.provider !in settings.value.activePlatforms) return
+        val content=CloudPlaylistContent(CloudPlaylist(0L,title,count,cover,provider=page.provider),"platform")
+        content.platformPage=page
         qqHomePlayJob?.cancel()
-        loadCloudSongs(content,onLoaded={ tracks -> playCollection(tracks,0,content) })
+        loadCloudSongs(content,onLoaded={ tracks ->
+            if (cloudEnabled && page.provider in settings.value.activePlatforms)
+                playCollection(tracks,content=content)
+        })
         qqHomePlayJob=content.job
     }
 
@@ -4264,10 +5563,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         openPlatformPage(PlatformPage.Discover(id,row,chart),row.title,row.cover,row.count ?: 0)
     }
 
-    internal fun openPlatformShelf(row: ConceptCollection) {
+    internal fun openPlatformShelf(row: ConceptCollection, provider: String = KG) {
         if (!cloudEnabled) return
         AppJournal.record(AppEvent.OPEN_SHELF, KG, row.shelf.ordinal)
-        openPlatformPage(PlatformPage.Shelf(row), row.title, row.cover, 0)
+        openPlatformPage(PlatformPage.Shelf(row,provider), row.title, row.cover, 0)
     }
 
     internal fun openPlatformPlaylist(provider: String, owner: String, row: AccountList, cover: String) {
@@ -4337,7 +5636,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         is PlatformPage.Shelf -> with(request.row) {
-            conceptSongs(checkNotNull(app.concept.discovery(shelf, offset, id)), offset)
+            val page=conceptSongs(checkNotNull(app.concept.discovery(shelf, offset, id)), offset, collection=true)
+            page.copy(items=page.items.map { it.forKugou(request.provider) })
         }
         is PlatformPage.Library -> {
             val account = catalogAccount(request.provider)
@@ -4414,7 +5714,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (cached != null) {
                     cached.trackScope = TrackScope.ALL
-            playCollection(visiblePlaylist(cached), 0, cached)
+            playCollection(visiblePlaylist(cached), content=cached)
                     return
                 }
                 val content = CloudPlaylistContent(playlist)
@@ -4432,7 +5732,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         content.hasMore = page.hasMore
                         content.recordPageTotal(page.total)
                         knownSongs.putAll(page.items.associateBy { it.key })
-                        if (visiblePlaylist(content).isNotEmpty()) playCollection(visiblePlaylist(content), 0, content)
+                        if (visiblePlaylist(content).isNotEmpty()) playCollection(visiblePlaylist(content), content=content)
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { if (generation == cloudGeneration) cloudFailure(e) }
                 }
@@ -4444,7 +5744,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     try {
                         val catalog = app.api.albumPage(item.actionId)
                         ensureActive()
-                        if (generation == cloudGeneration && catalog.page.items.isNotEmpty()) play(catalog.page.items, 0)
+                        if (generation == cloudGeneration && catalog.page.items.isNotEmpty()) play(catalog.page.items)
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { if (generation == cloudGeneration) cloudFailure(e) }
                 }
@@ -4513,7 +5813,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (cached != null) {
                     cached.trackScope = TrackScope.ALL
-            playCollection(visiblePlaylist(cached), 0, cached)
+            playCollection(visiblePlaylist(cached), content=cached)
                     return
                 }
                 val content = CloudPlaylistContent(playlist, source = "style_chart")
@@ -4531,7 +5831,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         content.hasMore = page.hasMore
                         content.recordPageTotal(page.total)
                         knownSongs.putAll(page.items.associateBy { it.key })
-                        if (visiblePlaylist(content).isNotEmpty()) playCollection(visiblePlaylist(content), 0, content)
+                        if (visiblePlaylist(content).isNotEmpty()) playCollection(visiblePlaylist(content), content=content)
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { if (generation == cloudGeneration) cloudFailure(e) }
                 }
@@ -4550,7 +5850,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private fun playQqHomeCollection(content: CloudPlaylistContent) {
         if (!cloudEnabled) return
         qqHomePlayJob?.cancel()
-        loadCloudSongs(content, onLoaded = { tracks -> playCollection(tracks, 0, content) })
+        loadCloudSongs(content, onLoaded = { tracks -> playCollection(tracks, content=content) })
         qqHomePlayJob = content.job
     }
 
@@ -4599,7 +5899,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val offset = content.offset
         val (resolved, result) = withContext(Dispatchers.IO) {
             request.page(offset, existing, snapshot,
-                albumTracks = { id -> withContext(Dispatchers.Main.immediate) { account.sodaAlbumTracks(id) } },
+                albumTracks = { id ->
+                    if (provider == KG || provider == KG_APP) {
+                        try { CatalogClient.kugouAlbumTracks(id).map { it.forKugou(provider) } } catch (_: Exception) { emptyList() }
+                    } else withContext(Dispatchers.Main.immediate) { account.sodaAlbumTracks(id) }
+                },
                 query = { text, cursor -> CatalogClient.query(app, provider, text, cursor) })
         }
         currentCoroutineContext().ensureActive()
@@ -4638,7 +5942,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 val page = catalog?.page ?: when (content.source) {
                     "platform" -> requestPlatformPage(checkNotNull(content.platformPage), content.offset, content)
                     "rank" -> app.api.listeningRank(content.playlist.id, rankType).let { CloudPage(it, it.size, false, it.size) }
-                    "recent" -> app.api.recentSongs(limit = 100).let { CloudPage(it, it.size, false, it.size) }
+                    "recent" -> app.api.recentSongs(limit = 100).let { rows ->
+                        check(account?.userId == content.playlist.id)
+                        val visible = recentRows("netease", emptyList(), rows)
+                        CloudPage(visible, rows.size, false, visible.size)
+                    }
                     NETEASE_CLOUD_DRIVE_SOURCE -> app.api.cloudDriveSongs(content.offset)
                     "radio" -> app.api.radioPrograms(content.playlist.id, content.offset)
                     "style_chart" -> app.api.styleChartSongs(content.playlist.id, content.offset, refresh = refresh)
@@ -4722,12 +6030,14 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         queueFillRetryAtMs = android.os.SystemClock.elapsedRealtime() + 15_000L * queueFillFailures
                         AppJournal.activity("AUTO_FILL_FAILED", "queue | ${e.javaClass.simpleName}: ${e.message.orEmpty().take(100)}")
                     }
+                    AppJournal.activity("PAGE_FAILED_DETAIL", "${content.playlist.provider} | source=${content.source} | offset=${content.offset} | ${e.javaClass.simpleName}: ${diagnosticDetail(e.message)}")
                     if (content.source == "platform" || content.source == PLATFORM_CATALOG) AppJournal.record(AppEvent.PAGE_FAILED, content.playlist.provider, content.offset)
                     else if (isQq) error = tr("qq_request_failed", "QQ音乐请求失败，请检查网络或服务地址") else cloudFailure(e)
                 }
             } catch (e: LinkageError) {
                 if (content.source != "platform") throw e
                 content.failed = true
+                AppJournal.activity("PAGE_FAILED_DETAIL", "${content.playlist.provider} | source=${content.source} | linkage=${e.javaClass.simpleName}: ${e.message.orEmpty().take(100)}")
                 AppJournal.record(AppEvent.PAGE_FAILED, content.playlist.provider, -1)
             } finally { content.loading = false }
             if (!content.failed && content.songs.isNotEmpty()) onLoaded?.invoke(content.songs)
@@ -4747,19 +6057,28 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun playCollection(
         tracks: List<Song>,
-        index: Int = 0,
+        index: Int = -1,
         content: CloudPlaylistContent? = cloudCollection,
         shuffle: Boolean = false,
     ) {
+        if (content == null) {
+            val destination = collectionDestinations[activeCollectionId]
+            val source = destination?.recommendationSource
+            if (source != null && tracks == destination.collection.songs) return playRecommendations(tracks, index, source, shuffle)
+        }
         val sourceId = content?.playlist?.id?.takeIf { content.source in setOf("playlist", "album") } ?: 0L
         if (content?.platformPage is PlatformPage.Feed) {
             if (!validFeed(content.platformPage as PlatformPage.Feed)) return
-            if (!shuffle && tracks == content.songs) {
-                playFeed(content, index)
-                return
-            }
-            // A user-defined sort or shuffle is a snapshot. Do not append rows in another order.
-            play(tracks, index, shuffle = shuffle)
+            if (tracks == content.songs) {
+                if (!shuffle) playFeed(content, index)
+                else if (tracks.isNotEmpty()) {
+                    play(tracks, index, shuffle = true)
+                    controller?.let {
+                        cloudQueue = content
+                        maybeAutoFillQueue(it)
+                    }
+                }
+            } else play(tracks, index, shuffle = shuffle)
             return
         }
         play(tracks, index, shuffle = shuffle, sourceId = sourceId)
@@ -4775,52 +6094,60 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
     /** Cloud search uses its own provider preference, independent of the Cloud tab's display. */
     private suspend fun cloudSearch(query: String, category: SearchCategory, offset: Int, source: String): CloudPage<MusicSearchHit> {
-        if (!cloudEnabled) return CloudPage(emptyList(), 0, false)
-        if (category == SearchCategory.PLAYLIST) return searchLists(query, source, offset)
-        if (category == SearchCategory.MV) {
-            if (query.isBlank()) return CloudPage(emptyList(), offset, false)
-            if (source in catalogSources) return CatalogClient.searchMv(this, source, query, offset)
-            if (source != MIX) {
-                if (offset > 0) return CloudPage(emptyList(), offset, false)
-                return try {
-                    if (source == PROVIDER_QQ) qqApiSnapshot().searchCategory(query, category, 0, false)
-                    else app.api.searchCategory(query, category, 0, false)
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { throw java.io.IOException("SEARCH_UNAVAILABLE") }
+        if (!cloudEnabled || query.isBlank() || source in settings.value.disabledPlatforms) return CloudPage(emptyList(), offset, false)
+        val token = queries.value
+        suspend fun fetch(id: String, kind: SearchCategory, start: Int, aggregate: Boolean): CloudPage<MusicSearchHit> {
+            val page = advanceSearchPage(start) { cursor ->
+                currentCoroutineContext().ensureActive()
+                when {
+                    kind == SearchCategory.PLAYLIST -> searchLists(query, id, cursor)
+                    id in catalogSources && kind == SearchCategory.MV -> CatalogClient.searchMv(this, id, query, cursor)
+                    id in catalogSources && aggregate -> withContext(Dispatchers.IO) {
+                        val raw = CatalogClient.query(app, id, query.trim().take(512), cursor)
+                        CloudPage(raw.items.map { MusicSearchHit(it.id, SearchCategory.SONG, it.title, it.artist, song = it) },
+                            raw.nextOffset, raw.hasMore, raw.total)
+                    }
+                    id in catalogSources -> CatalogClient.search(this, id, query, cursor)
+                    id == PROVIDER_QQ -> qqApiSnapshot().searchCategory(query, kind, cursor, settings.value.search.searchLyrics)
+                    else -> app.api.searchCategory(query, kind, cursor, settings.value.search.searchLyrics)
+                }
             }
-            if (offset > 0) return CloudPage(emptyList(), offset, false)
-            if (source in settings.value.disabledPlatforms) return CloudPage(emptyList(), offset, false)
-            val providers = settings.value.activePlatforms
-            val pages = kotlinx.coroutines.supervisorScope {
-                providers.map { id -> async {
-                    try { withTimeoutOrNull(9000) {
-                        cloudSearch(query, SearchCategory.MV, 0, id).items
-                    } } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-                } }.map { it.await() }
-            }
-            if (pages.all { it == null }) throw java.io.IOException("SEARCH_UNAVAILABLE")
-            return btm.m.auraplayer.data.mergedMvHits(providers, pages.map { it.orEmpty() }, query)
+            AppJournal.activity("SEARCH_PAGE", "provider=$id category=$kind offset=$start next=${page.nextOffset} count=${page.items.size} more=${page.hasMore}")
+            return page
         }
-        if (source==MIX || source in catalogSources && category in listOf(SearchCategory.ARTIST,SearchCategory.ALBUM)) {
-            if(offset>0) return CloudPage(emptyList(),offset,false)
-            if (source in settings.value.disabledPlatforms) return CloudPage(emptyList(),offset,false)
-            val providers=if(source==MIX) settings.value.activePlatforms else listOf(source)
-            val pages=kotlinx.coroutines.supervisorScope {
-                providers.map { id -> async {
-                    try { withTimeoutOrNull(9000) {
-                        val list=if(id in catalogSources) withContext(Dispatchers.IO) { CatalogClient.query(app,id,query.trim().take(512),0).items }
-                            else cloudSearch(query,SearchCategory.SONG,0,id).items.mapNotNull { it.song }
-                        list
-                    } } catch (e:CancellationException) { throw e } catch (_:Exception) { null }
-                } }.map { it.await() }
-            }
-            if (pages.all { it==null }) throw java.io.IOException("SEARCH_UNAVAILABLE")
-            return mergedHits(providers,pages.map { it.orEmpty() },category,query)
+        val grouped = category == SearchCategory.ARTIST || category == SearchCategory.ALBUM
+        if (source != MIX && !(source in catalogSources && grouped)) return fetch(source, category, offset, false)
+        val providers = settings.value.activePlatforms.filter { id ->
+            (source == MIX || source == id) && (category != SearchCategory.MV || id != QS && id != BD)
         }
-        if (source in catalogSources) return CatalogClient.search(this, source, query, offset)
-        val searchLyrics = settings.value.search.searchLyrics
-        return if (source == PROVIDER_QQ) qqApiSnapshot().searchCategory(query, category, offset, searchLyrics)
-        else app.api.searchCategory(query, category, offset, searchLyrics)
+        val cursors = if (offset == 0) providers.associateWith { 0 } else mixCursors
+        val retrying = if (offset == 0) emptySet() else mixRetrying
+        val active = providers.filter { it in cursors }
+        if (active.isEmpty()) return CloudPage(emptyList(), offset, false)
+        val kind = if (category == SearchCategory.MV || category == SearchCategory.PLAYLIST) category else SearchCategory.SONG
+        val pages = supervisorScope {
+            active.map { id -> async {
+                val start = cursors.getValue(id)
+                val page = cloudSection { withTimeoutOrNull(9_000L) { fetch(id, kind, start, true) } }
+                if (page == null) AppJournal.activity("SEARCH_MISS", "provider=$id category=$kind offset=$start retry=${id in retrying}")
+                page
+            } }.awaitAll()
+        }
+        if (pages.all { it == null }) throw java.io.IOException("SEARCH_UNAVAILABLE")
+        val items = withContext(Dispatchers.Default) {
+            val groups = pages.map { it?.items.orEmpty() }
+            when (category) {
+                SearchCategory.MV -> mergedMvHits(active, groups, query).items
+                SearchCategory.PLAYLIST -> weavePlaylists(groups)
+                else -> mergedHits(active, groups.map { hits -> hits.mapNotNull { it.song } }, category, query).items
+            }
+        }
+        val next = nextMixOffsets(active, cursors, pages, retrying)
+        if (token == queries.value) {
+            mixCursors = next
+            mixRetrying = active.filterIndexed { index, _ -> pages[index] == null }.toSet()
+        }
+        return CloudPage(items, offset + 1, next.isNotEmpty())
     }
     private suspend fun localSearch(request: MusicSearchRequest): CloudPage<MusicSearchHit> {
         if (request.category == SearchCategory.PLAYLIST) return searchLists(request.query, "local", 0)
@@ -4836,12 +6163,60 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
 
     fun search(query: String) {
         if (query != searchQuery) {
+            forgetSearchReturn()
             searchQuery = query
             AppJournal.activity("SEARCH", query.take(160))
             submitSearch()
         }
     }
+    internal var pendingSearchPlayer by mutableStateOf<String?>(null)
+        private set
+    private var searchReturnUntil = 0L
+    internal data class SearchReturn(
+        val query: String, val cloud: Boolean, val category: SearchCategory, val source: String,
+        val index: Int, val offset: Int, val plugin: InstalledWorkshopPlugin?, val revision: Long,
+        val accountRevision: Int, val tracks: List<WorkshopTrackResult>, val next: Int?
+    )
+    private var savedSearchReturn: SearchReturn? = null
+    private var expireSearch: Job? = null
+    private fun forgetSearchReturn() {
+        savedSearchReturn = null
+        searchReturnUntil = 0L
+        expireSearch?.cancel()
+    }
+    internal fun saveSearchReturn(value: SearchReturn) {
+        savedSearchReturn = value
+    }
+    internal fun searchReturn(): SearchReturn? = savedSearchReturn?.takeIf {
+        android.os.SystemClock.elapsedRealtime() < searchReturnUntil && it.query == searchQuery &&
+            it.cloud == searchCloud && it.category == searchCategory && it.source == searchSource &&
+            (it.plugin == null || (it.plugin in app.workshop.state.value.standaloneSources &&
+                it.revision == (app.workshop.state.value.sourceConfigRevisions[it.plugin.manifest.id] ?: 0L) &&
+                it.accountRevision == sodaAccount.revision))
+    }
+    internal fun playSearchResult(rows: List<Song>, index: Int) {
+        val song = rows.getOrNull(index) ?: return
+        play(rows, index)
+        if (controller == null) return
+        searchReturnUntil = android.os.SystemClock.elapsedRealtime() + 10 * 60_000L
+        expireSearch?.cancel()
+        expireSearch = viewModelScope.launch {
+            delay(10 * 60_000L)
+            savedSearchReturn = null
+        }
+        pendingSearchPlayer = song.key
+    }
+    internal fun consumeSearchPlayerRequest(): Boolean {
+        val key = pendingSearchPlayer ?: return false
+        if (current?.key != key) return false
+        pendingSearchPlayer = null
+        return true
+    }
     fun onSearchOpened(provider: String? = null) {
+        if (android.os.SystemClock.elapsedRealtime() < searchReturnUntil &&
+            searchQuery.isNotBlank() && (provider == null || provider == searchSource) &&
+            (!searchCloud || cloudEnabled)) return
+        forgetSearchReturn()
         val cfg = settings.value.search
         val queryCleared = !cfg.rememberQuery && searchQuery.isNotEmpty()
         if (queryCleared) searchQuery = ""
@@ -4931,7 +6306,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun submitSearch(keepResults: Boolean = false) {
-        AppJournal.activity("SEARCH_SUBMIT", "${if (searchCloud) "cloud" else "local"} | ${searchSource} | ${searchCategory} | ${searchQuery.take(140)}")
+        forgetSearchReturn()
+        AppJournal.activity("SEARCH_SUBMIT", "${if (searchCloud) "cloud" else "local"} | provider=$searchSource category=$searchCategory length=${searchQuery.length}")
         searchJob?.cancel()
         searchLoadingMore = false
         searchLoadMoreFailed = false
@@ -4955,7 +6331,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 val page = cloudSearch(request.query, request.category, cloudSearchOffset, request.source)
                 if (request == queries.value) {
                     cloudSearchOffset = page.nextOffset; searchHasMore = page.hasMore
-                    searchHits = (searchHits + page.items).distinctBy { it.key }
+                    searchHits = combineSearchHits(searchHits, page.items)
                     searchResults = searchHits.filter { it.kind == SearchCategory.SONG || it.kind == SearchCategory.LYRICS }.mapNotNull { it.song }
                     knownSongs.putAll(searchResults.associateBy { it.key })
                     AppJournal.activity("SEARCH_MORE", "done | hits=${searchHits.size} | hasMore=$searchHasMore")
@@ -4987,10 +6363,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             SearchCategory.MV -> {
                 if (hit.mvId.isNotBlank()) { pausePlayback(); requestMvNavigate(btm.m.auraplayer.ui.mvHitRoute(hit)) }
             }
-            SearchCategory.SONG, SearchCategory.LYRICS -> hit.song?.let { song -> play(searchResults, searchResults.indexOf(song)) }
+            SearchCategory.SONG, SearchCategory.LYRICS -> hit.song?.let { song -> val rows = searchResults
+                val index = rows.indexOfFirst { it.key == song.key }
+                if (index < 0) playSearchResult(listOf(song), 0) else playSearchResult(rows, index) }
             SearchCategory.ALBUM -> openSongAlbum(hit.song ?: Song(0, "", hit.subtitle, hit.title, hit.id, hit.artistId, uri = "", artwork = hit.artwork, cloud = hit.cloud))
             SearchCategory.ARTIST -> openSongArtist(hit.song ?: Song(0, "", hit.title, "", artistId = hit.id, uri = "", artwork = hit.artwork, cloud = hit.cloud))
-            SearchCategory.VOICE -> viewModelScope.launch { try { app.api.voiceSong(hit.id)?.let { play(listOf(it)) } }
+            SearchCategory.VOICE -> viewModelScope.launch { try { app.api.voiceSong(hit.id)?.let { playSearchResult(listOf(it), 0) } }
                 catch (e: CancellationException) { throw e } catch (e: Exception) { cloudFailure(e) } }
             SearchCategory.BLOG -> {
                 val content = CloudPlaylistContent(CloudPlaylist(hit.id, hit.title, 0, hit.artwork), "radio")
@@ -5058,15 +6436,15 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun likeRefs(): List<PlaylistRef> = playlistTargets(true).map { it.ref }.filter(::isLikes)
-    private fun remoteHeart(song: Song): Boolean {
+    private fun remoteHeart(song: Song, ref: PlaylistRef?): Boolean {
         if (!cloudEnabled) return false
         val id = MixRank.source(song)
         if (id !in settings.value.activePlatforms) return false
-        val ref = likeRefs().firstOrNull { it.platform == id }
         if (ref != null && song.key in observedLikes[ref].orEmpty()) return true
         return when {
             song.netease -> account != null && song.id in cloudLikedIds
             id == KG -> conceptAccount.profile != null && song.key in kugouLikedKeys
+            id == KG_APP -> regularKugouAccount.profile != null && song.key in kugouAppLikedKeys
             id == PROVIDER_QQ -> qqHasSession() && song.key in qqLikedKeys
             else -> false
         }
@@ -5077,7 +6455,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val refs = likeRefs()
         if (refs.any { song.key in history.additions(it) }) return true
         val ref = refs.firstOrNull { it.platform == MixRank.source(song) }
-        return isMergedFavorite(false, remoteHeart(song), ref != null && song.key in mutedLikes(ref))
+        return isMergedFavorite(false, remoteHeart(song, ref), ref != null && song.key in mutedLikes(ref))
     }
 
     fun toggleFavorite(song: Song) = setFavorite(song, null)
@@ -5116,6 +6494,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         if (!cloudEnabled) return false
         return when (provider) {
             KG -> conceptAccount.saved && conceptAccount.profile != null
+            KG_APP -> regularKugouAccount.saved && regularKugouAccount.profile != null
             QS -> sodaAccount.saved
             BD -> catalogAccount(BD).saved
             KW -> catalogAccount(KW).saved
@@ -5128,6 +6507,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         val s = settings.value
         return when (source) {
             KG -> s.kugouCloudWriteEnabled && conceptAccount.saved && conceptAccount.profile != null
+            KG_APP -> s.kugouAppCloudWriteEnabled && regularKugouAccount.saved && regularKugouAccount.profile != null
             QS -> s.sodaCloudWriteEnabled && sodaAccount.saved
             BD -> s.bodianCloudWriteEnabled && catalogAccount(BD).saved
             KW -> s.kuwoCloudWriteEnabled && catalogAccount(KW).saved
@@ -5136,141 +6516,35 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 该目录平台是否支持在开关开启时回写自建歌单（酷狗概念版、汽水、波点、酷我）。 */
+    internal fun catalogPlaylistWriteAllowed(provider: String): Boolean =
+        provider in setOf(KG, KG_APP, QS, BD, KW) && catalogCloudWriteAllowed(provider)
+
     /**
      * 目录平台云端歌单操作（新建/改名/删除/加删歌）统一受该平台“云端回写”开关与登录态约束；
      * 开关关闭时入口隐藏且内部入口同样拒绝执行，避免开关关闭仍写入云端。
      */
     private fun catalogExplicitPlaylistAllowed(provider: String): Boolean =
-        provider in setOf(KG, QS, BD, KW) && catalogCloudWriteAllowed(provider) &&
-            catalogAccount(provider).profile?.id?.isNotBlank() == true && provider in settings.value.activePlatforms
-
-    internal fun songCollectionTargets(song: Song): List<SongCollectionTarget> {
-        if (song.provider !in setOf(QS, BD, KG) || !catalogCloudWriteAllowed(song.provider)) return emptyList()
-        val account = catalogAccount(song.provider)
-        return song.collectionTargets(account.profile?.id.orEmpty(), account.loginEpoch)
-    }
-
-    private val collectingSongs = mutableSetOf<SongCollectionTarget>()
-
-    internal fun collectSongItem(song: Song, target: SongCollectionTarget, collect: Boolean) {
-        if (target !in songCollectionTargets(song)) {
-            noteCloudWriteFailure("账号或歌曲信息已变化，请重新打开歌曲菜单")
-            return
-        }
-        if (!collectingSongs.add(target)) return
-        viewModelScope.launch {
-            try {
-                val accepted = withContext(Dispatchers.IO) {
-                    val session = catalogVault(app, target.provider).read()
-                    if (session.isBlank() || catalogAccount(target.provider).loginEpoch != target.epoch) return@withContext false
-                    val album = target.kind == CollectionKind.ALBUM
-                    when (target.provider) {
-                        QS -> if (album) SodaClient.collectAlbums(session, sodaDeviceId(), listOf(target.id), collect)
-                            else SodaClient.collectArtists(session, sodaDeviceId(), listOf(target.id), collect)
-                        BD -> session.substringBefore(':') == target.owner &&
-                            BodianClient.setCollect(app, session, if (album) 6 else 7, target.id, collect)
-                        KG -> !album && app.concept.followArtist(session, target.id.toLong(), collect).ok
-                        else -> false
-                    }
-                }
-                if (target in songCollectionTargets(song)) {
-                    if (accepted) cloudWriteMessage = "平台已确认对「${target.label}」的操作"
-                    else noteCloudWriteFailure("平台未确认操作，请检查账号和网络")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (target in songCollectionTargets(song)) noteCloudWriteFailure("云端操作失败，请检查账号和网络")
-            } finally {
-                collectingSongs.remove(target)
-            }
-        }
-    }
-
-    internal fun canEditSodaCollection(row: SodaCollection) =
-        catalogExplicitPlaylistAllowed(QS) && row.canEditCollection(sodaAccount.profile)
-
-    internal fun editSodaCollection(row: SodaCollection, owner: String, epoch: Int, collect: Boolean, done: (Boolean) -> Unit) {
-        fun current() = sodaAccount.loginEpoch == epoch && sodaAccount.profile?.id == owner && canEditSodaCollection(row)
-        if (!current()) { done(false); return }
-        viewModelScope.launch {
-            val accepted = try {
-                withContext(Dispatchers.IO) {
-                    val session = catalogVault(app, QS).read()
-                    if (session.isBlank() || sodaAccount.loginEpoch != epoch) return@withContext false
-                    if (row.type == "album") SodaClient.collectAlbums(session, sodaDeviceId(), listOf(row.id), collect)
-                    else SodaClient.collectPlaylists(session, sodaDeviceId(), listOf(row.id), collect)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                false
-            }
-            if (!current()) { done(false); return@launch }
-            if (accepted) cloudWriteMessage = if (collect) "已在汽水音乐重新收藏" else "已在汽水音乐取消收藏"
-            else noteCloudWriteFailure("汽水音乐未确认操作，请检查账号和网络")
-            done(accepted)
-        }
-    }
-
-    internal fun bodianCollectionTarget(page: PlatformPage?): BodianCollectionTarget? {
-        if (page !is PlatformPage.Discover || page.provider != BD || !catalogCloudWriteAllowed(BD)) return null
-        val account = catalogAccount(BD)
-        return page.bodianCollectionTarget(account.profile, account.loginEpoch)
-    }
-
-    private val collectingPlaylists = mutableSetOf<BodianCollectionTarget>()
-
-    internal fun collectBodianPlaylist(page: PlatformPage?, target: BodianCollectionTarget, collect: Boolean) {
-        if (bodianCollectionTarget(page) != target) {
-            noteCloudWriteFailure("账号或歌单已变化，请重新打开歌单")
-            return
-        }
-        if (!collectingPlaylists.add(target)) return
-        viewModelScope.launch {
-            try {
-                val accepted = withContext(Dispatchers.IO) {
-                    val session = catalogVault(app, BD).read()
-                    session.substringBefore(':') == target.owner &&
-                        BodianClient.setCollect(app, session, 4, target.id, collect)
-                }
-                if (bodianCollectionTarget(page) == target) {
-                    if (accepted) cloudWriteMessage = if (collect) "已在波点收藏歌单" else "已在波点取消收藏歌单"
-                    else noteCloudWriteFailure("波点未确认歌单收藏操作，请刷新账号后重试")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (bodianCollectionTarget(page) == target) noteCloudWriteFailure("波点歌单收藏操作失败，请检查登录状态和网络")
-            } finally {
-                collectingPlaylists.remove(target)
-            }
-        }
-    }
+        provider in setOf(KG, KG_APP, QS, BD, KW) && catalogCloudWriteAllowed(provider)
 
     /** 可新建云端歌单的平台（网易云 / QQ / 已登录的目录平台）。 */
     internal fun cloudPlaylistCreatePlatforms(): List<String> = buildList {
         if (neteaseCloudWriteAllowed) add("netease")
-        if (qqCloudWriteAllowed && app.qqEndpoint.isBlank()) add(PROVIDER_QQ)
-        for (p in listOf(KG, QS, BD, KW)) if (catalogExplicitPlaylistAllowed(p)) add(p)
+        if (qqCloudWriteAllowed) add(PROVIDER_QQ)
+        for (p in listOf(KG, KG_APP, QS, BD, KW)) if (catalogExplicitPlaylistAllowed(p)) add(p)
     }
 
     internal fun createCloudPlaylistForPlatform(platform: String, name: String, tracks: List<Song> = emptyList(), complete: (Boolean) -> Unit = {}) {
-        val compatible = tracks.playlistWriteGroups()[platform].orEmpty()
-        if (tracks.isNotEmpty() && compatible.isEmpty()) {
-            noteCloudWriteFailure("所选歌曲中没有可写入该平台的歌曲")
-            complete(false)
-            return
-        }
         when (platform) {
-            "netease" -> createNeteaseCloudPlaylist(name, compatible, complete)
-            PROVIDER_QQ -> createQqCloudPlaylist(name, compatible, complete)
-            else -> createCatalogCloudPlaylist(platform, name, compatible, complete)
+            "netease" -> createNeteaseCloudPlaylist(name, tracks, complete)
+            PROVIDER_QQ -> createQqCloudPlaylist(name, tracks, complete)
+            else -> createCatalogCloudPlaylist(platform, name, tracks, complete)
         }
     }
 
     private fun catalogLikeSnapshot(source: String, key: String): CatalogLikeSnapshot? = when (source) {
         KG -> CatalogLikeSnapshot(key in kugouLikedKeys, kugouMutedLikes, kugouMutedOwner)
+        KG_APP -> CatalogLikeSnapshot(key in kugouAppLikedKeys, kugouAppMutedLikes, kugouAppMutedOwner)
         PROVIDER_QQ -> CatalogLikeSnapshot(key in qqLikedKeys, qqMutedLikes, qqMutedOwner)
         else -> null
     }
@@ -5281,6 +6555,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 kugouLikedKeys = if (liked) kugouLikedKeys + key else kugouLikedKeys - key
                 val muted = if (liked) kugouMutedLikes - key else kugouMutedLikes + key
                 if (muted != kugouMutedLikes) storeKugouMuted(muted)
+            }
+            KG_APP -> {
+                kugouAppLikedKeys = if (liked) kugouAppLikedKeys + key else kugouAppLikedKeys - key
+                val muted = if (liked) kugouAppMutedLikes - key else kugouAppMutedLikes + key
+                if (muted != kugouAppMutedLikes) storeKugouAppMuted(muted)
             }
             PROVIDER_QQ -> {
                 qqLikedKeys = if (liked) qqLikedKeys + key else qqLikedKeys - key
@@ -5296,16 +6575,23 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         when (source) {
             KG -> {
                 kugouLikedKeys = if (snapshot.inKeys) kugouLikedKeys + key else kugouLikedKeys - key
-                if (kugouMutedLikes != snapshot.muted || kugouMutedOwner != snapshot.mutedOwner) {
-                    kugouMutedOwner = snapshot.mutedOwner
-                    storeKugouMuted(snapshot.muted)
+                if (kugouMutedOwner == snapshot.mutedOwner) {
+                    val restored = restoreMutedKey(kugouMutedLikes, snapshot.muted, key)
+                    if (restored != kugouMutedLikes) storeKugouMuted(restored)
+                }
+            }
+            KG_APP -> {
+                kugouAppLikedKeys = if (snapshot.inKeys) kugouAppLikedKeys + key else kugouAppLikedKeys - key
+                if (kugouAppMutedOwner == snapshot.mutedOwner) {
+                    val restored = restoreMutedKey(kugouAppMutedLikes, snapshot.muted, key)
+                    if (restored != kugouAppMutedLikes) storeKugouAppMuted(restored)
                 }
             }
             PROVIDER_QQ -> {
                 qqLikedKeys = if (snapshot.inKeys) qqLikedKeys + key else qqLikedKeys - key
-                if (qqMutedLikes != snapshot.muted || qqMutedOwner != snapshot.mutedOwner) {
-                    qqMutedOwner = snapshot.mutedOwner
-                    storeQqMuted(snapshot.muted)
+                if (qqMutedOwner == snapshot.mutedOwner) {
+                    val restored = restoreMutedKey(qqMutedLikes, snapshot.muted, key)
+                    if (restored != qqMutedLikes) storeQqMuted(restored)
                 }
             }
         }
@@ -5320,30 +6606,31 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
         AppJournal.activity("CLOUD_WRITE", "catalog_like | $source | ${if (desiredTarget) "add" else "remove"} | ${song.title.take(60)}")
         val key = song.key
+        val generation = if (source == PROVIDER_QQ) qqGeneration else catalogAccount(source).loginEpoch
+        fun sameAccount() = generation == (if (source == PROVIDER_QQ) qqGeneration else catalogAccount(source).loginEpoch)
         catalogLikeDesired[key] = desiredTarget
         if (!catalogLikeRunning.add(key)) return
         viewModelScope.launch {
             try {
-                while (true) {
+                while (sameAccount() && catalogCloudWriteAllowed(source)) {
                     val want = catalogLikeDesired[key] ?: break
-                    if (!catalogCloudWriteAllowed(source)) break
                     val snapshot = catalogLikeSnapshot(source, key)
                     applyCatalogLike(source, key, want)
                     val ok = try {
-                        withContext(Dispatchers.IO) { syncCatalogLike(song, source, want) }
+                        withContext(Dispatchers.IO) { syncCatalogLike(song, source, want) { sameAccount() && catalogCloudWriteAllowed(source) } }
                         true
                     } catch (e: CancellationException) {
-                        restoreCatalogLike(source, key, snapshot)
+                        if (sameAccount()) restoreCatalogLike(source, key, snapshot)
                         throw e
                     } catch (e: Exception) {
-                        restoreCatalogLike(source, key, snapshot)
+                        if (sameAccount()) restoreCatalogLike(source, key, snapshot)
                         if (catalogLikeDesired[key] == want) {
                             AppJournal.activity("CLOUD_WRITE_FAILED", "catalog_like | $source | ${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}")
                             noteCloudWriteFailure(catalogWriteFailure(source, e))
                         }
                         false
                     }
-                    if (ok && catalogLikeDesired[key] == want) {
+                    if (ok && sameAccount() && catalogLikeDesired[key] == want) {
                         AppJournal.activity("CLOUD_WRITE_DONE", "catalog_like | $source | ${if (want) "add" else "remove"} | ${song.title.take(60)}")
                     }
                     if (catalogLikeDesired[key] == want) break
@@ -5355,10 +6642,15 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun syncCatalogLike(song: Song, source: String, liked: Boolean) {
+    private suspend fun syncCatalogLike(song: Song, source: String, liked: Boolean, valid: () -> Boolean) {
+        suspend fun verifyAccount() {
+            if (!withContext(Dispatchers.Main.immediate) { valid() }) throw CloudApiException(301, "LOGIN_CHANGED")
+        }
         when (source) {
-            KG -> {
-                val cookie = catalogVault(app, KG).read()
+            KG, KG_APP -> {
+                val provider = source
+                val regular = provider == KG_APP
+                val cookie = catalogVault(app, provider).read()
                 if (cookie.isBlank() || !app.concept.hasSession(cookie)) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val (mixId, hash) = kugouIdentity(song)
                 var albumId = song.albumRemoteId.toLongOrNull() ?: 0L
@@ -5368,9 +6660,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     if (meta.first > 0L) mix = meta.first
                     if (albumId <= 0L && meta.second > 0L) albumId = meta.second
                 }
-                if (mix <= 0L && hash.isBlank()) throw java.io.IOException("INVALID_TRACK")
+                if (mix <= 0L && hash.isBlank()) throw java.io.IOException("TRACK_ID_INVALID")
+                verifyAccount()
                 val result = app.concept.setFavorite(cookie, liked, hash, mix, albumId,
-                    song.title, song.artist, song.duration)
+                    song.title, song.artist, song.duration, regular)
                 if (!result.ok) {
                     if (result.expired) throw CloudApiException(301, "KG_AUTH_EXPIRED")
                     throw java.io.IOException(result.message.ifBlank { "KUGOU_WRITE_FAILED" })
@@ -5380,34 +6673,55 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 val cookie = catalogVault(app, QS).read()
                 if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val id = catalogRawId(song, "aura://catalog/qishui/")
-                if (!Regex("[0-9]{10,22}").matches(id) || id.all { it == '0' }) throw java.io.IOException("INVALID_TRACK")
+                if (!Regex("[0-9]{10,22}").matches(id) || id.all { it == '0' }) throw java.io.IOException("TRACK_ID_INVALID")
+                verifyAccount()
                 SodaClient.setFavorite(cookie, sodaDeviceId(), id, liked)
             }
             BD -> {
                 val cookie = catalogVault(app, BD).read()
                 if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val id = catalogRawId(song, "aura://catalog/bodian/")
-                if (!bodianPattern.matches(id) || id.all { it == '0' }) throw java.io.IOException("INVALID_TRACK")
+                if (!bodianPattern.matches(id) || id.all { it == '0' }) throw java.io.IOException("TRACK_ID_INVALID")
+                verifyAccount()
                 if (!BodianClient.setFavorite(app, cookie, id, liked)) throw java.io.IOException("BODIAN_LIST_UNRESOLVED")
             }
             KW -> {
                 val cookie = catalogVault(app, KW).read()
                 if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val id = catalogRawId(song, "aura://catalog/kuwo/")
-                if (!kuwoPattern.matches(id) || id.all { it == '0' }) throw java.io.IOException("INVALID_TRACK")
-                if (!KuwoClient.setFavorite(app, cookie, id, liked)) throw java.io.IOException("KUWO_LIKE_FAILED")
+                if (!kuwoPattern.matches(id) || id.all { it == '0' }) throw java.io.IOException("TRACK_ID_INVALID")
+                verifyAccount()
+                requireCloudAck(KuwoClient.setFavorite(app, cookie, id, liked))
             }
             PROVIDER_QQ -> {
                 val api = qqApiSnapshot()
                 if (api.usingCustomEndpoint) throw CloudApiException(501, "QQ_CUSTOM_ENDPOINT_UNSUPPORTED")
                 if (app.qqCookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                 val mid = song.qqMid().ifBlank { song.key.removePrefix("cloud:qq:") }.trim()
-                if (mid.isEmpty()) throw java.io.IOException("INVALID_TRACK")
+                if (mid.isEmpty()) throw java.io.IOException("TRACK_ID_INVALID")
                 val songId = api.qqNumericSongId(mid)
                 if (songId <= 0L) throw java.io.IOException("QQ_SONG_ID_UNRESOLVED")
+                verifyAccount()
                 if (!api.qqSetLiked(songId, liked)) throw java.io.IOException("QQ_LIKE_FAILED")
             }
+            else -> throw java.io.IOException("UNSUPPORTED_PROVIDER")
         }
+    }
+
+    private fun kugouIdentity(song: Song): Pair<Long, String> {
+        val regular = song.provider == KG_APP
+        val provider = if (regular) KG_APP else KG
+        val rest = song.uri.substringBefore('?').removePrefix("aura://catalog/$provider/")
+        val parts = rest.split('/')
+        val mix = parts.getOrNull(0)?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+        val uriHash = parts.getOrNull(1).orEmpty().takeIf { Regex("[0-9a-fA-F]{32}").matches(it) }
+        val keyHash = song.key.removePrefix("cloud:$provider:").takeIf { Regex("[0-9a-fA-F]{32}").matches(it) }
+        return mix to (uriHash ?: keyHash).orEmpty().lowercase()
+    }
+
+    private fun catalogRawId(song: Song, prefix: String): String {
+        val raw = song.uri.substringBefore('?').removePrefix(prefix).trim('/').substringBefore('/')
+        return raw.takeIf { it.isNotBlank() && !it.contains(':') } ?: song.key.substringAfterLast(':')
     }
 
     private fun sodaDeviceId(): String {
@@ -5426,7 +6740,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             message == "SODA_AUTH_EXPIRED" || message == "SODA_LOGIN_REQUIRED" ||
             message == "BODIAN_11012" || message == "BODIAN_-101" || message == "KUWO_AUTH"
         return when (source) {
-            KG -> if (auth) "酷狗收藏同步失败：登录已失效，请重新登录" else "酷狗收藏同步失败，请检查网络或稍后重试"
+            KG -> if (auth) "酷狗概念版收藏同步失败：登录已失效，请重新登录" else "酷狗概念版收藏同步失败，请检查网络或稍后重试"
+            KG_APP -> if (auth) "酷狗音乐收藏同步失败：登录已失效，请重新登录" else "酷狗音乐收藏同步失败，请检查网络或稍后重试"
             QS -> if (auth) "汽水音乐收藏同步失败：登录已失效，请重新登录" else "汽水音乐收藏同步失败，请检查网络或稍后重试"
             BD -> if (auth) "波点收藏同步失败：登录已失效，请重新登录" else "波点收藏同步失败，请检查网络或稍后重试"
             KW -> if (auth) "酷我收藏同步失败：登录已失效，请重新登录" else "酷我收藏同步失败，请检查网络或稍后重试"
@@ -5530,6 +6845,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private fun clearLegacyMute(ref: PlaylistRef, keys: Set<String>) {
         when (ref.platform) {
             KG -> if (kugouMutedLikes.any { it in keys }) storeKugouMuted(kugouMutedLikes - keys)
+            KG_APP -> if (kugouAppMutedLikes.any { it in keys }) storeKugouAppMuted(kugouAppMutedLikes - keys)
             PROVIDER_QQ -> if (qqMutedLikes.any { it in keys }) storeQqMuted(qqMutedLikes - keys)
         }
     }
@@ -5626,7 +6942,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     fun createQqCloudPlaylist(name: String, tracks: List<Song> = emptyList(), complete: (Boolean) -> Unit = {}) {
         AppJournal.activity("CLOUD_WRITE", "create_playlist | qq | name=${name.trim().take(60)} | tracks=${tracks.size}")
         val trimmed = name.trim()
-        if (trimmed.isEmpty() || !qqCloudWriteAllowed || app.qqEndpoint.isNotBlank()) { complete(false); return }
+        if (trimmed.isEmpty() || !qqCloudWriteAllowed) { complete(false); return }
         val api = qqApiSnapshot()
         val generation = qqGeneration
         viewModelScope.launch {
@@ -5635,13 +6951,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 ensureActive()
                 if (generation != qqGeneration) { complete(false); return@launch }
                 qqPlaylists = listOf(created) + qqPlaylists.filterNot { it.id == created.id }
-                if (tracks.isNotEmpty() && !qqCloudWriteAllowed) {
-                    noteCloudWriteFailure("歌单已创建，回写已关闭，已停止加歌")
-                    complete(true)
-                } else if (tracks.isNotEmpty()) addSongsToQqPlaylist(created, tracks) { ok ->
-                    if (!ok) noteCloudWriteFailure("歌单已创建，歌曲未能全部写入，请在原歌单中重试")
-                    complete(true)
-                }
+                if (tracks.isNotEmpty()) addSongsToQqPlaylist(created, tracks) { complete(true) }
                 else complete(true)
             } catch (e: CancellationException) {
                 throw e
@@ -5673,7 +6983,6 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     val ref = refs[song.qqMid()] ?: continue
                     pending[song.key] = ref
                 }
-                if (pending.size != qqSongs.size) { complete(false); return@launch }
                 if (pending.isNotEmpty()) {
                     added = withContext(Dispatchers.IO) {
                         api.qqAddSongsToPlaylist(dirId, pending.values.toList())
@@ -5681,7 +6990,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 ensureActive()
                 if (generation != qqGeneration) { complete(false); return@launch }
-                if (added <= 0 && pending.isEmpty()) { complete(false); return@launch }
+                if (added <= 0) { complete(false); return@launch }
                 cloudContents.remove(contentKey(playlist))
                 collectionDestinations.values.mapNotNull { it.cloud }
                     .filter { it.source == "playlist" && it.playlist.provider == PROVIDER_QQ && it.playlist.id == playlist.id }
@@ -5964,11 +7273,6 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         AppJournal.activity("PLAYLIST_EDIT", "${if (add) "add" else "remove"} | ${ref.platform} | remote=${ref.remote.take(40)} | tracks=${tracks.size}")
         if (tracks.isEmpty() || (add && tracks.any { it.cloud && !it.isCatalog && !it.canRestoreNativeFavorite() && it.workshopPluginId == null })) return false
         val likes = isLikes(ref)
-        val pending = if (canWriteCloudPlaylist(ref)) tracks.playlistWriteGroups()[ref.platform].orEmpty() else emptyList()
-        if (pending.any { (ref to it.key) in playlistWrites }) {
-            noteCloudWriteFailure("该歌单中的所选歌曲正在同步，请稍后重试")
-            return false
-        }
         val keys = tracks.mapTo(linkedSetOf(), Song::key)
         val extras = history.additions(ref) - keys
         val hidden = history.excluded(ref)
@@ -5981,24 +7285,27 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             history.setSaved(tracks.filter { MixRank.source(it) == ref.platform }, add)
             refreshSystemHeart()
         }
-        if (pending.isNotEmpty()) when (ref.platform) {
-            PROVIDER_QQ -> writeQqPlaylistTracks(ref, pending, add)
-            "netease" -> writeNeteasePlaylistTracks(ref, pending, add)
-            else -> writeCatalogPlaylistTracks(ref, pending, add)
+        // 可选云端写：默认关闭，关闭时行为与原来完全一致（仅本机 overlay）。
+        if (ref.platform == PROVIDER_QQ) {
+            if (qqCloudWriteAllowed && !likes) writeQqPlaylistTracks(ref, tracks, add)
+        } else if (ref.platform == "netease") {
+            if (neteaseCloudWriteAllowed && !likes) writeNeteasePlaylistTracks(ref, tracks, add)
+        } else if (ref.platform == KG || ref.platform == KG_APP || ref.platform == QS || ref.platform == BD || ref.platform == KW) {
+            if (catalogCloudWriteAllowed(ref.platform) && !likes) writeCatalogPlaylistTracks(ref, tracks, add)
         }
         return true
     }
 
     /** 可选云端写：把目录平台账号歌单映射回 AccountList；仅自建、非「我喜欢」歌单可写。 */
     private fun catalogPlaylistRow(ref: PlaylistRef): btm.m.auraplayer.data.AccountList? {
-        if (ref.platform != KG && ref.platform != QS && ref.platform != BD && ref.platform != KW) return null
+        if (ref.platform != KG && ref.platform != KG_APP && ref.platform != QS && ref.platform != BD && ref.platform != KW) return null
         val row = catalogAccount(ref.platform).profile?.lists?.firstOrNull { it.key == ref.remote } ?: return null
         if (!row.own || row.liked) return null
         return row
     }
 
     /** 可选云端写：目录平台自建歌单加删歌（KG 复用 add_song/delete_songs；QS PC playlist media；BD playlist/music）。 */
-    private fun writeCatalogPlaylistTracks(ref: PlaylistRef, pending: List<Song>, add: Boolean) {
+    private fun writeCatalogPlaylistTracks(ref: PlaylistRef, tracks: List<Song>, add: Boolean) {
         if (!catalogCloudWriteAllowed(ref.platform)) {
             AppJournal.activity("CLOUD_WRITE_SKIP", "${ref.platform}_playlist | switch-off-or-not-logged-in | remote=${ref.remote.take(40)}")
             return
@@ -6008,9 +7315,11 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 AppJournal.activity("CLOUD_WRITE_SKIP", "${ref.platform}_playlist | row-not-own-or-missing | remote=${ref.remote.take(40)}")
                 return
             }
-        pending.forEach { playlistWrites.add(ref to it.key) }
+        val pending = tracks.filter { MixRank.source(it) == ref.platform && it.isCatalog && it.key !in writeByKey }
+        if (pending.isEmpty()) return
+        pending.forEach { writeByKey += it.key }
         AppJournal.activity("CLOUD_WRITE", "${ref.platform}_playlist | ${if (add) "add" else "remove"} | list=${row.id} | tracks=${pending.size}")
-        val name = when (ref.platform) { KG -> "酷狗"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
+        val name = when (ref.platform) { KG -> "酷狗概念版"; KG_APP -> "酷狗音乐"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
         val failure = "${name}歌单写入失败，请检查网络或稍后重试"
         viewModelScope.launch {
             try {
@@ -6046,8 +7355,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                             if (ids.isEmpty()) return@withContext false
                             KuwoClient.editPlaylistTracks(app, cookie, row.id, ids, add) > 0
                         }
-                        KG -> {
-                            val cookie = catalogVault(app, KG).read()
+                        KG, KG_APP -> {
+                            val provider = ref.platform
+                            val regular = provider == KG_APP
+                            val cookie = catalogVault(app, provider).read()
                             if (cookie.isBlank() || !app.concept.hasSession(cookie)) return@withContext false
                             val listId = row.id.toLongOrNull() ?: return@withContext false
                             var any = false
@@ -6062,7 +7373,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 if (mix <= 0L && hash.isBlank()) continue
                                 val result = app.concept.editPlaylist(cookie, listId, add, hash, mix, albumId,
-                                    song.title, song.artist, song.duration)
+                                    song.title, song.artist, song.duration, regular)
                                 if (!result.ok) {
                                     if (result.expired) throw CloudApiException(301, "LOGIN_REQUIRED")
                                     throw java.io.IOException(result.message.ifBlank { "KUGOU_PLAYLIST_WRITE_FAILED" })
@@ -6081,7 +7392,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 noteCloudWriteFailure(failure)
             } finally {
-                pending.forEach { playlistWrites.remove(ref to it.key) }
+                pending.forEach { writeByKey -= it.key }
             }
         }
     }
@@ -6090,7 +7401,6 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private fun qqPlaylistForRef(ref: PlaylistRef): CloudPlaylist? {
         if (ref.platform != PROVIDER_QQ) return null
         val row = qqPlaylists.firstOrNull { it.id.toString() == ref.remote } ?: return null
-        if (app.qqEndpoint.isNotBlank() || (row.creatorId > 0 && row.creatorId.toString() != ref.owner)) return null
         val dirId = resolveQqDirId(row)
         if (dirId <= 0L || dirId in 201L..206L || row.specialType == 5 || row.specialType in 201..206) return null
         return row
@@ -6106,27 +7416,31 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         return row
     }
 
-    private fun writeQqPlaylistTracks(ref: PlaylistRef, pending: List<Song>, add: Boolean) {
+    private fun writeQqPlaylistTracks(ref: PlaylistRef, tracks: List<Song>, add: Boolean) {
         val playlist = qqPlaylistForRef(ref) ?: return
-        AppJournal.activity("CLOUD_WRITE", "qq_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${pending.size}")
-        pending.forEach { playlistWrites.add(ref to it.key) }
+        AppJournal.activity("CLOUD_WRITE", "qq_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${tracks.size}")
+        val pending = tracks.filter { it.isQq && it.qqMid().isNotBlank() && it.key !in writeByKey }
+        if (pending.isEmpty()) return
+        pending.forEach { writeByKey += it.key }
         val done: (Boolean) -> Unit = { ok ->
-            pending.forEach { playlistWrites.remove(ref to it.key) }
+            pending.forEach { writeByKey -= it.key }
             if (!ok) noteCloudWriteFailure("QQ 音乐歌单写入失败，请检查网络或稍后重试")
         }
         if (add) addSongsToQqPlaylist(playlist, pending, done)
         else removeSongsFromQqPlaylist(playlist, pending, done)
     }
 
-    private fun writeNeteasePlaylistTracks(ref: PlaylistRef, pending: List<Song>, add: Boolean) {
+    private fun writeNeteasePlaylistTracks(ref: PlaylistRef, tracks: List<Song>, add: Boolean) {
         val playlist = neteasePlaylistForRef(ref) ?: return
-        AppJournal.activity("CLOUD_WRITE", "netease_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${pending.size}")
-        pending.forEach { playlistWrites.add(ref to it.key) }
+        AppJournal.activity("CLOUD_WRITE", "netease_playlist | ${if (add) "add" else "remove"} | list=${playlist.id} | tracks=${tracks.size}")
+        val pending = tracks.filter { it.netease && it.id > 0L && it.key !in writeByKey }
+        if (pending.isEmpty()) return
+        pending.forEach { writeByKey += it.key }
         if (add) addSongsToCloudPlaylist(playlist, pending) { ok ->
-            pending.forEach { playlistWrites.remove(ref to it.key) }
+            pending.forEach { writeByKey -= it.key }
             if (!ok) noteCloudWriteFailure("网易云歌单写入失败，请检查网络或稍后重试")
         } else removeSongsFromCloudPlaylist(playlist, pending) { ok ->
-            pending.forEach { playlistWrites.remove(ref to it.key) }
+            pending.forEach { writeByKey -= it.key }
             if (!ok) noteCloudWriteFailure("网易云歌单写入失败，请检查网络或稍后重试")
         }
     }
@@ -6139,10 +7453,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 该歌单是否可以在开启开关时云端改名/删除（仅本账号自建歌单）。 */
     internal fun canWriteCloudPlaylist(ref: PlaylistRef): Boolean =
-        playlistRef(ref.platform, ref.remote) == ref && !isLikes(ref) && when (ref.platform) {
+        when (ref.platform) {
             PROVIDER_QQ -> qqCloudWriteAllowed && qqPlaylistForRef(ref) != null
             "netease" -> neteaseCloudWriteAllowed && neteasePlaylistForRef(ref) != null
-            KG, QS, BD, KW -> catalogExplicitPlaylistAllowed(ref.platform) && catalogPlaylistRow(ref) != null
+            KG, KG_APP, QS, BD, KW -> catalogExplicitPlaylistAllowed(ref.platform) && catalogPlaylistRow(ref) != null
             else -> false
         }
 
@@ -6162,13 +7476,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 if (generation != cloudGeneration || account?.userId != user.userId) { complete(false); return@launch }
                 val created = CloudPlaylist(id, trimmed, 0, "", 0, user.userId, "netease")
                 cloudPlaylists = listOf(created) + cloudPlaylists.filterNot { it.id == id }
-                if (tracks.isNotEmpty() && !neteaseCloudWriteAllowed) {
-                    noteCloudWriteFailure("歌单已创建，回写已关闭，已停止加歌")
-                    complete(true)
-                } else if (tracks.isNotEmpty()) addSongsToCloudPlaylist(created, tracks) { ok ->
-                    if (!ok) noteCloudWriteFailure("歌单已创建，歌曲未能全部写入，请在原歌单中重试")
-                    complete(true)
-                }
+                if (tracks.isNotEmpty()) addSongsToCloudPlaylist(created, tracks) { complete(true) }
                 else complete(true)
             } catch (e: CancellationException) {
                 throw e
@@ -6187,26 +7495,31 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             complete(false)
             return
         }
-        val epoch = catalogAccount(platform).loginEpoch
         AppJournal.activity("CLOUD_WRITE", "create_playlist | $platform | name=${trimmed.take(60)} | tracks=${tracks.size}")
+        val epoch = catalogAccount(platform).loginEpoch
         viewModelScope.launch {
             try {
                 val newId = withContext(Dispatchers.IO) {
                     when (platform) {
                         QS -> {
                             val cookie = catalogVault(app, QS).read()
+                            check(withContext(Dispatchers.Main.immediate) { catalogAccount(platform).loginEpoch == epoch && catalogExplicitPlaylistAllowed(platform) })
                             if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                             SodaClient.createPlaylist(cookie, sodaDeviceId(), trimmed)
                         }
                         BD -> {
                             val cookie = catalogVault(app, BD).read()
+                            check(withContext(Dispatchers.Main.immediate) { catalogAccount(platform).loginEpoch == epoch && catalogExplicitPlaylistAllowed(platform) })
                             if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                             BodianClient.createPlaylist(app, cookie, trimmed)
                         }
-                        KG -> {
-                            val cookie = catalogVault(app, KG).read()
+                        KG, KG_APP -> {
+                            val provider = platform
+                            val regular = provider == KG_APP
+                            val cookie = catalogVault(app, provider).read()
+                            check(withContext(Dispatchers.Main.immediate) { catalogAccount(platform).loginEpoch == epoch && catalogExplicitPlaylistAllowed(platform) })
                             if (cookie.isBlank() || !app.concept.hasSession(cookie)) throw CloudApiException(301, "LOGIN_REQUIRED")
-                            val (result, id) = app.concept.createPlaylist(cookie, trimmed)
+                            val (result, id) = app.concept.createPlaylist(cookie, trimmed, regular = regular)
                             if (!result.ok) {
                                 if (result.expired) throw CloudApiException(301, "LOGIN_REQUIRED")
                                 throw java.io.IOException(result.message.ifBlank { "KUGOU_CREATE_FAILED" })
@@ -6215,6 +7528,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         KW -> {
                             val cookie = catalogVault(app, KW).read()
+                            check(withContext(Dispatchers.Main.immediate) { catalogAccount(platform).loginEpoch == epoch && catalogExplicitPlaylistAllowed(platform) })
                             if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
                             // 歌曲随后走统一 writeCatalogPlaylistTracks 写入，避免在此重复添加。
                             KuwoClient.createPlaylist(app, cookie, trimmed)
@@ -6223,18 +7537,14 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } ?: throw java.io.IOException("CREATE_NO_ID")
                 ensureActive()
+                if (catalogAccount(platform).loginEpoch != epoch) { complete(false); return@launch }
                 AppJournal.activity("CLOUD_WRITE_DONE", "create_playlist | $platform | id=$newId | name=${trimmed.take(60)}")
                 val account = catalogAccount(platform)
-                if (account.loginEpoch != epoch || !catalogExplicitPlaylistAllowed(platform)) {
-                    noteCloudWriteFailure("歌单已创建，账号或回写设置已变化，已停止后续加歌")
-                    complete(true)
-                    return@launch
-                }
                 val current = account.profile?.lists.orEmpty()
                 val created = btm.m.auraplayer.data.AccountList(newId, trimmed, own = true, count = 0)
                 account.updateLists(listOf(created) + current.filterNot { it.id == newId && it.own }, "已创建歌单「$trimmed」")
                 if (tracks.isNotEmpty()) {
-                    val pending = tracks.playlistWriteGroups()[platform].orEmpty()
+                    val pending = tracks.filter { MixRank.source(it) == platform && it.isCatalog }
                     if (pending.isNotEmpty()) {
                         val ref = playlistRef(platform, created.key)
                         if (ref != null) {
@@ -6248,7 +7558,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val name = when (platform) { KG -> "酷狗"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
+                val name = when (platform) { KG -> "酷狗概念版"; KG_APP -> "酷狗音乐"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
                 noteCloudWriteFailure("${name}新建歌单失败，请检查网络或稍后重试")
                 complete(false)
             }
@@ -6267,7 +7577,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val generation = qqGeneration
             viewModelScope.launch {
                 try {
-                    api.qqEditPlaylist(resolveQqDirId(row), trimmed)
+                    requireCloudAck(api.qqEditPlaylist(resolveQqDirId(row), trimmed))
                     ensureActive()
                     if (generation != qqGeneration) { complete(false); return@launch }
                     qqPlaylists = qqPlaylists.map { if (it.id == row.id) it.copy(name = trimmed) else it }
@@ -6281,23 +7591,27 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     complete(false)
                 }
             }
-        } else if (ref.platform == KG || ref.platform == QS || ref.platform == BD || ref.platform == KW) {
+        } else if (ref.platform == KG || ref.platform == KG_APP || ref.platform == QS || ref.platform == BD || ref.platform == KW) {
             val row = catalogPlaylistRow(ref)
             if (row == null || !catalogExplicitPlaylistAllowed(ref.platform)) { complete(false); return }
             val account = catalogAccount(ref.platform)
+            val epoch = account.loginEpoch
+            fun matchesOwner() = account.loginEpoch == epoch && playlistRef(ref.platform, ref.remote) == ref
             viewModelScope.launch {
                 try {
                     withContext(Dispatchers.IO) {
                         val cookie = catalogVault(app, ref.platform).read()
                         if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
+                        check(withContext(Dispatchers.Main.immediate) { matchesOwner() && canWriteCloudPlaylist(ref) })
                         when (ref.platform) {
-                            QS -> SodaClient.updatePlaylist(cookie, sodaDeviceId(), row.id, name = trimmed)
-                            BD -> BodianClient.renamePlaylist(app, cookie, row.id, trimmed)
-                            KW -> KuwoClient.renamePlaylist(app, cookie, row.id, trimmed)
-                            KG -> {
+                            QS -> requireCloudAck(SodaClient.updatePlaylist(cookie, sodaDeviceId(), row.id, name = trimmed))
+                            BD -> requireCloudAck(BodianClient.renamePlaylist(app, cookie, row.id, trimmed))
+                            KW -> requireCloudAck(KuwoClient.renamePlaylist(app, cookie, row.id, trimmed))
+                            KG, KG_APP -> {
+                                val provider = ref.platform
                                 val id = row.id.toLongOrNull() ?: throw java.io.IOException("PLAYLIST_ID_INVALID")
                                 if (!app.concept.hasSession(cookie)) throw CloudApiException(301, "LOGIN_REQUIRED")
-                                val result = app.concept.renamePlaylist(cookie, id, trimmed)
+                                val result = app.concept.renamePlaylist(cookie, id, trimmed, regular = provider == KG_APP)
                                 if (!result.ok) {
                                     if (result.expired) throw CloudApiException(301, "LOGIN_REQUIRED")
                                     throw java.io.IOException(result.message.ifBlank { "KUGOU_RENAME_FAILED" })
@@ -6307,6 +7621,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     ensureActive()
+                    if (!matchesOwner()) { complete(false); return@launch }
                     account.updateLists(account.profile?.lists.orEmpty().map {
                         if (it.key == row.key) it.copy(name = trimmed) else it
                     }, "已重命名歌单")
@@ -6315,7 +7630,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val name = when (ref.platform) { KG -> "酷狗"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
+                    val name = when (ref.platform) { KG -> "酷狗概念版"; KG_APP -> "酷狗音乐"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
                     noteCloudWriteFailure("${name}重命名歌单失败，请检查网络或稍后重试")
                     complete(false)
                 }
@@ -6354,7 +7669,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val generation = qqGeneration
             viewModelScope.launch {
                 try {
-                    api.qqDeletePlaylist(resolveQqDirId(row))
+                    requireCloudAck(api.qqDeletePlaylist(resolveQqDirId(row)))
                     ensureActive()
                     if (generation != qqGeneration) { complete(false); return@launch }
                     removeCloudPlaylistRow(row)
@@ -6366,23 +7681,27 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     complete(false)
                 }
             }
-        } else if (ref.platform == KG || ref.platform == QS || ref.platform == BD || ref.platform == KW) {
+        } else if (ref.platform == KG || ref.platform == KG_APP || ref.platform == QS || ref.platform == BD || ref.platform == KW) {
             val row = catalogPlaylistRow(ref)
             if (row == null || !catalogExplicitPlaylistAllowed(ref.platform)) { complete(false); return }
             val account = catalogAccount(ref.platform)
+            val epoch = account.loginEpoch
+            fun matchesOwner() = account.loginEpoch == epoch && playlistRef(ref.platform, ref.remote) == ref
             viewModelScope.launch {
                 try {
                     withContext(Dispatchers.IO) {
                         val cookie = catalogVault(app, ref.platform).read()
                         if (cookie.isBlank()) throw CloudApiException(301, "LOGIN_REQUIRED")
+                        check(withContext(Dispatchers.Main.immediate) { matchesOwner() && canWriteCloudPlaylist(ref) })
                         when (ref.platform) {
-                            QS -> SodaClient.deletePlaylist(cookie, sodaDeviceId(), row.id)
-                            BD -> BodianClient.deletePlaylist(app, cookie, row.id)
-                            KW -> KuwoClient.deletePlaylist(app, cookie, row.id)
-                            KG -> {
+                            QS -> requireCloudAck(SodaClient.deletePlaylist(cookie, sodaDeviceId(), row.id))
+                            BD -> requireCloudAck(BodianClient.deletePlaylist(app, cookie, row.id))
+                            KW -> requireCloudAck(KuwoClient.deletePlaylist(app, cookie, row.id))
+                            KG, KG_APP -> {
+                                val provider = ref.platform
                                 val id = row.id.toLongOrNull() ?: throw java.io.IOException("PLAYLIST_ID_INVALID")
                                 if (!app.concept.hasSession(cookie)) throw CloudApiException(301, "LOGIN_REQUIRED")
-                                val result = app.concept.deletePlaylist(cookie, id)
+                                val result = app.concept.deletePlaylist(cookie, id, regular = provider == KG_APP)
                                 if (!result.ok) {
                                     if (result.expired) throw CloudApiException(301, "LOGIN_REQUIRED")
                                     throw java.io.IOException(result.message.ifBlank { "KUGOU_DELETE_FAILED" })
@@ -6392,6 +7711,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     ensureActive()
+                    if (!matchesOwner()) { complete(false); return@launch }
                     account.updateLists(account.profile?.lists.orEmpty().filterNot { it.key == row.key }, "已删除歌单")
                     measuredPlaylists.remove(ref)
                     history.hidePlaylist(ref, false)
@@ -6399,7 +7719,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val name = when (ref.platform) { KG -> "酷狗"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
+                    val name = when (ref.platform) { KG -> "酷狗概念版"; KG_APP -> "酷狗音乐"; QS -> "汽水音乐"; KW -> "酷我"; else -> "波点" }
                     noteCloudWriteFailure("${name}删除歌单失败，请检查网络或稍后重试")
                     complete(false)
                 }
@@ -6500,6 +7820,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     internal fun mutedLikes(ref: PlaylistRef): Set<String> = history.excluded(ref) + if (!isLikes(ref)) emptySet() else when (ref.platform) {
         PROVIDER_QQ -> qqMutedLikes
         KG -> kugouMutedLikes
+        KG_APP -> kugouAppMutedLikes
         else -> emptySet()
     }
 
@@ -6519,6 +7840,23 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         })
     }
 
+    internal fun importLxLists(lists: List<LxPlaylist.Collection>):Int {
+        val existing=history.playlists().toMutableList()
+        val before=existing.size
+        val tracks=linkedMapOf<String,Song>()
+        for(list in lists){
+            val keys=list.songs.map { it.key }
+            if(existing.any { it.name==list.name && it.songKeys==keys })continue
+            existing.add(LocalPlaylist(java.util.UUID.randomUUID().toString(),list.name,keys))
+            list.songs.forEach { tracks.putIfAbsent(it.key,it) }
+        }
+        if(existing.size>before){
+            history.saveWorkshopSongs(tracks.values.filter { history.savedWorkshopSong(it.key)==null })
+            history.savePlaylists(existing)
+        }
+        return existing.size-before
+    }
+
     fun createLocalPlaylistWithSongs(name: String, tracks: List<Song>) {
         val trimmed = name.trim()
         val saved = tracks.filter { !it.cloud || it.isCatalog || it.canRestoreNativeFavorite() }.distinctBy(Song::key)
@@ -6532,6 +7870,10 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     internal fun effectiveKugouLiked(): List<Song> {
         if (!cloudEnabled || !conceptAccount.saved || conceptAccount.profile == null || KG !in settings.value.activePlatforms) return emptyList()
         return kugouLikedSongs.filter { kugouCloudLiked(it.key) }
+    }
+    internal fun effectiveKugouAppLiked(): List<Song> {
+        if (!cloudEnabled || !regularKugouAccount.saved || regularKugouAccount.profile == null || KG_APP !in settings.value.activePlatforms) return emptyList()
+        return kugouAppLikedSongs.filter { kugouAppCloudLiked(it.key) }
     }
 
     /** QQ 音乐云端「我喜欢」中没有被本机取消（覆盖）的曲目。 */
@@ -6561,6 +7903,9 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
         effectiveKugouLiked().forEach { song ->
             // 云端收藏保留完整曲目信息（歌名/歌手/封面），列表与点歌都能解析。
+            if (song.key !in result || result[song.key]?.title.isNullOrBlank()) result[song.key] = song
+        }
+        effectiveKugouAppLiked().forEach { song ->
             if (song.key !in result || result[song.key]?.title.isNullOrBlank()) result[song.key] = song
         }
         effectiveQqLiked().forEach { song ->
@@ -6601,6 +7946,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             ?: likeRefs().firstNotNullOfOrNull { observedLikes[it]?.get(mediaId) }
             ?: effectiveKugouLiked().firstOrNull { it.key == mediaId }
             ?: kugouLikedSongs.firstOrNull { it.key == mediaId }
+            ?: kugouAppLikedSongs.firstOrNull { it.key == mediaId }
             ?: effectiveQqLiked().firstOrNull { it.key == mediaId }
             ?: qqLikedSongs.firstOrNull { it.key == mediaId }
             ?: cloudLikedIds.firstOrNull { "cloud:$it" == mediaId }?.let { id ->
@@ -6725,9 +8071,39 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
+    internal fun historyOwner(id: String): String? = when (id) {
+        "netease" -> account?.userId?.toString()
+        QS, KW -> catalogAccount(id).profile?.id
+        else -> null
+    }
+
+    internal fun recentRows(id: String, local: List<Song>, remote: List<Song>): List<Song> {
+        val hidden = history.hiddenHistory(id, historyOwner(id))
+        return mergeRecentPlays(local, remote, hidden)
+    }
+
+    internal fun removePlayHistory(rows: List<Song>) {
+        if (rows.isEmpty()) return
+        val keys = rows.mapTo(hashSetOf(), Song::key)
+        history.removePlays(rows, ::historyOwner)
+        // Snapshot collections can remain on the navigation stack while another history is open.
+        collectionDestinations.values.filter { isPlayHistory(it.collection.key) }.forEach { destination ->
+            val content = destination.cloud
+            val kept = (content?.songs ?: destination.collection.songs).filterNot { it.key in keys }
+            if (content != null) {
+                content.songs = kept
+                content.total = kept.size
+            }
+            destination.collection = destination.collection.copy(songs = kept,
+                artwork = kept.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty())
+            if (destination.id == activeCollectionId) collection = destination.collection
+        }
+        AppJournal.activity("HISTORY_REMOVE", "count=${keys.size}")
+    }
+
     fun openCloudRecent() {
         val user = account ?: return
-        val initialSongs = cloudRecentSongs
+        val initialSongs = recentRows("netease", emptyList(), cloudRecentSongs)
         val artwork = initialSongs.firstOrNull()?.artwork.orEmpty()
         val content = CloudPlaylistContent(CloudPlaylist(user.userId, tr("recent_played", "最近播放"), initialSongs.size, artwork), "recent")
         if (initialSongs.isNotEmpty()) {
@@ -6746,7 +8122,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (cached != null) {
             cached.trackScope = TrackScope.ALL
-            playCollection(visiblePlaylist(cached), 0, cached)
+            playCollection(visiblePlaylist(cached), content=cached)
             return
         }
         val content = CloudPlaylistContent(playlist)
@@ -6769,7 +8145,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                     rememberSize(ref,content.playlistSize())
                     recordLikes(ref,content.songs,!content.hasMore)
                 }
-                if (visiblePlaylist(content).isNotEmpty()) playCollection(visiblePlaylist(content), 0, content)
+                if (visiblePlaylist(content).isNotEmpty()) playCollection(visiblePlaylist(content), content=content)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -6811,7 +8187,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 val tracks = app.api.heartbeatSongs(liked.id, seed)
                 ensureActive()
                 if (generation != cloudGeneration || originalHeartbeatQueue != null || !settings.value.heartbeatEnabled ||
-                    player.currentMediaItem != startingItem || player.repeatMode != Player.REPEAT_MODE_ONE) return@launch
+                    player.currentMediaItem != startingItem || player.queueMode() != SEQUENTIAL) return@launch
                 if (tracks.isEmpty()) {
                     error = tr("heartbeat_empty", "暂时没有心动推荐")
                     setListRepeat(player)
@@ -6819,11 +8195,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 originalHeartbeatQueue = HeartbeatQueue(List(player.mediaItemCount, player::getMediaItemAt),
                     player.currentMediaItemIndex, player.currentPosition.coerceAtLeast(0), cloudQueue)
+                recommendationQueue?.begin()
                 cloudQueue = null
                 playbackMode = HEARTBEAT_PLAYBACK_MODE
                 setListRepeat(player)
                 knownSongs.putAll(tracks.associateBy { it.key })
-                player.setMediaItems(tracks.map(::mediaItem), 0, 0L)
+                player.setMediaItems(queueItems(tracks), 0, 0L)
                 player.prepare()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -6873,13 +8250,14 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             }
             cancelHeartbeat()
             originalHeartbeatQueue = null
+            detachRecommendations()
             cloudQueue = null
             roamingModeActive = true
             lastExitedRoamingAtMs = 0L
             playbackMode = ROAMING_PLAYBACK_MODE
             setListRepeat(player)
             knownSongs.putAll(tracks.associateBy { it.key })
-            player.setMediaItems(tracks.map(::mediaItem), 0, 0L)
+            player.setMediaItems(queueItems(tracks), 0, 0L)
             player.prepare()
             player.play()
             roamingBatch = emptyList()
@@ -7185,7 +8563,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         cloudDiscoverAlbumsRefreshing = false
         cloudHomeLoading = false
         cloudChartsLoading = false; cloudChartsFailed = false; cloudChartsHydrated = false
-        cloudLikedIds = emptySet(); cloudLikedConfirmed = null; cloudLikesReady = false; observedLikes.clear(); shelfRows.clear(); recentShelves.clear(); clearKugouLiked(); clearQqLiked(); refreshSystemHeart()
+        cloudLikedIds = emptySet(); cloudLikedConfirmed = null; cloudLikesReady = false; observedLikes.clear(); shelfRows.clear(); recentShelves.clear(); clearKugouLiked(); clearKugouAppLiked(); clearQqLiked(); refreshSystemHeart()
         followedArtistStates = emptyMap(); followingArtists.clear()
         cloudHomeItems = emptyList(); cloudDiscoverAlbums = emptyList(); cloudHomeCharts = NeteaseChartCatalog.defaultHomeItems(); cloudChartsByGroup = NeteaseChartCatalog.defaultGroupedItems(); cloudRecommendedPlaylists = emptyList(); cloudFollowedAlbums = emptyList(); cloudRecentSongs = emptyList(); cloudRankPreviewSongs = emptyList(); cloudDailySongs = emptyList(); cloudPublicBanners = emptyList(); cloudHomeFailed = false
         badgeJob?.cancel(); badgeOwner = 0L; checkedAt = 0L; checkingNetease = false
@@ -7747,6 +9125,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun refreshCloudExtras() {
         refreshKugouLiked(force = true)
+        refreshKugouAppLiked(force = true)
         refreshQqLiked(force = true)
         val user = account ?: return
         val generation = cloudGeneration
@@ -7950,8 +9329,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     override fun onCleared() {
-        if(history.mediaOwner?.get()===this) history.mediaOwner=null
+        playbackObservers.removeAll { it.get() == null || it.get() === this }
+        if (ownsPlayback()) history.mediaOwner = playbackObservers.lastOrNull { it.get()?.app === app }
         downloadsPreferences.unregisterOnSharedPreferenceChangeListener(downloadsListener)
+        qualityPrefs.unregisterOnSharedPreferenceChangeListener(qualityListener)
+        catalogPrefs.unregisterOnSharedPreferenceChangeListener(qualityListener)
+        sourcePrefs.unregisterOnSharedPreferenceChangeListener(routeListener)
+        routePrefs.unregisterOnSharedPreferenceChangeListener(routeListener)
         app.contentResolver.unregisterContentObserver(observer)
         controller?.removeListener(listener)
         MediaController.releaseFuture(future)

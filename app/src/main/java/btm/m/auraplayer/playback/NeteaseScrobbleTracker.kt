@@ -184,7 +184,7 @@ internal class NeteaseScrobbleTracker(
                     completed = completed,
                 )
             }.onFailure { err ->
-                Log.w(TAG, "NetEase scrobble failed for song ${session.songId}", err)
+                Log.w(TAG, "NetEase scrobble failed" + " " + btm.m.auraplayer.data.DiagnosticPrivacy.scrub(err.stackTraceToString()))
             }.getOrDefault(false)
             if (ok) {
                 app.neteaseListenStore.markSynced(recordId)

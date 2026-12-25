@@ -36,6 +36,7 @@ class AiffExtractor : Extractor {
 
     private var signed8BitToUnsigned = false
     private var swapFloat32Endian = false
+    private var swapPcmBytes = 0
     private var scratch = ByteArray(0)
     private val parsable = ParsableByteArray()
 
@@ -105,6 +106,20 @@ class AiffExtractor : Extractor {
                 scratch[i + 2] = b1
                 scratch[i + 3] = b0
                 i += 4
+            }
+        } else if (swapPcmBytes > 0) {
+            // DefaultAudioSink/AudioTrack only accept little-endian PCM. Convert big-endian
+            // PCM inside the extractor so AIFF playback does not throw IllegalArgumentException.
+            val width = swapPcmBytes
+            val half = width / 2
+            var i = 0
+            while (i + width <= usable) {
+                for (j in 0 until half) {
+                    val b = scratch[i + j]
+                    scratch[i + j] = scratch[i + width - 1 - j]
+                    scratch[i + width - 1 - j] = b
+                }
+                i += width
             }
         }
 
@@ -189,9 +204,9 @@ class AiffExtractor : Extractor {
                         signed8BitToUnsigned = true
                         C.ENCODING_PCM_8BIT
                     }
-                    16 -> C.ENCODING_PCM_16BIT_BIG_ENDIAN
-                    24 -> C.ENCODING_PCM_24BIT_BIG_ENDIAN
-                    32 -> C.ENCODING_PCM_32BIT_BIG_ENDIAN
+                    16 -> { swapPcmBytes = 2; C.ENCODING_PCM_16BIT }
+                    24 -> { swapPcmBytes = 3; C.ENCODING_PCM_24BIT }
+                    32 -> { swapPcmBytes = 4; C.ENCODING_PCM_32BIT }
                     else -> throw ParserException.createForUnsupportedContainerFeature("Unsupported AIFF bit depth: $sampleBits")
                 }
                 bytesPerFrame = channels * (sampleBits / 8)

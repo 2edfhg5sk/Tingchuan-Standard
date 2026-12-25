@@ -12,6 +12,7 @@ import btm.m.auraplayer.data.BD
 import btm.m.auraplayer.data.BodianClient
 import btm.m.auraplayer.data.CatalogClient
 import btm.m.auraplayer.data.KG
+import btm.m.auraplayer.data.KG_APP
 import btm.m.auraplayer.data.KW
 import btm.m.auraplayer.data.KuwoClient
 import btm.m.auraplayer.data.QS
@@ -52,6 +53,7 @@ internal class PlatformScrobbleTracker(
         val hash: String,
         val mid: String,
         val albumId: Long,
+        val regularKugou: Boolean = false,
     )
 
     private enum class Reason(val wire: String) {
@@ -61,6 +63,7 @@ internal class PlatformScrobbleTracker(
 
     private data class Track(
         val kind: Kind,
+        val regularKugou: Boolean,
         val key: String,
         val rawId: String,
         val numericId: Long,
@@ -95,8 +98,9 @@ internal class PlatformScrobbleTracker(
         ): TrackSpec? {
             if (!key.startsWith("cloud:")) return null
             val url = rawUri.substringBefore('?')
+            val regularKugou = key.startsWith("cloud:kugou_music:") || provider == KG_APP
             val kind = when {
-                key.startsWith("cloud:kugou:") || provider == KG -> Kind.KUGOU
+                key.startsWith("cloud:kugou:") || key.startsWith("cloud:kugou_music:") || provider == KG || provider == KG_APP -> Kind.KUGOU
                 key.startsWith("cloud:qishui:") || provider == QS -> Kind.QISHUI
                 key.startsWith("cloud:bodian:") || provider == BD -> Kind.BODIAN
                 key.startsWith("cloud:kuwo:") || provider == KW -> Kind.KUWO
@@ -110,13 +114,15 @@ internal class PlatformScrobbleTracker(
             var albumId = keyAlbumId
             when (kind) {
                 Kind.KUGOU -> {
-                    // aura://catalog/kugou/<mixSongId>/<hash>
-                    val rest = url.removePrefix("aura://catalog/kugou/")
+                    // aura://catalog/kugou/<mixSongId>/<hash>（普通酷狗为 kugou_music）
+                    val prefix = if (regularKugou) "aura://catalog/kugou_music/" else "aura://catalog/kugou/"
+                    val keyPrefix = if (regularKugou) "cloud:kugou_music:" else "cloud:kugou:"
+                    val rest = url.removePrefix(prefix)
                     val parts = rest.split('/')
                     numericId = parts.getOrNull(0)?.toLongOrNull() ?: 0L
                     hash = (parts.getOrNull(1).orEmpty().takeIf { HASH_PATTERN.matches(it) }
-                        ?: key.removePrefix("cloud:kugou:")).lowercase()
-                    if (hash.isBlank()) hash = key.removePrefix("cloud:kugou:").lowercase()
+                        ?: key.removePrefix(keyPrefix)).lowercase()
+                    if (hash.isBlank()) hash = key.removePrefix(keyPrefix).lowercase()
                     rawId = hash
                     if (albumId <= 0L) albumId = albumRemoteId?.toLongOrNull() ?: 0L
                 }
@@ -137,7 +143,7 @@ internal class PlatformScrobbleTracker(
                 }
             }
             if (rawId.isBlank() && numericId <= 0L && hash.isBlank()) return null
-            return TrackSpec(kind, rawId, numericId, hash, mid, albumId)
+            return TrackSpec(kind, rawId, numericId, hash, mid, albumId, regularKugou)
         }
     }
 
@@ -227,14 +233,14 @@ internal class PlatformScrobbleTracker(
         }
     }
 
-    private fun settingsAllow(kind: Kind): Boolean {
+    private fun settingsAllow(kind: Kind, regularKugou: Boolean = false): Boolean {
         val settings = app.settings.value
         if (settings.cloudDisabled) return false
         return when (kind) {
             Kind.QISHUI -> settings.sodaScrobbleEnabled
             Kind.BODIAN -> settings.bodianScrobbleEnabled
             Kind.QQ -> settings.qqScrobbleEnabled
-            Kind.KUGOU -> settings.kugouScrobbleEnabled
+            Kind.KUGOU -> if (regularKugou) settings.kugouAppScrobbleEnabled else settings.kugouScrobbleEnabled
             Kind.KUWO -> settings.kuwoScrobbleEnabled
         }
     }
@@ -243,7 +249,7 @@ internal class PlatformScrobbleTracker(
     private fun maybeReportStart(session: Track) {
         if (session.startReported) return
         session.startReported = true
-        if (!settingsAllow(session.kind)) return
+        if (!settingsAllow(session.kind, session.regularKugou)) return
         if (session.kind != Kind.QQ && session.kind != Kind.QISHUI) return
         val now = System.currentTimeMillis()
         if (startReportedAt[session.key]?.let { now - it < COOLDOWN_MS } == true) return
@@ -251,7 +257,7 @@ internal class PlatformScrobbleTracker(
         trimMap(startReportedAt, now)
         reportScope.launch {
             gate.withLock {
-                runCatching { reportStart(session) }.onFailure { Log.w(TAG, "start report failed ${session.kind} ${session.key}", it) }
+                runCatching { reportStart(session) }.onFailure { Log.w(TAG, "start report failed ${session.kind}" + " " + btm.m.auraplayer.data.DiagnosticPrivacy.scrub(it.stackTraceToString())) }
             }
         }
     }
@@ -299,7 +305,7 @@ internal class PlatformScrobbleTracker(
         val playedSec = if (totalSec > 0) rawPlayedSec.coerceAtMost(totalSec) else rawPlayedSec
         if (!NeteaseScrobbleTracker.isQualifiedListen(playedSec, totalSec, completed)) return
         session.reported = true
-        if (!settingsAllow(session.kind)) return
+        if (!settingsAllow(session.kind, session.regularKugou)) return
         val wall = System.currentTimeMillis()
         if (lastReportAt[session.key]?.let { wall - it < COOLDOWN_MS } == true) return
         lastReportAt[session.key] = wall
@@ -313,7 +319,7 @@ internal class PlatformScrobbleTracker(
                     .onSuccess { AppJournal.activity("SCROBBLE_DONE", "${session.kind.wire} | ok | ${session.title.take(60)}") }
                     .onFailure {
                         AppJournal.activity("SCROBBLE_FAILED", "${session.kind.wire} | ${it.javaClass.simpleName}")
-                        Log.w(TAG, "report failed ${session.kind} ${session.key}", it)
+                        Log.w(TAG, "report failed ${session.kind}" + " " + btm.m.auraplayer.data.DiagnosticPrivacy.scrub(it.stackTraceToString()))
                     }
             }
         }
@@ -358,7 +364,8 @@ internal class PlatformScrobbleTracker(
                 if (!recentOk) throw java.io.IOException("QQ_RECENT_PLAY_REJECTED")
             }
             Kind.KUGOU -> {
-                val cookie = runCatching { catalogVault(app, KG).read() }.getOrDefault("")
+                val provider = if (session.regularKugou) KG_APP else KG
+                val cookie = runCatching { catalogVault(app, provider).read() }.getOrDefault("")
                 if (cookie.isBlank()) return
                 val bridge = app.concept
                 if (!bridge.hasSession(cookie)) return
@@ -368,7 +375,7 @@ internal class PlatformScrobbleTracker(
                     mix = meta.first
                 }
                 if (mix <= 0L) throw java.io.IOException("KUGOU_MIX_ID_MISSING")
-                val result = bridge.reportPlay(cookie, mix, System.currentTimeMillis() / 1000L)
+                val result = bridge.reportPlay(cookie, mix, System.currentTimeMillis() / 1000L, session.regularKugou)
                 if (!result.ok) throw java.io.IOException(result.message.ifBlank { "KUGOU_HISTORY_REJECTED" })
             }
         }
@@ -433,6 +440,7 @@ internal class PlatformScrobbleTracker(
         val durationMs = (md.durationMs ?: 0L).takeIf { it > 0L } ?: playerDurationMs.coerceAtLeast(0L)
         return Track(
             kind = spec.kind,
+            regularKugou = spec.regularKugou,
             key = key,
             rawId = spec.rawId,
             numericId = spec.numericId,

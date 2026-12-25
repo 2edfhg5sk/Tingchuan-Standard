@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.widget
 
@@ -110,8 +111,10 @@ internal object WidgetPlaybackState {
             isPlaying = false,
             upcoming = emptyList(),
         )
-        val upcoming = resolveSequentialUpcomingIndices(index, count, repeatMode, limit = 2)
-            .mapNotNull { idx -> readPersistedTrack(prefs, idx) }
+        val indices = if(shuffleEnabled) persistedShuffleUpcoming(index,count,
+            prefs.getInt("shuffle.next",-1),prefs.getInt("shuffle.second",-1))
+            else resolveSequentialUpcomingIndices(index, count, repeatMode, limit = 2)
+        val upcoming = indices.mapNotNull { idx -> readPersistedTrack(prefs, idx) }
         val favorites = readFavorites(context)
         val isFav = current.songKey.isNotBlank() && current.songKey in favorites
         val position = prefs.getLong("position", 0L).coerceAtLeast(0L)

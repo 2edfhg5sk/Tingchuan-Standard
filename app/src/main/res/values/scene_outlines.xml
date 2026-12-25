@@ -1,0 +1,35 @@
+<resources>
+    <!-- Shared contours for full-color and themed launcher icons, system launch and Compose. -->
+    <string name="tc_flow_0" translatable="false">M117 172 C123 131 159 107 194 107 C162 188 218 320 82 348 C110 297 104 245 117 172 Z</string>
+    <string name="tc_flow_0_edge" translatable="false">M117 172 C123 131 159 107 194 107 C174 156 188 228 166 276 C165 205 142 200 112 209 Z</string>
+    <string name="tc_flow_1" translatable="false">M218 143 C223 80 281 79 337 97 C379 110 403 140 414 182 C380 161 338 156 307 174 C283 224 331 323 258 380 L196 351 C236 291 190 237 218 143 Z</string>
+    <string name="tc_flow_1_edge" translatable="false">M218 143 C223 80 281 79 337 97 C379 110 403 140 414 182 C346 104 233 169 212 215 Q210 181 218 143 Z</string>
+    <string name="tc_flow_2" translatable="false">M336 256 C346 230 376 211 416 202 C389 270 453 375 307 414 C346 360 314 312 336 256 Z</string>
+    <string name="tc_flow_2_edge" translatable="false">M336 256 C346 230 376 211 416 202 C399 242 414 279 401 330 C393 257 363 262 329 289 Z</string>
+    <string name="tc_flow_3" translatable="false">M143 384 C142 341 214 296 287 306 C278 331 300 371 256 401 C219 425 143 438 143 384 Z</string>
+    <string name="tc_flow_3_edge" translatable="false">M143 384 C142 341 214 296 287 306 L286 323 C215 321 164 359 145 395 Z</string>
+    <string name="tc_echo_0" translatable="false">M122 131 C149 96 197 114 187 152 C178 183 138 226 153 280 C165 321 110 346 93 304 C70 246 85 180 122 131 Z</string>
+    <string name="tc_echo_0_edge" translatable="false">M133 149 Q146 134 152 151 C116 203 106 254 125 294 Q118 304 112 293 C93 239 106 190 133 149 Z</string>
+    <string name="tc_echo_1" translatable="false">M218 130 C218 102 243 80 277 86 C322 94 359 109 386 141 C410 171 379 197 352 184 L303 164 L293 354 L212 360 Z</string>
+    <string name="tc_echo_1_edge" translatable="false">M229 127 C235 92 286 93 337 119 C282 110 246 128 228 196 Z</string>
+    <string name="tc_echo_2" translatable="false">M349 237 C348 199 405 191 417 229 C431 282 411 345 370 385 C342 412 301 394 312 358 C329 320 361 304 349 237 Z</string>
+    <string name="tc_echo_2_edge" translatable="false">M378 232 Q388 223 391 238 C399 292 366 347 334 370 Q329 357 346 335 C367 303 384 265 378 232 Z</string>
+    <string name="tc_echo_3" translatable="false">M143 351 C143 309.6 176.6 276 218 276 C259.4 276 293 309.6 293 351 C293 392.4 259.4 426 218 426 C176.6 426 143 392.4 143 351 Z</string>
+    <string name="tc_echo_3_edge" translatable="false">M171 350 C179 299 235 296 254 319 C228 309 185 325 171 350 Z</string>
+    <string name="tc_haze_0" translatable="false">M118 167 C148 99 207 111 186 172 C160 247 209 302 127 348 C101 363 72 343 92 313 C143 239 92 228 118 167 Z</string>
+    <string name="tc_haze_0_edge" translatable="false">M118 167 C148 99 207 111 186 172 C174 206 179 242 175 258 C156 246 130 251 115 268 C124 223 100 211 118 167 Z</string>
+    <string name="tc_haze_1" translatable="false">M221 144 C253 49 396 86 413 166 C418 190 398 196 366 181 C333 166 300 175 293 218 C284 269 330 341 232 388 L197 318 C257 264 196 214 221 144 Z</string>
+    <string name="tc_haze_1_edge" translatable="false">M221 144 C253 49 396 86 413 166 C344 98 257 149 218 208 Q210 174 221 144 Z</string>
+    <string name="tc_haze_2" translatable="false">M341 262 C356 199 426 202 409 260 C387 314 419 374 343 405 C305 421 289 389 308 363 C337 324 326 303 341 262 Z</string>
+    <string name="tc_haze_2_edge" translatable="false">M341 262 C356 199 426 202 409 260 C401 282 399 304 396 321 Q365 289 334 303 Q335 285 341 262 Z</string>
+    <string name="tc_haze_3" translatable="false">M147 360 C147 323 177 293 214 293 C251 293 281 323 281 360 C281 397 251 427 214 427 C177 427 147 397 147 360 Z</string>
+    <string name="tc_haze_3_edge" translatable="false">M147 360 C147 323 177 293 214 293 C251 293 281 323 281 360 C232 325 186 386 147 360 Z</string>
+    <string name="tc_ink_0" translatable="false">M140 123 Q167 108 195 133 L183 158 C175 260 165 337 75 371 C127 303 97 254 131 157 L126 150 Z</string>
+    <string name="tc_ink_0_edge" translatable="false">M135 217 L145 175 L135 282 L129 291 Z M158 196 L165 174 L149 285 Z</string>
+    <string name="tc_ink_1" translatable="false">M229 110 L263 87 Q339 83 407 146 L403 153 L426 178 Q350 148 296 186 L282 314 L273 354 L251 383 L206 349 Q235 218 225 158 L209 133 Z</string>
+    <string name="tc_ink_1_edge" translatable="false">M230 133 Q290 80 383 147 Q306 111 230 153 Z M244 179 L249 193 L231 279 Z</string>
+    <string name="tc_ink_2" translatable="false">M360 229 L401 203 L410 212 L400 227 Q422 337 328 413 L332 398 L303 419 Q349 310 345 246 Z</string>
+    <string name="tc_ink_2_edge" translatable="false">M358 256 L370 233 L356 327 L351 341 Z M380 252 L387 249 L376 287 Z</string>
+    <string name="tc_ink_3" translatable="false">M139 346 Q148 326 173 323 L254 300 Q276 298 277 318 L269 393 Q268 407 243 413 L154 429 Q130 428 131 407 Z</string>
+    <string name="tc_ink_3_edge" translatable="false">M159 351 L175 345 L169 395 L152 407 L159 382 Z M199 342 L215 336 L210 388 L193 397 Z M235 331 L251 325 L244 384 L227 393 Z</string>
+</resources>

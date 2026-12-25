@@ -56,16 +56,106 @@ internal class JournalFile(private val file: File, private val limit: Int = 3 * 
     fun clear() { if (file.exists()) file.writeText("") }
 }
 
+// Preserve old filter positions while keeping the two Kugou clients separate.
+internal val journalPlatforms=listOf("netease","qq","kugou","qishui","kuwo","bodian","mix","local","kugou_music")
+
 internal object AppJournal {
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val pending = DiagnosticBuffer()
+    private val available = Channel<Unit>(Channel.CONFLATED)
+    private val writeLock = Any()
+    private val providers=journalPlatforms.toSet()
+    private val mirrorTags = setOf("SOURCE_EXCEPTION","SOURCE_CAPABILITY","SOURCE_TEST","SOURCE_PROBE","SOURCE_FALLBACK")
+    @Volatile private var workerFailures=0L
+    private fun submit(row: DiagnosticBuffer.Entry):Boolean {
+        if(!pending.add(row))return false
+        available.trySend(Unit)
+        return true
+    }
+
+    // Fence both source and journal entries before freezing the feedback attachment.
+    suspend fun flushForExport(): Boolean {
+        if (file == null) return false
+        val result = CompletableDeferred<Boolean>()
+        if (!submit(DiagnosticBuffer.Entry("","",0L,0,important=true,fence=result)))return false
+        return withTimeoutOrNull(3000L) { result.await() } ?: false
+    }
+    fun stats() = pending.stats()+" writeErrors=$workerFailures sourceWriteErrors=${MusicSourceLog.writeFailures}"
+
+    // Avoid slicing through an untrusted header, URL userinfo or a quoted credential.
+    private fun bounded(text:String, limit:Int)=if(text.length<=limit)text else "[超长内容已略去] chars=${text.length}"
+    private fun clean(text:String) = DiagnosticPrivacy.scrub(text).replace('\r',' ').replace('\n',' ')
+        .replace('\t',' ').filter { it>=' ' }.trim()
+    private fun remember(line:String) = synchronized(recent) {
+        if(recent.size>=128) recent.removeFirst()
+        recent.addLast(line)
+    }
+    private fun storeBatch(batch:List<DiagnosticBuffer.Entry>, stamp:SimpleDateFormat) {
+        val journal=ArrayList<String>(batch.size)
+        val sources=ArrayList<String>()
+        val auth=ArrayList<String>()
+        val pid=Process.myPid()
+        var ok=false
+        try {
+            for(row in batch) {
+                if(row.fence!=null)continue
+                val time=stamp.format(Date(row.at))
+                val payload=if(row.tag.isEmpty())row.detail else {
+                    val tag=row.tag.uppercase(Locale.US).filter { it in 'A'..'Z' || it in '0'..'9' || it=='_' }
+                        .take(32).ifBlank { "EVENT" }
+                    val text=clean(row.detail)
+                    if(row.source) {
+                        sources.add("$time $tag sid=${MusicSourceLog.session} pid=$pid tid=${row.tid} $text")
+                        if(!row.important && tag !in mirrorTags)continue
+                    }
+                    if (tag=="AUTH_DETAIL" || tag=="AUTH_STAGE")auth.add("$time $text")
+                    val short=if(row.source) "sid=${MusicSourceLog.session} $text" else text
+                    "ACTIVITY $tag" + if(short.isEmpty()) "" else " "+short.take(320)
+                }
+                val line="${time.substring(5)} $pid ${row.tid} ${row.level} AuraJournal: $payload"
+                journal.add(line)
+                remember(line)
+                if(BuildConfig.DEBUG && row.important)runCatching { android.util.Log.i("AuraJournal",payload) }
+            }
+            file?.appendBatch(journal)
+            ok=MusicSourceLog.appendBatch(sources)
+            AppLogManager.appendAuth(auth)
+            if(journal.isNotEmpty())wake.trySend(Unit)
+        } catch(_:Exception){workerFailures++;ok=false}
+        finally {
+            if(batch.any { it.fence!=null }) {
+                val done=checkpoint() && ok
+                batch.forEach { it.fence?.complete(done) }
+            }
+        }
+    }
+    private suspend fun consume() {
+        val stamp=SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        for(signal in available) {
+            delay(16L)
+            while(currentCoroutineContext().isActive) {
+                val count=synchronized(writeLock) {
+                    val batch=pending.take(48)
+                    if(batch.isNotEmpty()) storeBatch(batch,stamp)
+                    batch.size
+                }
+                if (count<48)break
+                yield()
+            }
+        }
+    }
     private val recent = ArrayDeque<String>()
     @Volatile private var file: DurableJournal? = null
 
     @Synchronized fun start(context: Context) {
         if (file != null) return
         val app = context.applicationContext
+        MusicSourceLog.init(app)
         file = DurableJournal(app.filesDir.resolve("aura-logs/events.log"))
+        // Journal appends are queued off the main thread; high-frequency playback/cloud
+        // activity must never block UI rendering or input on low-end devices.
+        io.launch { consume() }
         record(AppEvent.START, number = BuildConfig.VERSION_CODE)
         io.launch { for (signal in wake) { delay(750); checkpoint() } }
         io.launch {
@@ -82,71 +172,82 @@ internal object AppJournal {
                         ApplicationExitInfo.REASON_ANR, ApplicationExitInfo.REASON_LOW_MEMORY)
                     record(if(abnormal) AppEvent.PREVIOUS_EXIT else AppEvent.PROCESS_EXIT,number=exit.reason,at=exit.timestamp)
                 }
-                if(history.isNotEmpty() && checkpoint())prefs.edit().putLong("exit",history.last().timestamp).apply()
+                if(history.isNotEmpty() && flushForExport())prefs.edit().putLong("exit",history.last().timestamp).apply()
             }
         }
     }
 
-    @Synchronized fun record(event: AppEvent, provider: String = "", number: Int? = null,
+    fun record(event: AppEvent, provider: String = "", number: Int? = null,
                              at: Long = System.currentTimeMillis()) {
         emit(event,provider,number,at,"")
     }
 
-    @Synchronized fun navigation(route:String) {
+    fun navigation(route:String) {
         val page=route.substringBefore(':').substringBefore('?').substringBefore('/')
         val safe=diagnosticPage(page)
         emit(AppEvent.NAV_OPEN,"",null,System.currentTimeMillis(),safe)
     }
 
     @Synchronized fun crash(error:Throwable) {
-        record(AppEvent.UNCAUGHT)
-        for(frame in failureSummary(error))emit(AppEvent.CRASH_FRAME,"",null,System.currentTimeMillis(),frame)
+        emit(AppEvent.UNCAUGHT,"",null,System.currentTimeMillis(),"",immediate=true)
+        for(frame in failureSummary(error))emit(AppEvent.CRASH_FRAME,"",null,System.currentTimeMillis(),frame,immediate=true)
         checkpoint()
     }
 
-    private fun emit(event:AppEvent,provider:String,number:Int?,at:Long,detail:String) {
+    private fun emit(event:AppEvent,provider:String,number:Int?,at:Long,detail:String,immediate:Boolean=false) {
         if (file == null) return
-        val time = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date(at))
         val level = when (event) {
             AppEvent.UNCAUGHT, AppEvent.CRASH_FRAME, AppEvent.DOWNLOAD_FAILED, AppEvent.BT_WEB_FAILED, AppEvent.BT_LOAD_FAILED, AppEvent.PLAYBACK_FAILED, AppEvent.SOURCE_FAILED, AppEvent.MATCH_FAILED, AppEvent.TAGS_FAILED, AppEvent.TAGS_WRITE_FAILED -> 'E'
             AppEvent.RECOVERY_OPEN, AppEvent.BT_WEB_DENIED, AppEvent.CATALOG_DENIED, AppEvent.SOURCE_REJECTED, AppEvent.UPDATE_FAILED, AppEvent.CAST_FAILED, AppEvent.WARM_FAILED, AppEvent.PAGE_FAILED, AppEvent.PREVIOUS_EXIT -> 'W'
             else -> 'I'
         }
-        val source = provider.takeIf { it in listOf("netease", "qq", "kugou", "qishui", "kuwo", "bodian", "mix", "local") }
-        val line = "$time ${Process.myPid()} ${Process.myTid()} $level AuraJournal: ${event.name}" +
-            (source?.let { " $it" } ?: "") + (number?.let { " $it" } ?: "") +
+        val source = provider.takeIf { it in providers }
+        val payload = event.name + (source?.let { " $it" } ?: "") + (number?.let { " $it" } ?: "") +
             if(detail.isEmpty()) "" else " #$detail"
-        if (recent.size >= 128) recent.removeFirst()
-        recent.addLast(line)
-        file?.append(line)
-        wake.trySend(Unit)
+        if(immediate) {
+            // Only the uncaught-exception handler may bypass the asynchronous writer.
+            val time=SimpleDateFormat("MM-dd HH:mm:ss.SSS",Locale.US).format(Date(at))
+            val line="$time ${Process.myPid()} ${Process.myTid()} $level AuraJournal: $payload"
+            remember(line)
+            runCatching { file?.append(line) }
+            return
+        }
+        val important=level!='I' || event==AppEvent.START || event==AppEvent.SOURCE_READY ||
+            event==AppEvent.SOURCE_SWITCH || event==AppEvent.QUALITY_REQUEST || event==AppEvent.PLAYBACK_ITEM
+        submit(DiagnosticBuffer.Entry("",payload,at,Process.myTid(),level,important=important))
     }
 
-    /**
-     * 自由格式活动记录（页面跳转、播放控制、搜索、收藏、歌单、登录、云端回写等）。
-     * [tag] 仅保留字母/数字/下划线；[detail] 去除换行/制表符/控制字符并截断，避免破坏诊断导出格式。
-     */
-    @Synchronized fun activity(tag: String, detail: String = "", at: Long = System.currentTimeMillis()) {
-        val target = file ?: return
-        val cleanTag = tag.uppercase(Locale.US).filter { it in 'A'..'Z' || it in '0'..'9' || it == '_' }.take(32).ifBlank { "EVENT" }
-        val cleanDetail = detail.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ')
-            .filter { it >= ' ' }.trim().take(240)
-        val time = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date(at))
-        val line = "$time ${Process.myPid()} ${Process.myTid()} I AuraJournal: ACTIVITY $cleanTag" +
-            (if (cleanDetail.isNotEmpty()) " $cleanDetail" else "")
-        if (recent.size >= 128) recent.removeFirst()
-        recent.addLast(line)
-        target.append(line)
-        runCatching { android.util.Log.i("AuraJournal", "ACTIVITY $cleanTag" + (if (cleanDetail.isNotEmpty()) " $cleanDetail" else "")) }
-        wake.trySend(Unit)
+    fun activity(tag:String,detail:String="",at:Long=System.currentTimeMillis()) {
+        if(file==null)return
+        val warning=tag.endsWith("_ERROR") || tag.endsWith("_GAP") || tag.endsWith("_ERROR_DETAIL") ||
+            tag.endsWith("_FAILED_DETAIL")
+        val important=warning || tag=="LOCK_PLAYER" || tag=="CAPSULE_MOTION" || tag=="PLAY_FLOW" || tag=="QUEUE_MODE" || tag=="QUALITY_RESULT" || tag=="QUALITY_PLAN" ||
+              tag=="SKIP_COMMIT" || tag=="SKIP_SERVICE" || tag=="DLNA_DEVICE"
+        submit(DiagnosticBuffer.Entry(tag.take(48),bounded(detail,1536),at,Process.myTid(),if(warning)'W' else 'I',important=important))
     }
-
-    @Synchronized fun breadcrumbs() = recent.toList()
+    fun source(tag:String,detail:String,important:Boolean) {
+        if(file==null)return
+        submit(DiagnosticBuffer.Entry(tag.take(48),bounded(detail,if(important)4096 else 2048),
+            System.currentTimeMillis(),Process.myTid(),source=true,important=important))
+    }
+    fun breadcrumbs() = synchronized(recent){recent.toList()}
     fun checkpoint() = file?.checkpoint() ?: false
     fun warning() = file?.warning().orEmpty()
     fun read():List<String> = file?.read() ?: breadcrumbs()
-    @Synchronized fun clear():Boolean = runCatching {
+    fun clear():Boolean = synchronized(writeLock) { runCatching {
+        pending.reset()
         checkNotNull(file).clear()
-        recent.clear()
-    }.isSuccess
+        AppLogManager.clearMusicLog()
+        MusicSourceLog.clear()
+        synchronized(recent){recent.clear()}
+        workerFailures=0
+    }.isSuccess }
+}
+
+/** Sanitizes a diagnostic detail: keeps paths and causes, drops URL queries and known secrets. */
+internal fun diagnosticDetail(raw: String?): String {
+    if (raw.isNullOrBlank()) return ""
+    val clean = raw.replace(Regex("""(https?://[^\s?#]+)[?#][^\s]*"""), "$1")
+    return runCatching { AppLogManager.redactSensitiveText(clean) }.getOrDefault("[脱敏失败]")
+        .replace('\n', ' ').replace('\r', ' ').replace('\t', ' ').trim().take(220)
 }

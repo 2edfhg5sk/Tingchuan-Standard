@@ -62,7 +62,7 @@ internal object MvResolver {
                         if (data != null && parseBodianMvInfo(data, id) != null) MvAvailability.AVAILABLE else MvAvailability.UNAVAILABLE
                     }
                 }
-                KG -> {
+                KG, KG_APP -> {
                     val hash = kugouAudioHash(song) ?: return@withContext MvAvailability.UNAVAILABLE
                     val info = kugouGetJson("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash")
                         ?: return@withContext MvAvailability.UNKNOWN
@@ -111,7 +111,7 @@ internal object MvResolver {
                     PROVIDER_QQ -> resolveQqById(app, id, title, artist, cover, durationMs)
                     "netease" -> resolveNeteaseById(app, id, title, artist, cover, durationMs, preferred)
                     KW -> resolveKuwoById(id, title, artist, cover, durationMs)
-                    KG -> resolveKugouById(app, id, title, artist, cover, durationMs)
+                    KG, KG_APP -> resolveKugouById(app, id, title, artist, cover, durationMs, provider)
                     else -> MvResult.Unsupported
                 }
             } catch (e: CloudApiException) {
@@ -231,7 +231,7 @@ internal object MvResolver {
     }
 
     private fun resolveKugouById(
-        app: AuraApplication, mvId: String, title: String, artist: String, cover: String, durationMs: Long,
+        app: AuraApplication, mvId: String, title: String, artist: String, cover: String, durationMs: Long, provider: String = KG,
     ): MvResult {
         val hashes: List<Pair<String, Int>> = if (KUGOU_HASH.matches(mvId)) {
             listOf(mvId to 0)
@@ -246,7 +246,7 @@ internal object MvResolver {
             if (json == null) { lastFailed = true; continue }
             val video = parseKugouMv(json) ?: continue
             return MvResult.Ready(video.copy(
-                provider = KG, id = mvId,
+                provider = provider, id = mvId,
                 title = video.title.ifBlank { title },
                 artist = video.artist.ifBlank { artist },
                 cover = video.cover.ifBlank { cover },
@@ -275,7 +275,7 @@ internal object MvResolver {
                     "netease" -> resolveNetease(app, song, preferred)
                     KW -> resolveKuwo(song)
                     BD -> resolveBodian(app, song)
-                    KG -> resolveKugou(song)
+                    KG, KG_APP -> resolveKugou(song)
                     QS -> resolveQishui(app, song)
                     else -> MvResult.Unsupported
                 }
@@ -414,10 +414,12 @@ internal object MvResolver {
     // ---- 酷狗 ----
 
     private fun kugouAudioHash(song: Song): String? {
-        val rest = song.uri.removePrefix("aura://catalog/kugou/").substringBefore('?')
+        val prefix = if (song.provider == KG_APP) "aura://catalog/kugou_music/" else "aura://catalog/kugou/"
+        val keyPrefix = if (song.provider == KG_APP) "cloud:kugou_music:" else "cloud:kugou:"
+        val rest = song.uri.removePrefix(prefix).substringBefore('?')
         val parts = rest.split('/')
         parts.getOrNull(1)?.trim()?.takeIf { KUGOU_HASH.matches(it) }?.let { return it }
-        song.key.removePrefix("cloud:kugou:").trim().takeIf { KUGOU_HASH.matches(it) }?.let { return it }
+        song.key.removePrefix(keyPrefix).trim().takeIf { KUGOU_HASH.matches(it) }?.let { return it }
         return null
     }
 
@@ -441,6 +443,7 @@ internal object MvResolver {
             ?: return MvResult.Failed("kugou_mv")
         val video = parseKugouMv(mvJson) ?: return MvResult.Unsupported
         return MvResult.Ready(video.copy(
+            provider = if (song.provider == KG_APP) KG_APP else KG,
             title = video.title.ifBlank { song.title },
             artist = video.artist.ifBlank { song.artist },
         ))

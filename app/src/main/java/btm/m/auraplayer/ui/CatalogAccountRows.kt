@@ -34,6 +34,17 @@ import kotlinx.coroutines.launch
 }
 
 @Composable internal fun CatalogAccountRows(model:AuraViewModel,id:String, open: ((String) -> Unit)? = null) {
+    if(id==KG_APP) {
+        val state by model.app.workshop.state.collectAsState()
+        if(!state.kugouPluginEnabled) {
+            Preference("酷狗音乐", "前往工坊安装或启用酷狗音乐插件") { open?.invoke("aura_workshop") }
+            return
+        }
+        if(id !in model.settings.value.activePlatforms) {
+            Preference("启用酷狗音乐","已停用 · 保留账号") { model.updateSettings { it.enablePlatform(id,true) } }
+            return
+        }
+    }
     val account=model.catalogAccount(id)
     val me=account.profile
     val label=sourceLabel(id)
@@ -47,9 +58,9 @@ import kotlinx.coroutines.launch
             account.message.isNotBlank() -> account.message + " · 点按刷新"
             else -> "同步账号与歌单"
         },ready,startAction={ if(!me?.avatar.isNullOrBlank()) Artwork(me?.avatar.orEmpty(),androidx.compose.ui.Modifier.padding(end=12.dp).size(44.dp),cornerRadius=22.dp) }) { account.refresh() }
-        if (me!=null && id==QS) {
+        if (me!=null && (id==QS || id==KG_APP)) {
             Preference("会员权益", when(me.member) {
-                true -> "汽水会员有效" + me.expires.takeIf { it.isNotBlank() }?.let { " · 到期 $it" }.orEmpty()
+                true -> "${if(id==KG_APP) "酷狗" else "汽水"}会员有效" + me.expires.takeIf { it.isNotBlank() }?.let { " · 到期 $it" }.orEmpty()
                 false -> "非会员"
                 null -> "暂未获取会员信息"
             }, false) {}
@@ -107,7 +118,7 @@ import kotlinx.coroutines.launch
             SwitchPreference("自动领取每日会员","每天首次打开时按北京时间检查并尝试领取，仅对当前账号生效；安全验证当天暂停。",account.automatic,ready) {
                 if (it) confirmAuto=true else account.changeAutomatic(false)
             }
-            Preference("歌单与收藏", "云端歌单仅供读取。收藏和添加歌曲只保存在本机，不会改动酷狗账号。", false) {}
+            Preference("歌单与收藏", "登录后可同步酷狗收藏，云端歌单的可编辑范围以账号权限为准。", false) {}
         }
         Preference("重新登录", "授权成功后切换账号",ready) { login=true }
         Preference("退出登录", "移除本机授权，保留本机收藏") { logout=true }
@@ -122,6 +133,13 @@ import kotlinx.coroutines.launch
 @Composable internal fun CatalogSignIn(account: CatalogAccount, close: () -> Unit) {
     if (account.id == QS) {
         SodaLoginSheet(account, close)
+        return
+    }
+    if (account.id == KG_APP) {
+        val revision = remember(account) { account.revision }
+        QrLoginSheet(account, close, "酷狗音乐 App 扫码登录",
+            "请用酷狗音乐扫一扫，在手机上确认授权", "酷狗音乐登录成功",
+            { account.kugouCode() }, { account.verifyConcept(it,revision,regular=true) })
         return
     }
     if (account.id == KG) {

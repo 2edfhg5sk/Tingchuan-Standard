@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.data
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -38,6 +40,9 @@ internal data class MotionPhotoInfo(
 }
 
 internal object MotionPhotoSupport {
+    // Adjacent tabs may briefly display the same banner. Publish each cache file atomically once.
+    private val extracting=Mutex()
+    private val reversing=Mutex()
     private const val CACHE_DIR_NAME = "motion-banners"
     private const val MAX_CACHE_ENTRIES = 16
     private const val MAX_REVERSE_FRAME_EDGE = 960
@@ -137,7 +142,10 @@ internal object MotionPhotoSupport {
         inspect(uriOrPath)
     }
 
-    suspend fun resolveOrExtractVideoFile(context: Context, uriOrPath: String): File? = withContext(Dispatchers.IO) {
+    suspend fun resolveOrExtractVideoFile(context: Context, uriOrPath: String): File? =
+        extracting.withLock { extractVideo(context,uriOrPath) }
+
+    private suspend fun extractVideo(context:Context,uriOrPath:String):File? = withContext(Dispatchers.IO) {
         val sourceFile = resolveLocalFile(uriOrPath) ?: return@withContext null
         val info = inspect(uriOrPath)
         if (info.kind != MotionMediaKind.EMBEDDED_VIDEO || info.videoLength <= 0L) {
@@ -190,17 +198,27 @@ internal object MotionPhotoSupport {
      * Builds or returns a compact disk-backed JPEG frame pack (`AREV`) sorted in forward capture
      * order so reverse playback steps `[count - 1 downTo 0]` at native speed using bounded RAM.
      */
-    suspend fun resolveOrBuildReversePack(context: Context, videoFile: File): File? = withContext(Dispatchers.IO) {
+    suspend fun resolveOrBuildReversePack(context: Context, videoFile: File): File? =
+        reversing.withLock { buildReversePack(context,videoFile) }
+
+    /** The extracted mp4 is already named after the source revision and byte range. Its modification
+     * time is touched for eviction on every visit, so using it here would rebuild the same pack. */
+    internal fun reversePackName(dir:File,video:File):String {
+        val extracted=video.parentFile==dir && video.name.matches(Regex("[0-9a-f]{24}[.]mp4"))
+        val id=if(extracted)video.nameWithoutExtension else cacheKey(video,0L,video.length())
+        return "$id.revpack"
+    }
+
+    private suspend fun buildReversePack(context:Context,videoFile:File):File? = withContext(Dispatchers.IO) {
         if (!videoFile.isFile) return@withContext null
         val dir = cacheDirectory(context)
-        val key = cacheKey(videoFile, 0L, videoFile.length())
-        val target = File(dir, "$key.revpack")
+        val target = File(dir, reversePackName(dir,videoFile))
         if (target.isFile && target.length() > 16L) {
             target.setLastModified(System.currentTimeMillis())
             return@withContext target
         }
 
-        val temp = File(dir, "$key.revpack.tmp")
+        val temp = File(dir, target.name+".tmp")
         val built = runCatching {
             val retriever = MediaMetadataRetriever()
             try {
@@ -213,24 +231,26 @@ internal object MotionPhotoSupport {
                 val targetFps = 24f
                 val desiredFrames = ((durationMs / 1000f) * targetFps).roundToInt()
                     .coerceIn(12, MAX_REVERSE_FRAMES)
-                val frames = extractSampledFrames(retriever, durationMs, rawFrameCount, desiredFrames)
-                if (frames.isEmpty()) return@runCatching null
-
+                // Compress as we decode. Keeping a full burst of 4K frames in RAM can exhaust the app heap.
+                var written=0
                 DataOutputStream(FileOutputStream(temp).buffered()).use { out ->
                     out.writeBytes("AREV")
-                    out.writeInt(frames.size)
-                    val baos = ByteArrayOutputStream(64 * 1024)
-                    frames.forEach { (ptsMs, bitmap) ->
-                        baos.reset()
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-                        val bytes = baos.toByteArray()
-                        out.writeLong(ptsMs)
-                        out.writeInt(bytes.size)
-                        out.write(bytes)
-                        bitmap.recycle()
+                    out.writeInt(0)
+                    val buffer=ByteArrayOutputStream(64*1024)
+                    extractSampledFrames(retriever,durationMs,rawFrameCount,desiredFrames) { pts,bitmap ->
+                        try {
+                            buffer.reset()
+                            if (bitmap.compress(Bitmap.CompressFormat.JPEG,82,buffer)) {
+                                out.writeLong(pts)
+                                out.writeInt(buffer.size())
+                                buffer.writeTo(out)
+                                written++
+                            }
+                        } finally { bitmap.recycle() }
                     }
-                    out.flush()
                 }
+                if (written<2) { temp.delete();return@runCatching null }
+                RandomAccessFile(temp,"rw").use { it.seek(4);it.writeInt(written) }
                 if (temp.length() > 16L && temp.renameTo(target)) {
                     pruneCacheDirectory(dir)
                     target
@@ -249,55 +269,31 @@ internal object MotionPhotoSupport {
     }
 
     private fun extractSampledFrames(
-        retriever: MediaMetadataRetriever,
-        durationMs: Long,
-        rawFrameCount: Int,
-        desiredFrames: Int,
-    ): List<Pair<Long, Bitmap>> {
-        val result = ArrayList<Pair<Long, Bitmap>>(desiredFrames)
-        if (rawFrameCount in 2..MAX_REVERSE_FRAMES * 3) {
-            val step = (rawFrameCount.toFloat() / desiredFrames.toFloat()).coerceAtLeast(1f)
-            val batchParams = MediaMetadataRetriever.BitmapParams().apply {
-                preferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val indices = (0 until desiredFrames).map { i ->
-                (i * step).roundToInt().coerceIn(0, rawFrameCount - 1)
-            }.distinct()
-            if (indices.isNotEmpty() && step <= 1.25f) {
-                var pos = 0
-                while (pos < indices.size) {
-                    val count = min(10, indices.size - pos)
-                    val batch = runCatching {
-                        retriever.getFramesAtIndex(indices[pos], count, batchParams)
-                    }.getOrNull().orEmpty()
-                    if (batch.isEmpty()) break
-                    batch.forEachIndexed { offset, bmp ->
-                        val frameIdx = indices[pos + offset]
-                        val ptsMs = ((frameIdx.toFloat() / (rawFrameCount - 1).coerceAtLeast(1)) * durationMs).toLong()
-                        result.add(ptsMs to downscaleForReverse(bmp))
-                    }
-                    pos += batch.size
+        retriever:MediaMetadataRetriever, durationMs:Long, rawFrameCount:Int, desiredFrames:Int,
+        accept:(Long,Bitmap)->Unit,
+    ) {
+        val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        val count=if(rawFrameCount>1) min(rawFrameCount,desiredFrames) else desiredFrames
+        // Batches are safe only when they align one-to-one with the requested time samples.
+        var index=0
+        if (count==rawFrameCount && width in 1..1920 && height in 1..1920) {
+            val params=MediaMetadataRetriever.BitmapParams().apply { preferredConfig=Bitmap.Config.ARGB_8888 }
+            val batchSize=(10*1024*1024/(width*height*4)).coerceIn(1,10)
+            while(index<count) {
+                val batch=runCatching { retriever.getFramesAtIndex(index,min(batchSize,count-index),params) }.getOrNull().orEmpty()
+                if (batch.isEmpty())break
+                for(bmp in batch) {
+                    accept((index++ * durationMs)/count,downscaleForReverse(bmp))
                 }
-                if (result.size >= desiredFrames / 2) return result
-                result.forEach { it.second.recycle() }
-                result.clear()
             }
         }
-
-        for (i in 0 until desiredFrames) {
-            val ptsMs = if (desiredFrames <= 1) 0L else (i * durationMs) / (desiredFrames - 1)
-            val ptsUs = ptsMs * 1000L
-            val bmp = runCatching {
-                retriever.getScaledFrameAtTime(
-                    ptsUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST,
-                    MAX_REVERSE_FRAME_EDGE,
-                    MAX_REVERSE_FRAME_EDGE,
-                )
-            }.getOrNull() ?: continue
-            result.add(ptsMs to downscaleForReverse(bmp))
+        while (index<count) {
+            val time=(index++ * durationMs)/count
+            val bitmap=runCatching { retriever.getScaledFrameAtTime(time*1000L,
+                MediaMetadataRetriever.OPTION_CLOSEST,MAX_REVERSE_FRAME_EDGE,MAX_REVERSE_FRAME_EDGE) }.getOrNull() ?: continue
+            accept(time,downscaleForReverse(bitmap))
         }
-        return result
     }
 
     private fun downscaleForReverse(bitmap: Bitmap): Bitmap {
@@ -856,7 +852,7 @@ internal object MotionPhotoSupport {
     }
 
     private fun pruneCacheDirectory(dir: File) {
-        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: return
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") }?.sortedByDescending { it.lastModified() } ?: return
         if (files.size <= MAX_CACHE_ENTRIES) return
         files.drop(MAX_CACHE_ENTRIES).forEach { runCatching { it.delete() } }
     }

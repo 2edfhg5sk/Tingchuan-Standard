@@ -21,6 +21,30 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class AuraSingTest {
+    @Test fun detectMediaTekAcrossVendors() {
+        for (hint in listOf("MT6989", "mt6991Z", "Dimensity 9400", "MediaTek", "天玑 9300", "k6989v1_64"))
+            assertTrue(hint, AuraSingQualcommNpu.isMediaTekSoC("",hint,"",""))
+        assertFalse(AuraSingQualcommNpu.isMediaTekSoC("Qualcomm","SM8750","qcom","sun"))
+        assertFalse(AuraSingQualcommNpu.isMediaTekSoC("unknown","","generic",""))
+    }
+    @Test fun limitMediaTekWorkAndRespectAccelerationToggle() {
+        assertEquals(1,AuraSingQualcommNpu.mediaTekThreads(1,false))
+        assertEquals(6,AuraSingQualcommNpu.mediaTekThreads(8,false))
+        assertEquals(2,AuraSingQualcommNpu.mediaTekThreads(8,true))
+        assertTrue(AuraSingQualcommNpu.trySystemAccelerator(true,true,false))
+        assertFalse(AuraSingQualcommNpu.trySystemAccelerator(false,true,false))
+        assertFalse(AuraSingQualcommNpu.trySystemAccelerator(true,false,false))
+        assertFalse(AuraSingQualcommNpu.trySystemAccelerator(true,true,true))
+    }
+
+    @Test fun verifiedModelWinsWhenDefaultIsMissing() {
+        val selected = AuraSingModel.KUIELAB_B_VOCALS
+        val installed = AuraSingModel.UVR_MDX_INST_HQ_4
+        assertEquals(installed, selected.readyOrFallback { it == installed })
+        assertEquals(installed, installed.readyOrFallback { true })
+        assertNull(selected.readyOrFallback { false })
+    }
+
     @get:Rule
     val tempFolder = TemporaryFolder()
 
@@ -284,6 +308,25 @@ class AuraSingTest {
 
         assertTrue(AuraSingQualcommNpu.isQualcommSoC(manufacturer = "QTI", socModel = "SM8750", hardware = "qcom", board = "sun"))
         assertFalse(AuraSingQualcommNpu.isQualcommSoC(manufacturer = "MediaTek", socModel = "MT6991", hardware = "mt6991", board = "tb"))
+    }
+
+    @Test
+    fun cacheRejectsEqualLengthTruncationAndWrongIdentity() {
+        val cache = AuraSingCache(tempFolder.newFolder("damaged-stems"))
+        val model = AuraSingModel.DEFAULT.id
+        fun commit() = cache.commitEntry("a", "", "", "", model, 100, 2L,
+            File(tempFolder.root, "v.tmp").apply { writeBytes(ByteArray(400)) },
+            File(tempFolder.root, "i.tmp").apply { writeBytes(ByteArray(400)) })
+        val id = commit().id
+        cache.vocalsFile(id).writeBytes(ByteArray(200))
+        cache.instrumentalFile(id).writeBytes(ByteArray(200))
+        assertNull(cache.findEntry("a", model))
+        assertTrue(cache.listEntries().isEmpty())
+        commit()
+        val meta = File(cache.entryDirectory(id), "meta.json")
+        meta.writeText(org.json.JSONObject(meta.readText()).put("songKey", "b").toString())
+        assertNull(cache.findEntry("a", model))
+        assertTrue(cache.listEntries().isEmpty())
     }
 
     @Test

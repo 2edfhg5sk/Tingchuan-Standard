@@ -93,7 +93,7 @@ fun CutoutRingSettingsPage(padding: PaddingValues) {
     val colorModeLabels = listOf(
         tr("cutout_ring_color_follow_theme", "跟随主题色"),
         tr("cutout_ring_color_follow_cover", "跟随封面取色"),
-        tr("cutout_ring_color_custom", "自定义颜色"),
+        tr("cutout_ring_color_custom", "自定义颜色"), "极光流动","彗星追光","落日渐变",
     )
     val alignmentLabels = listOf(
         tr("cutout_ring_align_center", "居中对齐"),

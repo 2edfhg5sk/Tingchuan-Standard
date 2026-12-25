@@ -10,7 +10,15 @@ import androidx.media3.exoplayer.ExoPlayer
 internal enum class SleepTimerEnd { ALBUM, QUEUE }
 
 @UnstableApi
-internal class PlaybackSleepTimer(private val player: ExoPlayer) : Player.Listener {
+internal class PlaybackSleepTimer(
+    private val player: ExoPlayer,
+    private val boundaryChanged: () -> Unit = {},
+) : Player.Listener {
+    private fun setBoundary(pause: Boolean) {
+        if (player.pauseAtEndOfMediaItems == pause) return
+        player.setPauseAtEndOfMediaItems(pause)
+        boundaryChanged()
+    }
     var end: SleepTimerEnd? = null
         private set
     private var album: AlbumKey? = null
@@ -54,7 +62,7 @@ internal class PlaybackSleepTimer(private val player: ExoPlayer) : Player.Listen
         album = null
         startWindow = null
         queueWindows = emptySet()
-        player.setPauseAtEndOfMediaItems(false)
+        setBoundary(false)
         if (restoreSingleRepeat) {
             restoreSingleRepeat = false
             if (player.repeatMode == Player.REPEAT_MODE_ALL && player.shuffleModeEnabled == originalShuffle) {
@@ -94,7 +102,7 @@ internal class PlaybackSleepTimer(private val player: ExoPlayer) : Player.Listen
         }
         // Follow the player's shuffle order through the end of this pass, before a repeat wrap.
         val next = timeline.getNextWindowIndex(current, Player.REPEAT_MODE_OFF, player.shuffleModeEnabled)
-        player.setPauseAtEndOfMediaItems(
+        setBoundary(
             player.repeatMode == Player.REPEAT_MODE_ONE || next == C.INDEX_UNSET || !matches(timeline, next, target),
         )
     }

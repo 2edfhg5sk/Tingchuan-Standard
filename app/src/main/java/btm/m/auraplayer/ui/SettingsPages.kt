@@ -96,14 +96,12 @@ fun SettingsPage(
     val keyboard = LocalSoftwareKeyboardController.current
     val highlightController = LocalSettingsHighlight.current
     var surfacesExpanded by rememberSaveable { mutableStateOf(false) }
-    val settingsContext = LocalContext.current
-    val miplayAvailable = remember(settingsContext) { runCatching { btm.m.auraplayer.playback.isMiplaySupported(settingsContext) }.getOrDefault(false) }
     LaunchedEffect(searchQuery) { listState.scrollToItem(0) }
     if (!filtering) {
         HandleSettingsHighlightScroll(listState) { targetId ->
             when (targetId) {
                 "appearance_settings" -> {
-                    val available=listOf("cloud_settings" to "sources","local_settings" to "sources","downloads" to "sources","aura_workshop" to "sources","discovery_settings" to "appearance","appearance_settings" to "appearance","search_settings" to "appearance","home_sidebar_settings" to "appearance","artist_album_settings" to "appearance","now_playing_settings" to "audio","lyrics_settings" to "audio","audio_settings" to "audio","audio_effects" to "audio","mv_playback" to "audio","system_island" to "surface","miplay" to "surface","surfaces" to "surface","other_settings" to "help","ting_feedback" to "help","software_update" to "help","about" to "help")
+                    val available=listOf("cloud_settings" to "sources","local_settings" to "sources","downloads" to "sources","aura_workshop" to "sources","discovery_settings" to "appearance","appearance_settings" to "appearance","search_settings" to "appearance","home_sidebar_settings" to "appearance","artist_album_settings" to "appearance","now_playing_settings" to "audio","lyrics_settings" to "audio","audio_settings" to "audio","audio_effects" to "audio","mv_playback" to "audio","system_island" to "surface","surfaces" to "surface","other_settings" to "help","ting_feedback" to "help","ting_reward" to "help","software_update" to "help","about" to "help")
                         .filter { (it.first!="cloud_settings" || !value.cloudDisabled) && (studio.editing || !studio.hidden("entry",it.first)) }
                         .map { studio.group(it.first,it.second) }.toSet()
                     studio.ordered("settings",studio.groups().keys.toList())
@@ -332,13 +330,6 @@ fun SettingsPage(
                     startAction = iconSlot(MiuixIcons.Symbol.Info.toImageVector(), hyperBlue, "information-circle"),
                 ) { open("system_island") }
         }
-        if (miplayAvailable) row("miplay","surface",tr("miplay_title", "小米妙播")){label->
-                Preference(
-                    title = label,
-                    summary = tr("miplay_entry_summary", "小米妙播与米家全屋播放投送入口"),
-                    startAction = iconSlot(MiuixIcons.Symbol.SoundWave.toImageVector(), hyperPurple, "cast"),
-                ) { open("miplay") }
-        }
         row("surfaces","surface","小部件与屏幕效果"){label->
                 Preference(if (surfacesExpanded) "收起设备显示选项" else label,
                     startAction=iconSlot(MiuixIcons.Symbol.Widget.toImageVector(),hyperBlue,"copy")) {
@@ -347,6 +338,12 @@ fun SettingsPage(
                 BlurAnimatedVisibility(visible=surfacesExpanded,label="display-group") {
                     Column {
                         SettingRows("SettingsPage.Column") {
+                            field("lock_player","锁屏播放器") { rowTitle ->
+                                Preference(title=rowTitle,startAction=iconSlot(MiuixIcons.Symbol.SoundWave.toImageVector(),hyperPurple,"musical-notes")) { open("lock_player") }
+                            }
+                            field("lyric_capsule","灵动歌词胶囊") { rowTitle ->
+                                Preference(title=rowTitle,startAction=iconSlot(MiuixIcons.Symbol.Audio.toImageVector(),hyperBlue,"musical-notes")) { open("lyric_capsule") }
+                            }
                             field("desktop_widgets", tr("desktop_widgets", "桌面小部件")) { rowTitle ->
                                 Preference(
                                     title = rowTitle,
@@ -378,6 +375,9 @@ fun SettingsPage(
         }
         row("ting_feedback","help","反馈与开发者会话"){label->
                 Preference(label,startAction=iconSlot(MiuixIcons.Symbol.PptNotes.toImageVector(),hyperGreen,"text")){ open("ting_feedback") }
+        }
+        row("ting_reward","help","赞赏"){ label ->
+            Preference(label, startAction = iconSlot(MiuixIcons.Symbol.Financial.toImageVector(), hyperYellow, "heart")) { open("ting_reward") }
         }
         row("software_update","help",tr("software_update", "软件更新")){label->
                 Preference(
@@ -772,7 +772,7 @@ fun ThemePage(model: AuraViewModel, padding: PaddingValues) {
     val screenKeys=listOf("theme_style","theme_colors","theme_note")
     HandleSettingsHighlightScroll(listState) { targetId ->
         when (targetId) {
-            "theme_interface_style", "disable_advanced_material" -> screenEditor.visibleGroupIndex("settings.Theme", screenKeys, 0)
+            "theme_interface_style", "disable_advanced_material", "visual_power_mode" -> screenEditor.visibleGroupIndex("settings.Theme", screenKeys, 0)
             "color_extraction_mode" -> screenEditor.visibleGroupIndex("settings.Theme", screenKeys, 1)
             else -> null
         }
@@ -792,12 +792,26 @@ fun ThemePage(model: AuraViewModel, padding: PaddingValues) {
                             }
                         }
                     }
+                    field("visual_power_mode", tr("visual_power_mode", "低功耗模式")) { rowTitle ->
+                        val reduced = LocalLowPower.current
+                        SettingsHighlightItem("visual_power_mode") {
+                            GlassDropdownPreference(rowTitle, listOf(
+                                if (reduced && value.powerMode == btm.m.auraplayer.data.PowerMode.AUTO)
+                                    tr("visual_power_auto_on", "自动（当前已开启）") else tr("visual_power_auto", "自动（系统省电或低内存设备）"),
+                                tr("visual_power_always", "始终开启"), tr("visual_power_off", "关闭"),
+                            ), value.powerMode.ordinal, backdrop = LocalToolbarBackdrop.current) { index ->
+                                model.updateSettings { it.copy(powerMode = btm.m.auraplayer.data.PowerMode.entries[index]) }
+                            }
+                        }
+                    }
                     field("disable_advanced_material", tr("disable_advanced_material", "关闭高级材质")) { rowTitle ->
                         SettingsHighlightItem("disable_advanced_material") {
                             SwitchPreference(
                                 rowTitle,
-                                tr("disable_advanced_material_summary", "开启后，玻璃、流光等高级材质（包括关于界面）自动回退为纯色"),
-                                value.disableAdvancedMaterial,
+                                if (LocalLowPower.current) tr("visual_power_detail", "低功耗模式下暂时停用高级材质、动态背景和频谱，保留歌词同步与音质设置")
+                                else tr("disable_advanced_material_summary", "开启后，玻璃、流光等高级材质（包括关于界面）自动回退为纯色"),
+                                value.disableAdvancedMaterial || LocalLowPower.current,
+                                enabled = !LocalLowPower.current,
                             ) { checked -> model.updateSettings { it.copy(disableAdvancedMaterial = checked) } }
                         }
                     }
@@ -988,6 +1002,7 @@ fun CloudSettingsPage(
     }
     var activeSourceSheet by remember { mutableStateOf<btm.m.auraplayer.data.InstalledWorkshopPlugin?>(null) }
 
+    val catalogs=btm.m.auraplayer.data.nativeSources.filter { it!=btm.m.auraplayer.data.KG_APP || workshopState.kugouPluginEnabled }
     val screenEditor=rememberStudio()
     if (selectedTab==0) GeneralSections(model,padding,open)
     else StudioColumn(pageContentModifier(), contentPadding = padding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -996,9 +1011,9 @@ fun CloudSettingsPage(
             0 -> Unit
             1 -> neteaseCloudItems(model, context, neteaseState, open, includeCachePreference = false)
             2 -> qqCloudItems(model, context, qqState, open)
-            in 3..btm.m.auraplayer.data.nativeSources.size -> catalogSettings(model, btm.m.auraplayer.data.nativeSources[selectedTab - 1], open)
+            in 3..catalogs.size -> catalogSettings(model, catalogs[selectedTab - 1], open)
             else -> {
-                val plugin = enabledWorkshopSources.getOrNull(selectedTab - 1 - btm.m.auraplayer.data.nativeSources.size)
+                val plugin = enabledWorkshopSources.getOrNull(selectedTab - 1 - catalogs.size)
                 if (plugin != null) {
                     val src = plugin.manifest.sourcePayload
                     val isQishui = src?.protocol == btm.m.auraplayer.data.WorkshopSourceProtocol.QISHUI_BUILTIN
@@ -1059,7 +1074,7 @@ fun CloudSettingsPage(
                     }
                     if (!model.settings.value.sharedHomeBanner) item(key = "workshop_cloud_banner_${plugin.manifest.id}") {
                         Group(tr("home_banner_settings", "首页横幅")) {
-                            HomeBannerSettings(model, HomeBannerTarget.NETEASE)
+                            HomeBannerSettings(model, HomeBannerTarget.WORKSHOP)
                         }
                     }
                     item(key = "workshop_cloud_home_order_${plugin.manifest.id}") {
@@ -1127,8 +1142,9 @@ private fun SectionItems.cloudGeneralItems(model: AuraViewModel, open: (String) 
             if (model.qqAccount!=null && "qq" in v.activePlatforms && model.qqVipInfo.label.isBlank()) model.refreshQq()
         }
         Group("启用音乐平台") {
+            val installed by model.app.workshop.state.collectAsState()
             SettingRows("cloud.platforms") {
-                for (id in btm.m.auraplayer.data.nativeSources) field(id, sourceLabel(id)) { rowTitle ->
+                for (id in btm.m.auraplayer.data.nativeSources.filter { it!=btm.m.auraplayer.data.KG_APP || installed.kugouPluginEnabled }) field(id, sourceLabel(id)) { rowTitle ->
                 val on=id in v.activePlatforms
                 val detail=when {
                     !on -> "已停用 · 保留账号"
@@ -1529,7 +1545,7 @@ private fun LazyListScope.qqCloudItems(
                 field("qq_cloud_write", tr("qq_cloud_write", "QQ 音乐云端自动写入")) { rowTitle ->
                     SwitchPreference(
                         title = rowTitle,
-                        summary = tr("qq_cloud_write_summary", "开启后，官方连接会尝试同步红心和自建歌单操作。平台可能拒绝红心同步。关闭后仅修改本机。"),
+                        summary = tr("qq_cloud_write_summary", "关闭时收藏与歌单操作仅修改本机，不改 QQ 音乐云端；开启后在歌单增删、新建/改名/删除歌单时同步写入 QQ 音乐（「我喜欢」不支持写入，可选）"),
                         checked = model.settings.value.qqCloudWriteEnabled && model.cloudEnabled,
                         enabled = model.cloudEnabled,
                         onCheckedChange = { enabled -> model.updateSettings { it.copy(qqCloudWriteEnabled = enabled) } },
@@ -1615,7 +1631,7 @@ fun openUrl(context: android.content.Context, url: String) {
 
 @Composable
 internal fun DiscoverySettingsPage(model:AuraViewModel, padding:PaddingValues, open:(String)->Unit) {
-    val chooseMotion = rememberMotionPicker(model)
+    val chooseMotion = LocalWallpaperPicker.current ?: rememberMotionPicker(model)
     val discoveryEditor=rememberStudio()
     SettingsSections(discoveryEditor,"settings.discovery",padding) {
         item("home_profile") {
@@ -1638,10 +1654,28 @@ internal fun DiscoverySettingsPage(model:AuraViewModel, padding:PaddingValues, o
                     }
                 }
                 if (shared) HomeBannerSettings(model, HomeBannerTarget.LOCAL)
+                else {
+                    var picking by remember { mutableStateOf(false) }
+                    var extraTarget by remember { mutableStateOf<HomeBannerTarget?>(null) }
+                    Preference("更改各个平台首页","分别设置横幅与背景"){picking=true}
+                    extraTarget?.let { page ->
+                        CompactActionPanel(true,{extraTarget=null},if(page==HomeBannerTarget.MIXED)"自由组合 · 首页横幅" else "工坊音源 · 首页横幅",true) {
+                            HomeBannerSettings(model,page)
+                        }
+                    }
+                    if(picking)CompactActionPanel(true,{picking=false},"更改各个平台首页",true){
+                        Preference("自由组合"){picking=false;extraTarget=HomeBannerTarget.MIXED}
+                        Preference("本地"){picking=false;open("local_settings")}
+                        Preference("工坊音源","应用到各工坊音源首页"){picking=false;extraTarget=HomeBannerTarget.WORKSHOP}
+                        model.settings.value.activePlatforms.forEach { id->
+                            Preference(sourceLabel(id)){picking=false;open(when(id){"netease"->"login";"qq"->"qq_login";else->"catalog_cloud:$id"})}
+                        }
+                    }
+                }
             }
         }
         item("home_motion") {
-            Group("首页动态背景") { MotionPreferences(model, chooseMotion) }
+            SettingsHighlightItem("home_motion") { Group("页面背景") { MotionPreferences(model, chooseMotion) } }
         }
         if (!model.cloudEnabled) return@SettingsSections
         item(key = "cloud_home_cards") {
@@ -1693,7 +1727,7 @@ internal fun DiscoverySettingsPage(model:AuraViewModel, padding:PaddingValues, o
                         }
                     }
                     if (value.localTaste) field("taste_order","本机优化首页顺序") { rowTitle ->
-                        SwitchPreference(rowTitle, "将本机推荐合并至六个平台的个性化栏目和跨平台精选，不再单独展示。每日推荐、榜单和已开始的队列不变。", value.localReorder, true) { enabled ->
+                        SwitchPreference(rowTitle, "将本机推荐合并至各平台的个性化栏目和跨平台精选，不再单独展示。每日推荐、榜单和已开始的队列不变。", value.localReorder, true) { enabled ->
                             model.updateSettings { it.copy(localReorder = enabled) }
                         }
                     }

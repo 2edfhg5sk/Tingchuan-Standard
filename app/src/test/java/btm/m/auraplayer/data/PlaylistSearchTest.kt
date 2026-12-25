@@ -19,8 +19,8 @@ class PlaylistSearchTest {
         val rows = nativeSources.map { PlaylistSearchTarget(it,"103","华语流行") }
         val longer = rows.first().copy(id="104",title="华语流行 · 精选")
         val hits = matchLists("华语 流行",listOf(longer) + rows + rows)
-        assertEquals(7,hits.size)
-        assertEquals(7,hits.distinctBy { it.key }.size)
+        assertEquals(rows.size+1,hits.size)
+        assertEquals(rows.size+1,hits.distinctBy { it.key }.size)
         assertEquals(longer,hits.last().playlist)
         assertTrue(matchLists("华语 古典", rows).isEmpty())
     }

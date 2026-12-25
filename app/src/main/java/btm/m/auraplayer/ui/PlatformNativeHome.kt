@@ -25,13 +25,30 @@ import btm.m.auraplayer.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.withContext
 
+/** The first six results are just a page. Publish it promptly and continue on its live cursor. */
+@Composable
+internal fun rememberSodaToday(model: AuraViewModel, enabled: Boolean, retry: Int): CloudPlaylistContent? {
+    if (!enabled) return null
+    val raw = model.accountRadio(QS) ?: return null
+    LaunchedEffect(raw, retry) {
+        if (raw.songs.isEmpty()) {
+            if (!raw.loading) raw.hasMore = true
+            model.primeSodaToday(raw, target = 1)
+        }
+    }
+    if (raw.songs.isEmpty()) return raw
+    val current = homeFeed(model, raw) ?: return null
+    LaunchedEffect(current, retry) { model.primeSodaToday(current) }
+    return current
+}
+
 /** The profile comes only from this platform. Banner styling and section order follow Aura. */
 @Composable
 internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValues, immersiveTop: Dp,
     open: (String) -> Unit) = if(id==KW || id==BD) key(id) { ExtraHome(model,id,padding,open,0,immersiveTop) } else key(id) {
     val soda = id == QS
     val settings = model.settings.value
-    val banner = settings.displayBanner(if (soda) HomeBannerTarget.SODA else HomeBannerTarget.KUGOU)
+    val banner = settings.displayBanner(HomeBannerTarget.fromPage(id))
     val layout = settings.homeLayout(if (soda) HomeSectionTarget.SODA else HomeSectionTarget.KUGOU)
     val sections = layout.order.filterNot { it in layout.hidden }
     val margin = LocalAuraLayout.current.pageMargin
@@ -50,23 +67,23 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
     val service = model.app.concept
     val recent = if (soda) platformRecent(model, id) else platformSongs(model, id, true)
     var attempt by remember { mutableIntStateOf(0) }
-    var fromSearch by remember { mutableStateOf(false) }
+    val day = AccountWire.today()
+    var fromSearch by remember(id,owner?.id,account.loginEpoch,day) { mutableStateOf(false) }
     var playlists by remember { mutableStateOf(emptyList<ConceptCollection>()) }
     var charts by remember { mutableStateOf(emptyList<ConceptCollection>()) }
-    var daily by remember(owner?.id, account.revision, AccountWire.today(), "daily_radar" in sections) { mutableStateOf(emptyList<Song>()) }
-    val radio = rememberAccountRadio(model, KG, !soda && ("daily_radar" in sections || "singles" in sections))?.let { homeFeed(model, it) }
+    var daily by remember(id, owner?.id, account.loginEpoch, day, "daily_radar" in sections) { mutableStateOf(emptyList<Song>()) }
+    val radio = rememberAccountRadio(model, if(soda) KG else id, !soda && ("daily_radar" in sections || "singles" in sections))?.let { homeFeed(model, it) }
     // Keep card feeds independent: a slow mode cannot hold up today's list.
     val showCards = soda && "daily_radar" in sections
     val showToday = soda && ("singles" in sections || showCards) && model.cloudEnabled && owner != null
-    val day = AccountWire.today()
-    val rawSodaFeeds = remember(owner?.id, account.revision, account.loginEpoch, showToday, showCards, day, attempt) {
+    val rawSodaFeeds = remember(id, owner?.id, account.loginEpoch, showToday, showCards, day, attempt) {
         mutableStateMapOf<String, CloudPlaylistContent>()
     }
-    var todayLoading by remember(rawSodaFeeds) { mutableStateOf(showToday) }
+    val today = rememberSodaToday(model, showToday, attempt)
     LaunchedEffect(rawSodaFeeds, showToday, showCards, owner?.id, account.loginEpoch, day, attempt) {
-        if (!showToday || owner == null) return@LaunchedEffect
-        val feeds = listOf("" to "今日推荐", "familiar" to "熟悉模式", "fresh" to "新鲜模式")
-        for ((key, title) in feeds.take(if (showCards) 3 else 1)) launch {
+        if (!showToday || !showCards || owner == null) return@LaunchedEffect
+        val feeds = listOf("familiar" to "熟悉模式", "fresh" to "新鲜模式")
+        for ((key, title) in feeds) launch {
             try {
                 val page = account.sodaFeed(key, emptyList(), 1)
                 ensureActive()
@@ -76,23 +93,25 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                         loginEpoch = account.loginEpoch, mode = key), title, page.songs).also { it.hasMore = page.hasMore }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { AppJournal.record(AppEvent.PAGE_FAILED, QS) }
-            finally { if (key.isEmpty()) todayLoading = false }
+            catch (e: Exception) {
+                AppJournal.activity("PAGE_FAILED_DETAIL", "$QS | soda_feed=$key | ${e.javaClass.simpleName}: ${diagnosticDetail(e.message)}")
+                AppJournal.record(AppEvent.PAGE_FAILED, QS)
+            }
         }
     }
-    val rawToday = rawSodaFeeds[""]
-    val today = rawToday?.let { homeFeed(model, it) }
-    val sodaFeeds = if (today != null) rawSodaFeeds + ("" to today) else rawSodaFeeds - ""
+    val sodaFeeds = rawSodaFeeds
     val personal = radio?.songs.orEmpty()
-    val needTracks = if (soda) "charts" in sections || "recommend" in sections || showCards
+    val needTracks = if (soda) "recommend" in sections || showCards
         else "daily_radar" in sections || "singles" in sections
-    val singles = key(attempt, needTracks, owner?.id, account.revision) { rememberCloudSingles(model, limit=if(soda) Int.MAX_VALUE else 72) { refresh, _ ->
+    val singles = key(id,attempt, needTracks, owner?.id, account.loginEpoch,day) { rememberCloudSingles(model, limit=if(soda) Int.MAX_VALUE else 72) { refresh, _ ->
         if (!needTracks) emptyList()
         else if (soda) loadSection { withContext(Dispatchers.IO) { if(refresh>0) CatalogClient.refreshSodaDirectory(); CatalogClient.sodaDirectory("") } }
         else {
-            val fresh = loadSection { service.newSongs(refresh) }
-            fromSearch = fresh.isEmpty()
-            fresh.ifEmpty { loadSection { CatalogClient.search(model, KG, "", 0).items.mapNotNull { it.song } } }
+            val fresh = loadSection { service.newSongs(refresh).map { it.forKugou(id) } }
+            val rows=fresh.ifEmpty { loadSection { CatalogClient.search(model, id, "", 0).items.mapNotNull { it.song } } }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if(rows.isNotEmpty())fromSearch=fresh.isEmpty()
+            rows
         }
     } }
     LaunchedEffect(attempt, "playlists" in sections) {
@@ -100,23 +119,26 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
             conceptCollections(checkNotNull(service.discovery(ConceptShelf.CHANNELS)), ConceptShelf.CHANNELS)
         }
     }
-    val publicId = if (soda) singles.tracks.firstOrNull()?.uri?.substringBefore('?')?.substringAfterLast('/') else null
-    var chartSongs by remember(publicId, "charts" in sections) { mutableStateOf(emptyList<Song>()) }
-    LaunchedEffect(attempt, "charts" in sections, publicId) {
+    var chartSongs by remember("charts" in sections) { mutableStateOf(emptyList<Song>()) }
+    LaunchedEffect(attempt, "charts" in sections, day) {
         if ("charts" in sections) {
-            if (soda && publicId != null) chartSongs = loadSection { withContext(Dispatchers.IO) { CatalogClient.sodaChart(publicId) } }
+            if (soda) chartSongs = loadSection { withContext(Dispatchers.IO) {
+                val list = SodaLists.charts(refresh = attempt > 0)
+                val hot = list.firstOrNull { it.title == "热歌榜" } ?: list.firstOrNull()
+                hot?.let { SodaLists.full(it, refresh = attempt > 0).songs }.orEmpty()
+            } }
             if (!soda) charts = loadSection { conceptCollections(checkNotNull(service.discovery(ConceptShelf.CHARTS)), ConceptShelf.CHARTS) }
         }
     }
-    LaunchedEffect(attempt, owner?.id, account.revision, AccountWire.today(), "daily_radar" in sections) {
+    LaunchedEffect(id, attempt, owner?.id, account.loginEpoch, account.revision, day, "daily_radar" in sections) {
         if (!soda && owner != null && "daily_radar" in sections) {
-            launch { daily = loadSection { account.dailyRecommendations() } }
-
+            val rows=loadSection { account.dailyRecommendations() }
+            ensureActive()
+            if(rows.isNotEmpty())daily=rows
         }
     }
     val rowPadding = PaddingValues(horizontal = inset)
     val tracks = singles.tracks
-    val scope = rememberCoroutineScope()
     val saved = if (soda && (showCards || (settings.localTaste && !settings.localReorder))) platformSongs(model, QS, false) else emptyList()
     val artists = remember(tracks, soda, "recommend" in sections) {
         if (!soda || "recommend" !in sections) emptyList() else tracks.filter { it.artist.isNotBlank() }.groupBy { it.artist }
@@ -184,11 +206,12 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                                 val badge = when {
                                     feed != null && soda -> "汽水 · 续播"
                                     feed != null -> "酷狗 · 连续听"
-                                    else -> if (random) "漫游" else if (soda) "汽水" else "酷狗"
+                                    else -> if (random) "漫游" else if (soda) "汽水" else label
                                 }
                                 add(CloudSpotlightCard(key, badge, title, cover,
                                     onOpen = {
-                                        if (feed != null) model.openFeed(feed, cover)
+                                        if (soda && key == "charts") explore(1)
+                                        else if (feed != null) model.openFeed(feed, cover)
                                         else model.openPlatformSongs(id, title, batch, cover)
                                     },
                                     onPlay = {
@@ -196,7 +219,7 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                                             feed != null -> model.playFeed(feed)
                                             soda && key == "fresh" -> model.startSodaMode(title, batch)
                                             random -> model.play(batch, shuffle = true)
-                                            else -> model.playInOrder(batch, 0)
+                                            else -> model.playInOrder(batch)
                                         }
                                     }))
                             }
@@ -220,11 +243,8 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                                 tracksCard("main", spotlightTitle, daily.ifEmpty { tracks })
                                 if ("singles" !in sections && personal != daily) tracksCard("personal", "私人 FM", personal)
                                 if ("charts" in sections) charts.take(3).forEach { row ->
-                                    add(CloudSpotlightCard("chart-${row.id}",label,row.title,row.cover,{ model.openPlatformShelf(row) },{
-                                        scope.launch {
-                                            val chart = loadSection { conceptSongs(checkNotNull(service.discovery(row.shelf,0,row.id)),0).items }
-                                            if(chart.isEmpty()) model.openPlatformShelf(row) else if(model.cloudEnabled) model.playInOrder(chart,0)
-                                        }
+                                    add(CloudSpotlightCard("chart-${row.id}",label,row.title,row.cover,{ model.openPlatformShelf(row,id) },{
+                                        model.playPlatformShelf(row,id)
                                     }))
                                 }
                             }
@@ -262,7 +282,7 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                                 owner == null -> Box(Modifier.padding(horizontal = inset)) {
                                     Preference("今日推荐", "登录汽水音乐后查看账号推荐", onClick = login)
                                 }
-                                todayLoading || rawToday != null -> Box(Modifier.padding(horizontal = inset)) {
+                                showToday -> Box(Modifier.padding(horizontal = inset)) {
                                     Preference("正在加载今日推荐…", enabled = false) {}
                                 }
                                 else -> Box(Modifier.padding(horizontal = inset)) {
@@ -272,10 +292,10 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                             if (today != null) LocalEditionSection(model, listOf(QS), today.songs + chartSongs,
                                 inset, reserve = tracks, recent = recent, saved = saved)
                         } else {
-                            CloudSinglesSection(model, singles, personalize = false, horizontalPadding = inset,
+                            CloudSinglesSection(model, singles, source = model.singlesSource(listOf(id), singles.refresh, reserve = singles.reserve), personalize = false, horizontalPadding = inset,
                                 accentOverride = theme?.takeIf { it.isCustom }?.accent,
                                 sectionTitle = if (fromSearch) "华语新歌 · 搜索结果" else "新歌速递")
-                            if (!singles.loading) LocalEditionSection(model, listOf(id), tracks + daily + personal,
+                            if (tracks.isNotEmpty() || !singles.loading) LocalEditionSection(model, listOf(id), tracks + daily + personal,
                                 inset, reserve = singles.reserve, recent = recent)
                         }
                     }
@@ -285,7 +305,7 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                     val rows = if (ranks) charts else playlists
                     if (soda && ranks && chartSongs.isNotEmpty()) item(section) {
                         Column(Modifier.padding(horizontal = inset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            HomeSectionHeader("汽水榜单", arrow = true) { model.openPlatformSongs(QS, "汽水榜单", chartSongs) }
+                            HomeSectionHeader("汽水榜单", arrow = true) { explore(1) }
                             PopularSongStrip(chartSongs, model, subtitle = { it.artist }) { model.playInOrder(chartSongs,it) }
                         }
                     } else if (!soda) item(section) {
@@ -293,7 +313,7 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                         HomeShelfStrip(if (ranks) "排行榜" else "精选频道",
                             preview.map { CatalogShelf(it.id, it.title, it.cover) }, inset,
                             { explore(if (ranks) 2 else 1) },
-                            { selected -> preview.firstOrNull { it.id == selected.id }?.let(model::openPlatformShelf) })
+                            { selected -> preview.firstOrNull { it.id == selected.id }?.let { model.openPlatformShelf(it,id) } })
                     }
                 }
                 "recent" -> if (recent.isNotEmpty()) item(section) {

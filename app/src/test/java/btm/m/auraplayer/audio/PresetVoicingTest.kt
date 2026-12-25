@@ -63,18 +63,46 @@ class PresetVoicingTest {
         }
     }
 
-    @Test fun safetyHeadroomDoesNotChangeCompressorOrSaturationDrive() {
-        for (saturation in listOf(0.0, .18)) {
+    @Test fun automaticHeadroomNoLongerAttenuatesOrChangesDrive() {
+        // Width reserve is now handled by the output limiter instead of a static input cut.
+        for (saturation in listOf(0.0, 0.18)) {
             val config = DspConfig(preampDb = -1.0, saturation = saturation, ratio = 2.0, thresholdDb = -18.0)
             val normal = DspEngine(config, 48000, 2)
             val wide = DspEngine(config.copy(width = 1.4), 48000, 2)
             val input = DoubleArray(2); val a = DoubleArray(2); val b = DoubleArray(2)
-            val expectedScale = 10.0.pow((wide.headroomDb - normal.headroomDb) / 20)
             repeat(48000) { i ->
                 input.fill(.7 * sin(2 * PI * 997 * i / 48000))
                 normal.processFrame(input, a); wide.processFrame(input, b)
-                assertEquals(a[0] * expectedScale, b[0], 1e-9)
+                assertEquals(a[0], b[0], 1e-9)
             }
+        }
+    }
+
+    @Test fun presetLoudnessMatchesBypassWithinOneDb() {
+        val frames = 48000
+        val input = DoubleArray(2)
+        repeat(frames) { i ->
+            val x = .25 * sin(2 * PI * 100 * i / 48000) + .15 * sin(2 * PI * 1000 * i / 48000)
+            input[0] = x; input[1] = x
+        }
+        var sourceEnergy = 0.0
+        for (i in 12000 until frames) {
+            val x = .25 * sin(2 * PI * 100 * i / 48000) + .15 * sin(2 * PI * 1000 * i / 48000)
+            sourceEnergy += x * x
+        }
+        for (preset in BuiltInPresets.all.filterNot { it.config.bypass }) {
+            val engine = DspEngine(preset.config, 48000, 2)
+            val out = DoubleArray(2)
+            var energy = 0.0
+            repeat(frames) { i ->
+                val x = .25 * sin(2 * PI * 100 * i / 48000) + .15 * sin(2 * PI * 1000 * i / 48000)
+                input[0] = x; input[1] = x
+                engine.processFrame(input, out)
+                if (i >= 12000) energy += (out[0] * out[0] + out[1] * out[1]) / 2
+            }
+            val deltaDb = 10 * log10((energy / sourceEnergy) + 1e-12)
+            assertTrue("${preset.id} loudness delta $deltaDb dB", deltaDb > -2.0)
+            assertTrue("${preset.id} loudness delta $deltaDb dB", deltaDb < 2.0)
         }
     }
 

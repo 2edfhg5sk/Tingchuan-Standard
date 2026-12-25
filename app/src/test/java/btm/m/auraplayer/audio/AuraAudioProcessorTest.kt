@@ -59,11 +59,15 @@ class AuraAudioProcessorTest {
     }
     @Test fun activePcmConversionHasCorrectSignedScaleAndEndianOrder() {
         val samples = listOf(-.5, 0.0, .5, -.5)
+        val latencyFrames = 144 // 48000 Hz * 3 ms look-ahead limiter
         for ((encoding, size, big) in listOf(
             Triple(C.ENCODING_PCM_8BIT, 1, false), Triple(C.ENCODING_PCM_16BIT, 2, false), Triple(C.ENCODING_PCM_24BIT, 3, false),
             Triple(C.ENCODING_PCM_32BIT, 4, false), Triple(C.ENCODING_PCM_FLOAT, 4, false), Triple(C.ENCODING_PCM_16BIT_BIG_ENDIAN, 2, true),
             Triple(C.ENCODING_PCM_24BIT_BIG_ENDIAN, 3, true), Triple(C.ENCODING_PCM_32BIT_BIG_ENDIAN, 4, true))) {
-            val input = ByteBuffer.allocate(samples.size * size).order(if (big) ByteOrder.BIG_ENDIAN else ByteOrder.LITTLE_ENDIAN)
+            val frameSize = size * 2
+            val input = ByteBuffer.allocate((latencyFrames * 2 + samples.size) * frameSize)
+                .order(if (big) ByteOrder.BIG_ENDIAN else ByteOrder.LITTLE_ENDIAN)
+            input.position(latencyFrames * frameSize)
             for (x in samples) when (encoding) {
                 C.ENCODING_PCM_8BIT -> input.put((x * 128 + 128).toInt().toByte())
                 C.ENCODING_PCM_FLOAT -> input.putFloat(x.toFloat())
@@ -80,6 +84,7 @@ class AuraAudioProcessorTest {
             val config = DspConfig()
             val p = processor(encoding) { config }
             val output = ByteBuffer.wrap(process(p, input.array())).order(input.order())
+            output.position((latencyFrames * 2) * frameSize)
             for (x in samples) {
                 val actual = when (encoding) {
                     C.ENCODING_PCM_8BIT -> ((output.get().toInt() and 255) - 128) / 128.0
@@ -93,7 +98,7 @@ class AuraAudioProcessorTest {
                         else -> output.int / 2147483648.0
                     }
                 }
-                assertEquals("encoding $encoding", x * 10.0.pow(-3.0 / 20), actual, if (size == 1) .004 else .00002)
+                assertEquals("encoding $encoding", x * 10.0.pow(-2.0 / 20), actual, if (size == 1) .004 else .00002)
             }
         }
     }

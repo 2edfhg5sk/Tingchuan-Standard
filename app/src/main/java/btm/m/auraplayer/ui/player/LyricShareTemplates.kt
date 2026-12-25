@@ -80,6 +80,12 @@ internal enum class LyricShareTemplateId {
     THEME_MONET_GARDEN,
     THEME_FADED_FILM,
     THEME_TOKYO_CITYSCAPE,
+    THEME_LUMINOUS_DRIFT,
+    THEME_INK_RIVER,
+    THEME_MIDNIGHT_VINYL,
+    THEME_COASTAL_RAIL,
+    THEME_JELLYFISH,
+    THEME_ECLIPSE,
 }
 
 internal fun shareTemplateForLyricTheme(theme: LyricTheme): LyricShareTemplateId = when (theme) {
@@ -95,6 +101,12 @@ internal fun shareTemplateForLyricTheme(theme: LyricTheme): LyricShareTemplateId
     LyricTheme.MONET_GARDEN -> LyricShareTemplateId.THEME_MONET_GARDEN
     LyricTheme.FADED_FILM -> LyricShareTemplateId.THEME_FADED_FILM
     LyricTheme.TOKYO_CITYSCAPE -> LyricShareTemplateId.THEME_TOKYO_CITYSCAPE
+    LyricTheme.LUMINOUS_DRIFT -> LyricShareTemplateId.THEME_LUMINOUS_DRIFT
+    LyricTheme.INK_RIVER -> LyricShareTemplateId.THEME_INK_RIVER
+    LyricTheme.MIDNIGHT_VINYL -> LyricShareTemplateId.THEME_MIDNIGHT_VINYL
+    LyricTheme.COASTAL_RAIL -> LyricShareTemplateId.THEME_COASTAL_RAIL
+    LyricTheme.JELLYFISH -> LyricShareTemplateId.THEME_JELLYFISH
+    LyricTheme.ECLIPSE -> LyricShareTemplateId.THEME_ECLIPSE
 }
 
 internal fun lyricThemeForShareTemplate(id: LyricShareTemplateId): LyricTheme? = when (id) {
@@ -110,6 +122,12 @@ internal fun lyricThemeForShareTemplate(id: LyricShareTemplateId): LyricTheme? =
     LyricShareTemplateId.THEME_MONET_GARDEN -> LyricTheme.MONET_GARDEN
     LyricShareTemplateId.THEME_FADED_FILM -> LyricTheme.FADED_FILM
     LyricShareTemplateId.THEME_TOKYO_CITYSCAPE -> LyricTheme.TOKYO_CITYSCAPE
+    LyricShareTemplateId.THEME_LUMINOUS_DRIFT -> LyricTheme.LUMINOUS_DRIFT
+    LyricShareTemplateId.THEME_INK_RIVER -> LyricTheme.INK_RIVER
+    LyricShareTemplateId.THEME_MIDNIGHT_VINYL -> LyricTheme.MIDNIGHT_VINYL
+    LyricShareTemplateId.THEME_COASTAL_RAIL -> LyricTheme.COASTAL_RAIL
+    LyricShareTemplateId.THEME_JELLYFISH -> LyricTheme.JELLYFISH
+    LyricShareTemplateId.THEME_ECLIPSE -> LyricTheme.ECLIPSE
     else -> null
 }
 

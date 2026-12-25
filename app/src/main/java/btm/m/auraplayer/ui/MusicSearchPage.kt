@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.ui
 
+import btm.m.auraplayer.data.wallpaper
+import btm.m.auraplayer.data.HomeMotion
+import btm.m.auraplayer.data.strengthFor
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.animateFloatAsState
@@ -117,25 +120,42 @@ internal fun MusicSearchPage(
     val config = settings.search
     val query = model.searchQuery
     val cloud = model.searchCloud
+    val prepareScripts = isActive && cloud && !settings.cloudDisabled &&
+        model.app.displayPower.interactive && !model.app.lowPower
+    LaunchedEffect(prepareScripts) {
+        if (prepareScripts) {
+            delay(350L)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                btm.m.auraplayer.data.MusicSourceBootstrap.prepare(model.app)
+            }
+        }
+    }
     val category = model.searchCategory
     val scope = if (cloud) SearchContentScope.CLOUD else SearchContentScope.LOCAL
     val workshopState by model.app.workshop.state.collectAsState()
     val enabledWorkshopSources = remember(workshopState.installed) {
         workshopState.standaloneSources
     }
-    var workshopTabActive by rememberSaveable { mutableStateOf(false) }
+    val restore = remember(model, query, category, cloud, model.searchSource) { model.searchReturn() }
+    var workshopTabActive by rememberSaveable { mutableStateOf(restore?.plugin != null) }
     if (workshopTabActive && enabledWorkshopSources.isEmpty()) workshopTabActive = false
-    var selectedWorkshopSourceId by rememberSaveable { mutableStateOf("") }
+    var selectedWorkshopSourceId by rememberSaveable { mutableStateOf(restore?.plugin?.manifest?.id.orEmpty()) }
     val activeWorkshopSource: InstalledWorkshopPlugin? = remember(enabledWorkshopSources, selectedWorkshopSourceId) {
         enabledWorkshopSources.firstOrNull { it.manifest.id == selectedWorkshopSourceId } ?: enabledWorkshopSources.firstOrNull()
     }
     val searchPlugin = activeWorkshopSource.takeIf { workshopTabActive }
     val credentialRevision = workshopState.sourceConfigRevisions[searchPlugin?.manifest?.id] ?: 0L
     val workshopSearchKey = remember(searchPlugin?.manifest, query, credentialRevision,model.sodaAccount.revision) { Any() }
-    var workshopSearching by remember(workshopSearchKey) { mutableStateOf(query.isNotBlank() && searchPlugin != null) }
+    val restored = restore?.takeIf { it.plugin == searchPlugin && it.revision == credentialRevision &&
+        (it.plugin == null || it.accountRevision == model.sodaAccount.revision) }
+    val resultsScroll = key(query, cloud, category, model.searchSource, workshopSearchKey) {
+        rememberLazyListState(restored?.index ?: 0, restored?.offset ?: 0)
+    }
+    var completedRequest by remember(workshopSearchKey) { mutableIntStateOf(if (restored != null) 0 else -1) }
+    var workshopSearching by remember(workshopSearchKey) { mutableStateOf(query.isNotBlank() && searchPlugin != null && restored == null) }
     var workshopError by remember(workshopSearchKey) { mutableStateOf<String?>(null) }
-    var workshopTracks by remember(workshopSearchKey) { mutableStateOf<List<WorkshopTrackResult>>(emptyList()) }
-    var workshopNextOffset by remember(workshopSearchKey) { mutableStateOf<Int?>(null) }
+    var workshopTracks by remember(workshopSearchKey) { mutableStateOf<List<WorkshopTrackResult>>(restored?.tracks.orEmpty()) }
+    var workshopNextOffset by remember(workshopSearchKey) { mutableStateOf<Int?>(restored?.next) }
     var workshopRequestedOffset by remember(workshopSearchKey) { mutableIntStateOf(0) }
     var workshopRequestNonce by remember(workshopSearchKey) { mutableIntStateOf(0) }
     val missingConfiguration = tr("workshop_source_not_configured", "尚未配置服务器地址，请前往「设置 → Aura 工坊」填写连接配置")
@@ -144,7 +164,7 @@ internal fun MusicSearchPage(
     LaunchedEffect(workshopSearchKey, workshopRequestNonce, isActive) {
         val plugin = searchPlugin ?: return@LaunchedEffect
         val source = plugin.manifest.sourcePayload ?: return@LaunchedEffect
-        if (!isActive || query.isBlank()) return@LaunchedEffect
+        if (!isActive || query.isBlank() || completedRequest == workshopRequestNonce) return@LaunchedEffect
         val offset = workshopRequestedOffset
         workshopSearching = true
         workshopError = null
@@ -156,6 +176,7 @@ internal fun MusicSearchPage(
                 else WorkshopClient.searchSourcePage(source, creds, query, offset)
             val previous = if (offset == 0) emptyList() else workshopTracks
             workshopTracks = (previous + page.tracks).distinctBy { it.id }
+            completedRequest = workshopRequestNonce
             workshopNextOffset = page.nextOffset.takeIf { offset == 0 || workshopTracks.size > previous.size }
         } catch (err: CancellationException) {
             throw err
@@ -192,12 +213,25 @@ internal fun MusicSearchPage(
     var confirmationVisible by remember { mutableStateOf(false) }
     var termToRemove by remember { mutableStateOf<String?>(null) }
 
-    val dismiss = {
+    fun savePosition() {
+        model.saveSearchReturn(AuraViewModel.SearchReturn(query,cloud,category,model.searchSource,
+            resultsScroll.firstVisibleItemIndex,resultsScroll.firstVisibleItemScrollOffset,
+            searchPlugin,credentialRevision,model.sodaAccount.revision,workshopTracks,workshopNextOffset))
+    }
+    val hideKeyboard = {
         focus.clearFocus()
         keyboard?.hide()
+        Unit
+    }
+    val dismiss = {
+        hideKeyboard()
         onBack()
     }
+    val wallpaper = settings.wallpaper(HomeMotion.SEARCH)
     AppPage(
+        pageBackground = if(wallpaper.isBlank()) null else ({
+            MotionWallpaper(wallpaper,settings.strengthFor(HomeMotion.SEARCH),100,isActive,Modifier.fillMaxSize())
+        }),
         title = tr("category_search_title", "搜索"),
         onBack = dismiss,
         compactTopBar = LocalAuraLayout.current.landscape,
@@ -327,8 +361,9 @@ internal fun MusicSearchPage(
                         onMore = if (config.showResultMore) ({ showSongActions(SongActionRequest(song, backdrop)) }) else null,
                         onClick = {
                             model.recordSearchHistory(query)
-                            model.play(songs, start = idx)
-                            if (config.closeOnPlay) dismiss()
+                            savePosition()
+                            model.playSearchResult(songs, idx)
+                            if (config.closeOnPlay) dismiss() else hideKeyboard()
                         },
                     )
                 }
@@ -368,8 +403,11 @@ internal fun MusicSearchPage(
                         },
                         onMore = songForMenu?.let { song -> { showSongActions(SongActionRequest(song, backdrop)) } },
                         onClick = {
+                            if (hit.kind in PlayableSearchCategories) savePosition()
                             model.openSearchHit(hit)
-                            if (config.closeOnPlay && hit.kind in PlayableSearchCategories) dismiss()
+                            if (hit.kind in PlayableSearchCategories) {
+                                if (config.closeOnPlay) dismiss() else hideKeyboard()
+                            }
                         },
                     )
                 }
@@ -379,6 +417,7 @@ internal fun MusicSearchPage(
         key(query, cloud, category, workshopTabActive, activeWorkshopSource?.manifest?.id) {
             SearchContent(
                 model = model,
+                listState = resultsScroll,
                 modifier = pageContentModifier().consumeWindowInsets(scaffoldPadding).imePadding(),
                 padding = PaddingValues(
                     start = pageMargin,
@@ -582,6 +621,7 @@ private fun SearchCategoryChips(
 @Composable
 private fun SearchContent(
     model: AuraViewModel,
+    listState: androidx.compose.foundation.lazy.LazyListState,
     modifier: Modifier,
     padding: PaddingValues,
     query: String,
@@ -598,7 +638,6 @@ private fun SearchContent(
     emptyDetailOverride: String? = null,
     loadMoreFailed: Boolean = false,
 ) {
-    val listState = rememberLazyListState()
     val canRefresh = query.isNotBlank()
     val overscroll = rememberMochiOverscrollEffect()
     val refresh = rememberMochiRefreshState(overscroll, listState, onRefresh.takeIf { canRefresh && active })
@@ -622,15 +661,17 @@ private fun SearchContent(
     // Auto-load the next page when the user scrolls to the bottom; the footer shows the
     // loading state and keeps a retry action when a request fails.
     val loadMoreNow by rememberUpdatedState(onLoadMore)
-    LaunchedEffect(active, query, category, results.size, searching, onLoadMore != null) {
-        if (!active || query.isBlank() || searching || results.isEmpty() || onLoadMore == null) return@LaunchedEffect
+    // A busy -> idle transition must not retry an error or an all-duplicate page in a loop.
+    val loadingNow by rememberUpdatedState(searching)
+    LaunchedEffect(active, query, category, results.size, loadMoreFailed, onLoadMore != null) {
+        if (!active || query.isBlank() || loadMoreFailed || results.isEmpty() || onLoadMore == null) return@LaunchedEffect
         snapshotFlow {
             val info = listState.layoutInfo
             val total = info.totalItemsCount
             val last = info.visibleItemsInfo.lastOrNull { it.key != SearchRefreshSpacerKey }?.index ?: -1
             total > 0 && last >= total - 2
         }.distinctUntilChanged().collect { atEnd ->
-            if (atEnd) loadMoreNow?.invoke()
+            if (atEnd && !loadingNow) loadMoreNow?.invoke()
         }
     }
     Box(modifier.clipToBounds()) {
@@ -666,6 +707,13 @@ private fun SearchContent(
                 }
                 results.isEmpty() && searching -> item("loading") {
                     if (!refresh.isRefreshing) SearchLoading(Modifier.padding(top = 40.dp))
+                }
+                results.isEmpty() && onLoadMore != null -> item("empty_more") {
+                    Column(Modifier.fillMaxWidth().padding(top = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        SearchStatus(if (loadMoreFailed) "搜索未完成" else "本页没有可显示的结果",
+                            detail = if (loadMoreFailed) "请稍后重试" else "还有下一页，可继续查找。")
+                        SearchTextAction(if (loadMoreFailed) tr("retry", "重试") else "继续查找", active, onLoadMore)
+                    }
                 }
                 results.isEmpty() -> item("empty") {
                     SearchStatus(

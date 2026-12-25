@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.playback
 
 import androidx.media3.datasource.*
@@ -42,7 +43,7 @@ internal class NextSlot<T:Closeable> {
 
 /** Reuse the same isolated response. No URL on disk, range stitching or second client. */
 internal class ScriptHead(private val source:DataSource):DataSource by source, Closeable {
-    private val bytes=ByteArray(32768)
+    private val bytes=ByteArray(128*1024)
     private var filled=0
     private var cursor=0
     var total=-1L

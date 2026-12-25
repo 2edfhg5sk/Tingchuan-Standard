@@ -4,6 +4,7 @@ package btm.m.auraplayer.ui
 import btm.m.auraplayer.data.tasteForBatch
 import btm.m.auraplayer.data.HomeSingles
 import btm.m.auraplayer.data.MixRank
+import btm.m.auraplayer.data.RecommendationSource
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -68,6 +69,7 @@ import com.kyant.backdrop.effects.blur as backdropBlur
 import com.kyant.backdrop.effects.vibrancy
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
@@ -190,11 +192,12 @@ internal fun CloudHomePage(
                     CloudSinglesSection(
                         model = model,
                         state = singles,
+                        source = model.singlesSource(listOf("netease"), singles.refresh, reserve = singles.reserve),
                         horizontalPadding = itemHorizontalPadding,
                         accentOverride = activeBannerTheme?.takeIf { it.isCustom }?.accent,
                         showTitle = showTitle,
                     )
-                    if (!singles.loading) LocalEditionSection(model, listOf("netease"), singles.tracks + model.cloudDailySongs + listOfNotNull(model.roamingPreviewSong),
+                    if (singles.tracks.isNotEmpty() || !singles.loading) LocalEditionSection(model, listOf("netease"), singles.tracks + model.cloudDailySongs + listOfNotNull(model.roamingPreviewSong),
                         itemHorizontalPadding, reserve = singles.reserve, recent = recentDisplaySongs)
                 }
                 "recent" -> item("recent") {
@@ -305,28 +308,53 @@ private const val CloudRecentCount = 9
 internal class CloudSinglesState {
     var tracks by mutableStateOf<List<Song>>(emptyList())
     var reserve by mutableStateOf(emptyList<Song>())
+    var onRefreshed: ((List<Song>, Int) -> Unit)? = null
+    var beforeRefresh: List<Song> = emptyList()
     var loading by mutableStateOf(true)
     var refresh by mutableIntStateOf(0)
+        private set
+
+    // A tap or an automatic queue transition must never change the visible batch.
+    // Both explicit refresh and a completed end-of-row swipe pass through this guard.
+    fun requestRefresh():Boolean {
+        if(loading)return false
+        loading=true
+        refresh++
+        return true
+    }
+    // If a directory finishes while the first request is in flight, wait for its result.
+    // A nonempty batch and any user refresh take precedence over this single retry.
+    fun retryEmptyFirstBatch(ready:Boolean):Boolean = ready && refresh==0 && tracks.isEmpty() && requestRefresh()
+    fun publish(rows:List<Song>,limit:Int) {
+        val candidates=rows.distinctBy { it.key }
+        if(candidates.isEmpty())return
+        reserve=candidates.drop(limit)
+        tracks=candidates.take(limit)
+    }
 }
 
 @Composable
 internal fun rememberCloudSingles(
     model: AuraViewModel,
     limit:Int=CloudSingleCount,
+    retryEmptyWhenReady:Boolean=false,
     load: suspend (refresh: Int, previous: Set<String>) -> List<Song>,
 ): CloudSinglesState {
     val state = remember(model) { CloudSinglesState() }
     val currentLoad by rememberUpdatedState(load)
+    val startedWithoutDirectory=remember(state) { !retryEmptyWhenReady }
+    if(startedWithoutDirectory) LaunchedEffect(state,retryEmptyWhenReady,state.loading) {
+        state.retryEmptyFirstBatch(retryEmptyWhenReady)
+    }
     LaunchedEffect(state, state.refresh) {
         val refresh = state.refresh
         state.loading = true
         try {
             val previous = state.tracks.mapTo(hashSetOf()) { it.key }
-            val candidates = currentLoad(refresh, previous).distinctBy { it.key }
-            if (candidates.isNotEmpty()) {
-                state.reserve = if (candidates.size > limit) candidates.drop(limit) else emptyList()
-                state.tracks = candidates.take(limit)
-            }
+            val loaded = currentLoad(refresh, previous)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val candidates = if (refresh > 0 && previous.isNotEmpty()) loaded.sortedBy { it.key in previous } else loaded
+            state.publish(candidates,limit)
         } finally { state.loading = false }
     }
     return state
@@ -336,42 +364,32 @@ internal fun rememberCloudSingles(
 internal fun CloudSinglesSection(
     model: AuraViewModel,
     state: CloudSinglesState,
+    source: RecommendationSource,
     horizontalPadding: Dp = 0.dp,
     accentOverride: Color? = null,
     showTitle: Boolean = true,
-    onRefresh: (() -> Unit)? = null,
-    autoRefresh: Boolean = true,
     displayTracks: List<Song> = state.tracks,
     showSources: Boolean = false,
     personalize: Boolean = true,
     sectionTitle: String = tr("recommended_singles", "为你推荐的单曲"),
 ) {
-    val tracks = if (personalize) homeOrder(model, displayTracks) else displayTracks
+    val tracks = if (personalize) key(state) { homeOrder(model, displayTracks, retainBatch=true) } else displayTracks
     val loading = state.loading || (displayTracks.isNotEmpty() && tracks.isEmpty())
     val refreshTint = accentOverride ?: MiuixTheme.colorScheme.primary
-    val refreshAction: () -> Unit = { if (!loading) { if (onRefresh != null) onRefresh() else state.refresh++ } }
-    // Auto refresh: trigger once per newly played track that belongs to any batch shown by
-    // this strip (including the last track). Track the union of batch keys so playing through
-    // the queue keeps replenishing after the visible list has been replaced, and ignore the
-    // initial composition/return-to-home emission instead of refreshing without a track change.
-    val trackKeys = remember(tracks) { tracks.mapTo(HashSet()) { it.key } }
-    val knownKeys = remember(state) { linkedSetOf<String>() }
-    knownKeys.addAll(trackKeys)
-    val triggeredKeys = remember(state) { linkedSetOf<String>() }
-    var lastPlaybackTrigger by remember(state) { mutableStateOf<String?>(null) }
-    LaunchedEffect(autoRefresh, loading, state) {
-        if (!autoRefresh || loading || knownKeys.isEmpty()) return@LaunchedEffect
-        snapshotFlow { model.current?.key }.collect { currentKey ->
-            if (lastPlaybackTrigger != currentKey) {
-                val previous = lastPlaybackTrigger
-                lastPlaybackTrigger = currentKey
-                if (currentKey == null || previous == null) return@collect
-                if (currentKey !in knownKeys) return@collect
-                if (!triggeredKeys.add(currentKey)) return@collect
-                while (triggeredKeys.size > 256) triggeredKeys.remove(triggeredKeys.first())
-                refreshAction()
-            }
+    val refreshAction: () -> Unit = {
+        if (!loading && state.requestRefresh()) {
+            state.onRefreshed = model.recommendationRefresh(source)
+            state.beforeRefresh = if (state.onRefreshed != null) displayTracks else emptyList()
         }
+    }
+    LaunchedEffect(state, state.refresh, loading, tracks, displayTracks) {
+        val commit = state.onRefreshed ?: return@LaunchedEffect
+        if (loading) return@LaunchedEffect
+        // homeOrder can still be displaying the previous order while scoring the new page.
+        if (tracks.map(Song::key).toSet() != displayTracks.map(Song::key).toSet()) return@LaunchedEffect
+        state.onRefreshed = null
+        if (displayTracks.isNotEmpty() && displayTracks != state.beforeRefresh) commit(tracks, state.refresh)
+        state.beforeRefresh = emptyList()
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (showTitle) {
@@ -383,7 +401,7 @@ internal fun CloudSinglesSection(
                 }
             }
         }
-        if (tracks.isNotEmpty()) PopularSongStrip(tracks, model, margin = horizontalPadding, accent = refreshTint, subtitle = { if (showSources) "${sourceLabel(MixRank.source(it))} · ${it.artist}" else it.artist }, onNearEnd = if (autoRefresh) refreshAction else null) { model.playInOrder(tracks,it) }
+        if (tracks.isNotEmpty()) PopularSongStrip(tracks, model, margin = horizontalPadding, accent = refreshTint, subtitle = { if (showSources) "${sourceLabel(MixRank.source(it))} · ${it.artist}" else it.artist }, onNearEnd = refreshAction) { model.playRecommendations(tracks, it, source) }
         else Text(if (loading) tr("loading", "加载中…") else tr("no_songs", "暂无歌曲"), Modifier.padding(horizontal = horizontalPadding), color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
     }
 }
@@ -421,8 +439,8 @@ internal fun QqHomePage(
         if ("charts" in visibleSections) model.refreshQqCharts()
         if ("discover_albums" in visibleSections) model.refreshQqDiscoverAlbums()
     }
-    val singles = if ("singles" in visibleSections) key(model.app.qqEndpoint, user?.userId, recommended.isEmpty()) {
-        rememberCloudSingles(model) { refresh, previous ->
+    val singles = if ("singles" in visibleSections) key(model.app.qqEndpoint, user?.userId) {
+        rememberCloudSingles(model,retryEmptyWhenReady=recommended.isNotEmpty()) { refresh, previous ->
             val candidates = loadSection { model.loadQqRecommendedSingles(refresh, previous) }
             // Platform order stays independent of the opt-in local edition.
             candidates + model.qqDailySongs + model.qqNewSongs
@@ -477,13 +495,14 @@ internal fun QqHomePage(
                 "singles" -> if (singles != null) item("qq_singles") {
                     CloudSinglesSection(
                         sectionTitle = "猜你喜欢",
+                        source = model.singlesSource(listOf("qq"), singles.refresh, reserve = singles.reserve),
                         model = model,
                         state = singles,
                         horizontalPadding = itemHorizontalPadding,
                         accentOverride = activeBannerTheme?.takeIf { it.isCustom }?.accent,
                         showTitle = true,
                     )
-                    if (!singles.loading) LocalEditionSection(model, listOf("qq"), singles.tracks + model.qqDailySongs + model.qqNewSongs,
+                    if (singles.tracks.isNotEmpty() || !singles.loading) LocalEditionSection(model, listOf("qq"), singles.tracks + model.qqDailySongs + model.qqNewSongs,
                         itemHorizontalPadding, reserve = singles.reserve, recent = recentQq)
                 }
                 "recent" -> if (recentQq.isNotEmpty()) item("qq_recent") {
@@ -681,6 +700,7 @@ internal data class CloudSpotlightCard(
     val artwork: String,
     val onOpen: () -> Unit,
     val onPlay: () -> Unit,
+    val actionLabel: String? = null,
 )
 
 @Composable
@@ -702,7 +722,7 @@ private fun qqSpotlightCards(model: AuraViewModel, login: () -> Unit): List<Clou
         }
         return CloudSpotlightCard(key, subtitle, title, artwork,
             onOpen = { if (songs.isEmpty()) unavailableAction() else model.openQqSpotlightSongs(key, title, songs, artwork) },
-            onPlay = { if (songs.isEmpty()) unavailableAction() else model.play(songs, 0) },
+            onPlay = { if (songs.isEmpty()) unavailableAction() else model.play(songs) },
         )
     }
 
@@ -749,7 +769,7 @@ private fun rememberSpotlightCards(
                     title = dailyLabel,
                     artwork = artwork,
                     onOpen = { model.openCollection(MusicCollection("cloud:daily", dailyLabel, "", dailySongs, artwork)) },
-                    onPlay = { model.play(dailySongs, 0) },
+                    onPlay = { model.play(dailySongs) },
                 )
             )
         }
@@ -888,7 +908,8 @@ internal fun CloudSpotlightTile(
                     .clickable(onClick = card.onPlay),
                 contentAlignment = Alignment.Center,
             ) {
-                Image(
+                if (card.actionLabel != null) Text(card.actionLabel, color=playFgColor, fontSize=12.sp, maxLines=1)
+                else Image(
                     painter = painterResource(R.drawable.ic_player_play),
                     contentDescription = tr("play", "播放"),
                     modifier = Modifier.size(13.dp),

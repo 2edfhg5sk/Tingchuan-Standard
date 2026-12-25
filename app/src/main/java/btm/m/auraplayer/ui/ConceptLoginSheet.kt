@@ -54,7 +54,7 @@ import kotlinx.coroutines.flow.first
         try {
             if (code == null) {
                 status = "正在获取授权…"
-                val fresh = retryLoginRead({ status = "正在重新连接…" }) { account.conceptCode() }
+                val fresh = retryLoginRead({ status = "正在重新连接…" }) { account.kugouCode() }
                 ensureActive()
                 check(fresh.image.isNotBlank() || fresh.url.isNotBlank())
                 expires = android.os.SystemClock.elapsedRealtime() + 120000L
@@ -195,7 +195,8 @@ import kotlinx.coroutines.flow.first
                     qr.poll()
                 }
                 ensureActive()
-                if (generation != requestId || code !== qr) return@LaunchedEffect
+                if (generation != requestId || code !== qr || !foreground) return@LaunchedEffect
+                if (android.os.SystemClock.elapsedRealtime() >= expires) break
                 if (result.ok) {
                     locked = true
                     stage = "验证账号"

@@ -143,31 +143,16 @@ internal fun LocalHomePage(
             mixedPool[(mixStart + index) % mixedPool.size]
         }
     }
+    val rediscover = model.poolSource(mixedPool, TrackPreviewCount, mixStart)
     val advanceMix: () -> Unit = {
         if (mixedPool.size > 1) {
             val step = if (mixedPool.size > TrackPreviewCount) TrackPreviewCount else 1
             mixStart = (mixStart + step) % mixedPool.size
+            val next = List(mix.size) { mixedPool[(mixStart + it) % mixedPool.size] }
+            model.recommendationRefresh(rediscover)?.invoke(next, mixStart)
         }
     }
-    var lastAutoMixKey by remember { mutableStateOf<String?>(null) }
-    val mixKeys = remember(mix) { mix.mapTo(HashSet()) { it.key } }
-    val currentMixKeys by rememberUpdatedState(mixKeys)
-    val poolKeys = remember(mixedPool) { mixedPool.mapTo(HashSet()) { it.key } }
-    val triggeredMixKeys = remember { linkedSetOf<String>() }
-    LaunchedEffect(mixedPool.size) {
-        if (mixedPool.size <= 1 || mixKeys.isEmpty()) return@LaunchedEffect
-        snapshotFlow { model.current?.key }.collect { currentKey ->
-            if (lastAutoMixKey != currentKey) {
-                val previous = lastAutoMixKey
-                lastAutoMixKey = currentKey
-                if (currentKey == null || previous == null) return@collect
-                if (currentKey !in currentMixKeys || currentKey !in poolKeys) return@collect
-                if (!triggeredMixKeys.add(currentKey)) return@collect
-                while (triggeredMixKeys.size > 256) triggeredMixKeys.remove(triggeredMixKeys.first())
-                advanceMix()
-            }
-        }
-    }
+    // Local discovery advances only on a deliberate refresh or a horizontal end gesture.
     val covers = remember(songs, library.added) {
         (library.added.asSequence() + songs.asSequence())
             .map { it.artwork }.filter { it.isNotBlank() }.distinct().take(2).toList()
@@ -246,7 +231,7 @@ internal fun LocalHomePage(
                     }
                     key(mixStart) {
                         PopularSongStrip(mix, model, inset, accent = accent, subtitle = { it.artist },
-                            onNearEnd = if (mixedPool.size > 1) advanceMix else null) { model.playInOrder(mix,it) }
+                            onNearEnd = if (mixedPool.size > 1) advanceMix else null) { model.playRecommendations(mix, it, rediscover) }
                     }
                 }
             }

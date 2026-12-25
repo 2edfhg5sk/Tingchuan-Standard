@@ -396,6 +396,18 @@ internal fun PlayerTransportRow(
     horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(spacing, Alignment.CenterHorizontally),
     modifier: Modifier = Modifier,
 ) {
+    val lock=LocalLockedPlayback.current
+    if(lock!=null && !lock.config.changeTrack) {
+        Box(modifier,contentAlignment=Alignment.Center) {
+            val playing=lock.frame.clock.isPlaying
+            PlayerButton(if(playing)R.drawable.ic_player_pause else R.drawable.ic_player_play,
+                if(playing)"暂停" else "播放",activeInk,41.dp*scale,60.dp*scale,lock::play,!lock.preview)
+        }
+        return
+    }
+    val prevTrack:()->Unit = if(lock==null) model::previous else lock::previous
+    val nextTrack:()->Unit = if(lock==null) model::next else lock::next
+    val playPause:()->Unit = if(lock==null) model::togglePlayback else lock::play
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -411,17 +423,18 @@ internal fun PlayerTransportRow(
                     width = 50.dp * scale,
                     height = 50.dp * scale,
                     iconSize = 30.dp * scale * PlayerIconScale,
-                    onClick = model::previous,
+                    onClick = prevTrack,
                 )
                 MaterialExpressivePlayPauseButton(
-                    playing = (LocalCastFrame.current?.playing ?: model.playbackRequested),
-                    label = if ((LocalCastFrame.current?.playing ?: model.playbackRequested)) tr("pause", "暂停") else tr("play", "播放"),
+                    playing = (lock?.frame?.clock?.isPlaying ?: LocalCastFrame.current?.playing ?: model.playbackRequested),
+                    label = if ((lock?.frame?.clock?.isPlaying ?: LocalCastFrame.current?.playing ?: model.playbackRequested)) tr("pause", "暂停") else tr("play", "播放"),
                     colors = expressive,
                     touchHeight = 58.dp * scale,
                     pausedWidth = 66.dp * scale,
                     playingWidth = 82.dp * scale,
                     iconSize = 36.dp * scale * PlayerIconScale,
-                    onClick = model::togglePlayback,
+                    onClick = playPause,
+                    loading = LocalCastFrame.current == null && model.audioLoading,
                 )
                 MaterialExpressiveTransportButton(
                     icon = R.drawable.ic_player_next,
@@ -431,7 +444,7 @@ internal fun PlayerTransportRow(
                     width = 50.dp * scale,
                     height = 50.dp * scale,
                     iconSize = 30.dp * scale * PlayerIconScale,
-                    onClick = model::next,
+                    onClick = nextTrack,
                 )
             }
             oneUi != null -> {
@@ -441,15 +454,16 @@ internal fun PlayerTransportRow(
                     colors = oneUi,
                     touchSize = 50.dp * scale,
                     iconSize = 30.dp * scale * PlayerIconScale,
-                    onClick = model::previous,
+                    onClick = prevTrack,
                 )
                 OneUiPlayerPlayPauseButton(
-                    playing = (LocalCastFrame.current?.playing ?: model.playbackRequested),
-                    label = if ((LocalCastFrame.current?.playing ?: model.playbackRequested)) tr("pause", "暂停") else tr("play", "播放"),
+                    playing = (lock?.frame?.clock?.isPlaying ?: LocalCastFrame.current?.playing ?: model.playbackRequested),
+                    label = if ((lock?.frame?.clock?.isPlaying ?: LocalCastFrame.current?.playing ?: model.playbackRequested)) tr("pause", "暂停") else tr("play", "播放"),
                     colors = oneUi,
                     touchSize = 60.dp * scale,
                     iconSize = 38.dp * scale * PlayerIconScale,
-                    onClick = model::togglePlayback,
+                    onClick = playPause,
+                    loading = LocalCastFrame.current == null && model.audioLoading,
                 )
                 OneUiPlayerTransportButton(
                     icon = R.drawable.ic_player_next,
@@ -457,7 +471,7 @@ internal fun PlayerTransportRow(
                     colors = oneUi,
                     touchSize = 50.dp * scale,
                     iconSize = 30.dp * scale * PlayerIconScale,
-                    onClick = model::next,
+                    onClick = nextTrack,
                 )
             }
             else -> {
@@ -467,15 +481,16 @@ internal fun PlayerTransportRow(
                     color = activeInk,
                     iconSize = 38.dp * scale,
                     touchSize = 52.dp * scale,
-                    onClick = model::previous,
+                    onClick = prevTrack,
                 )
                 PlayerButton(
-                    icon = if ((LocalCastFrame.current?.playing ?: model.playbackRequested)) R.drawable.ic_player_pause else R.drawable.ic_player_play,
-                    label = if ((LocalCastFrame.current?.playing ?: model.playbackRequested)) tr("pause", "暂停") else tr("play", "播放"),
+                    icon = if ((lock?.frame?.clock?.isPlaying ?: LocalCastFrame.current?.playing ?: model.playbackRequested)) R.drawable.ic_player_pause else R.drawable.ic_player_play,
+                    label = if ((lock?.frame?.clock?.isPlaying ?: LocalCastFrame.current?.playing ?: model.playbackRequested)) tr("pause", "暂停") else tr("play", "播放"),
                     color = activeInk,
                     iconSize = 48.dp * scale,
                     touchSize = 62.dp * scale,
-                    onClick = model::togglePlayback,
+                    onClick = playPause,
+                    loading = LocalCastFrame.current == null && model.audioLoading,
                 )
                 PlayerButton(
                     icon = R.drawable.ic_player_next,
@@ -483,7 +498,7 @@ internal fun PlayerTransportRow(
                     color = activeInk,
                     iconSize = 38.dp * scale,
                     touchSize = 52.dp * scale,
-                    onClick = model::next,
+                    onClick = nextTrack,
                 )
             }
         }
@@ -506,11 +521,17 @@ internal fun PlayerActionRow(
     onQueue: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val lock=LocalLockedPlayback.current
+    if(lock!=null) {
+        LockedActions(lock,activeInk,bottomTouch,bottomIcon,horizontalArrangement,modifier)
+        return
+    }
     val modeIcon = when (model.playbackMode) {
         1 -> R.drawable.ic_player_shuffle
         2 -> R.drawable.ic_player_repeat_one
         btm.m.auraplayer.HEARTBEAT_PLAYBACK_MODE -> R.drawable.ic_player_heartbeat
         btm.m.auraplayer.ROAMING_PLAYBACK_MODE -> R.drawable.ic_player_roaming
+        btm.m.auraplayer.playback.SEQUENTIAL -> R.drawable.ic_player_sequential
         else -> R.drawable.ic_player_repeat
     }
     val modeDescription = when (model.playbackMode) {
@@ -518,6 +539,7 @@ internal fun PlayerActionRow(
         2 -> tr("repeat_one_mode", "单曲循环")
         btm.m.auraplayer.HEARTBEAT_PLAYBACK_MODE -> tr("heartbeat_mode", "心动模式")
         btm.m.auraplayer.ROAMING_PLAYBACK_MODE -> tr("roaming_mode", "漫游模式")
+        btm.m.auraplayer.playback.SEQUENTIAL -> tr("sequential_mode", "顺序播放")
         else -> tr("repeat_all_mode", "列表循环")
     }
     @Suppress("UNUSED_VARIABLE")
@@ -688,7 +710,8 @@ internal fun resolveCoverThemeDockLayout(
     playing: Boolean,
 ): CoverThemeDockLayout {
     val sliderHeight = when (glowProgress) {
-        GlowProgressStyle.ONE -> if (dockCompact) 26.dp else 30.dp
+        GlowProgressStyle.ONE, GlowProgressStyle.SCALE, GlowProgressStyle.TIDE, GlowProgressStyle.SPECTRUM -> if (dockCompact) 26.dp else 30.dp
+        GlowProgressStyle.COMET, GlowProgressStyle.METER, GlowProgressStyle.TRANSIT -> if (dockCompact) 24.dp else 28.dp
         GlowProgressStyle.HYPER -> if (dockCompact) 22.dp else 26.dp
         GlowProgressStyle.OFF -> if (dockCompact) 20.dp else 22.dp
     }
@@ -1097,7 +1120,8 @@ internal fun PlayerCoverflowStage(
         )
     }
 
-    val visibleQueue = remember(model.queue, model.queueIndex, model.playbackMode) {
+    val locked=LocalLockedPlayback.current!=null
+    val visibleQueue = if(locked)listOf(song) else remember(model.queue, model.queueIndex, model.playbackMode) {
         if (model.playbackMode == btm.m.auraplayer.ROAMING_PLAYBACK_MODE) {
             model.queue.take((model.queueIndex + 1).coerceIn(0, model.queue.size))
         } else {
@@ -1178,7 +1202,7 @@ internal fun PlayerCoverflowStage(
         SideEffect { ticket.caption=box }
     }
     LaunchedEffect(pagerState, projection) {
-        if(projection) return@LaunchedEffect
+        if(projection || locked) return@LaunchedEffect
         snapshotFlow { pagerState.settledPage to pagerState.isScrollInProgress }
             .collect { (settled, scrolling) ->
                 if (!scrolling && !syncingExternalTarget && latestStageVisible && settled != latestTargetIndex && settled in tracks.indices) {
@@ -1196,7 +1220,7 @@ internal fun PlayerCoverflowStage(
     val miuixCenteredHighlight = remember { EdgeStrokes.Default.copy(width = 0.85.dp) }
 
     Box(modifier = modifier.fillMaxSize()) {
-        if (!projection) PlayerQueueCounterBadge(
+        if (!locked && !projection) PlayerQueueCounterBadge(
             currentOneBased = targetIndex + 1,
             totalCount = tracks.size,
             miuixBackdrop = miuixBackdrop,

@@ -269,16 +269,52 @@ internal object SodaClient {
     }
 
     /** 账号收藏的专辑/歌单：GET /luna/pc/me/collection/mixed（空列表时服务端不返回 mixed_collections）。 */
-    internal fun collections(cookie: String, deviceId: String = "7293846150283746", installId: String = "7293846150283747"): List<SodaCollection> {
-        val url = pcUrl("/luna/pc/me/collection/mixed", deviceId, installId).toHttpUrl().newBuilder()
-            .addQueryParameter("cursor", "0").addQueryParameter("count", "50")
-            .addQueryParameter("item_types", "album").addQueryParameter("item_types", "playlist").build()
-        val builder = Request.Builder().url(url).header("Accept", "application/json")
+    internal fun collections(cookie: String, deviceId: String = "7293846150283746", installId: String = "7293846150283747",
+                             beforePage: () -> Unit = {}): List<SodaCollection> {
+        return SodaLists.collect({ "${it.type}:${it.id}" }) { cursor ->
+            beforePage()
+            val response = readPc("/luna/pc/me/collection/mixed", cookie, deviceId, installId,
+                "cursor" to cursor.toString(), "count" to "50", "item_types" to "album", "item_types" to "playlist")
+            decodeCollectionPage(response, cursor)
+        }
+    }
+    internal fun decodeCollectionPage(response: JSONObject, cursor: Int): CloudPage<SodaCollection> {
+        val page = response.optJSONObject("data") ?: response
+        val count = page.optJSONArray("mixed_collections")?.length() ?: 0
+        val next = page.optInt("next_cursor", response.optInt("next_cursor", cursor + count))
+        val total = page.optInt("total", response.optInt("total", -1)).takeIf { it >= 0 }
+        val more = page.optBoolean("has_more", response.optBoolean("has_more", total != null && next < total))
+        return CloudPage(decodeCollections(page), maxOf(next, cursor), more && next > cursor, total)
+    }
+
+    private fun readPc(path: String, cookie: String, deviceId: String, installId: String,
+                       vararg args: Pair<String, String>): JSONObject {
+        val url = pcUrl(path, deviceId, installId).toHttpUrl().newBuilder()
+        args.forEach { (k, v) -> url.addQueryParameter(k, v) }
+        val builder = Request.Builder().url(url.build()).header("Accept", "application/json")
             .header("User-Agent", "LunaPC/3.7.0(452316191)").get()
         if (cookie.isNotBlank()) builder.header("Cookie", cookie.trim())
         val reply = execute(builder.build())
         if (reply.code !in 200..299) throw java.io.IOException("SODA_HTTP_${reply.code}")
-        return decodeCollections(JSONObject(reply.body))
+        return JSONObject(reply.body)
+    }
+    internal fun discover() = JSONObject(postPc("/luna/pc/discover", JSONObject(), "", "7293846150283746", "7293846150283747").body)
+    internal fun chart(id: String): JSONObject {
+        require(id.matches(Regex("[0-9]{10,22}")))
+        return readPc("/luna/pc/charts/$id", "", "7293846150283746", "7293846150283747")
+    }
+    internal fun playlistTracks(id: String, session: String = "", dev: String = "7293846150283746",
+                                 iid: String = "7293846150283747", beforePage: () -> Unit = {}): List<Song> {
+        require(id.matches(Regex("[0-9]{10,22}")))
+        return SodaLists.collect(Song::key) { cursor ->
+            beforePage()
+            val page = readPc("/luna/pc/playlist/detail", session, dev, iid,
+                "playlist_id" to id, "cursor" to cursor.toString(), "count" to "200")
+            val body = page.optJSONObject("data") ?: page
+            if (!body.has("media_resources") && !body.has("playlist") && !body.has("next_cursor") && !page.has("next_cursor"))
+                throw java.io.IOException("SODA_PLAYLIST_UNAVAILABLE")
+            decodePlaylistDetail(page, cursor)
+        }
     }
 
     /** 纯解析：mixed_collections[].{item_type, album|playlist}；缺 id 或标题的条目跳过。 */
@@ -312,7 +348,7 @@ internal object SodaClient {
     }
 
     internal fun decodeAlbumTracks(root: JSONObject): List<Song> {
-        val rows = root.optJSONArray("tracks") ?: return emptyList()
+        val rows = (root.optJSONObject("data") ?: root).optJSONArray("tracks") ?: return emptyList()
         val out = ArrayList<Song>()
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i) ?: continue
@@ -562,21 +598,22 @@ internal object SodaClient {
         return decodePlaylistDetail(JSONObject(reply.body), offset)
     }
 
-    /** 纯解析：按服务端顺序取曲目，缺 id/标题的行跳过；无新歌时不再续页。 */
+    /** 以服务端游标为准。短页和整页不可见的曲目都可能有下一页。 */
     internal fun decodePlaylistDetail(root: JSONObject, offset: Int): CloudPage<Song> {
-        val page = root.optJSONObject("data")?.takeIf { it.has("media_resources") } ?: root
-        val rows = page.optJSONArray("media_resources") ?: return CloudPage(emptyList(), offset, false)
+        val page = root.optJSONObject("data") ?: root
+        val rows = page.optJSONArray("media_resources") ?: JSONArray()
         val distinct = (0 until rows.length()).mapNotNull { i ->
             rows.optJSONObject(i)?.let(::mediaTrack)
         }.distinctBy { it.key }
         val cursor = page.optInt("next_cursor", root.optInt("next_cursor", -1))
         val next = if (cursor >= 0) cursor else offset + rows.length()
-        val more = page.optBoolean("has_more", root.optBoolean("has_more")) && distinct.isNotEmpty() && next > offset
         val total = page.optInt("total", root.optInt("total", -1)).takeIf { it >= 0 }
+            ?: page.optJSONObject("playlist")?.optInt("count_tracks", -1)?.takeIf { it >= 0 }
+        val more = page.optBoolean("has_more", root.optBoolean("has_more", total != null && next < total)) && next > offset
         return CloudPage(distinct, maxOf(offset, next), more, total)
     }
 
-    private fun mediaTrack(row: JSONObject): Song? {
+    internal fun mediaTrack(row: JSONObject): Song? {
         val entity = row.optJSONObject("entity")
         val track = entity?.optJSONObject("track_wrapper")?.optJSONObject("track")
             ?: entity?.optJSONObject("track")

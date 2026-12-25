@@ -14,6 +14,7 @@ import btm.m.auraplayer.playback.TokyoSceneTime
 import java.util.Calendar
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.sin
@@ -60,7 +61,7 @@ internal data class TokyoWalkBlend(
         TokyoSceneLandmark.SHINJUKU_NEON -> shinjuku
         TokyoSceneLandmark.ASAKUSA_LANTERN -> asakusa
         TokyoSceneLandmark.ODAIBA_BAY -> odaiba
-        TokyoSceneLandmark.CITY_WALK -> 1f
+        TokyoSceneLandmark.CITY_WALK -> if (dominantLandmark == landmark) 1f else 0f
     }
 
     companion object {
@@ -70,7 +71,7 @@ internal data class TokyoWalkBlend(
             TokyoSceneLandmark.SHINJUKU_NEON -> TokyoWalkBlend(shinjuku = 1f, dominantLandmark = TokyoSceneLandmark.SHINJUKU_NEON)
             TokyoSceneLandmark.ASAKUSA_LANTERN -> TokyoWalkBlend(asakusa = 1f, dominantLandmark = TokyoSceneLandmark.ASAKUSA_LANTERN)
             TokyoSceneLandmark.ODAIBA_BAY -> TokyoWalkBlend(odaiba = 1f, dominantLandmark = TokyoSceneLandmark.ODAIBA_BAY)
-            TokyoSceneLandmark.CITY_WALK -> TokyoWalkBlend(shibuya = 1f, dominantLandmark = TokyoSceneLandmark.SHIBUYA_CROSSING)
+            TokyoSceneLandmark.CITY_WALK -> TokyoWalkBlend(dominantLandmark = landmark)
         }
     }
 }
@@ -82,55 +83,11 @@ internal data class CityWalkBillboardStyle(
     val strideCadence: Float,
 )
 
-private val CITY_WALK_TOUR_ORDER = listOf(
-    TokyoSceneLandmark.SHIBUYA_CROSSING,
-    TokyoSceneLandmark.SHINJUKU_NEON,
-    TokyoSceneLandmark.TOKYO_TOWER,
-    TokyoSceneLandmark.ASAKUSA_LANTERN,
-    TokyoSceneLandmark.ODAIBA_BAY,
-)
-
-private const val CITY_WALK_SEGMENT_SECONDS = 11.5f
-private const val CITY_WALK_MORPH_SECONDS = 3.2f
-
-internal fun resolveTokyoWalkBlend(
-    landmark: TokyoSceneLandmark,
-    timeSec: Float,
-): TokyoWalkBlend {
-    if (landmark != TokyoSceneLandmark.CITY_WALK) {
-        return TokyoWalkBlend.single(landmark)
-    }
-    val totalStops = CITY_WALK_TOUR_ORDER.size
-    val totalCycle = totalStops * CITY_WALK_SEGMENT_SECONDS
-    val wrappedTime = ((timeSec % totalCycle) + totalCycle) % totalCycle
-    val idx = (wrappedTime / CITY_WALK_SEGMENT_SECONDS).toInt().coerceIn(0, totalStops - 1)
-    val localTime = wrappedTime - idx * CITY_WALK_SEGMENT_SECONDS
-    val curr = CITY_WALK_TOUR_ORDER[idx]
-    val next = CITY_WALK_TOUR_ORDER[(idx + 1) % totalStops]
-    val morphStart = CITY_WALK_SEGMENT_SECONDS - CITY_WALK_MORPH_SECONDS
-    val morphT = if (localTime > morphStart) {
-        val raw = ((localTime - morphStart) / CITY_WALK_MORPH_SECONDS).coerceIn(0f, 1f)
-        raw * raw * (3f - 2f * raw)
-    } else {
-        0f
-    }
-    val wCurr = 1f - morphT
-    val wNext = morphT
-
-    fun wFor(target: TokyoSceneLandmark): Float =
-        (if (curr == target) wCurr else 0f) + (if (next == target) wNext else 0f)
-
-    return TokyoWalkBlend(
-        shibuya = wFor(TokyoSceneLandmark.SHIBUYA_CROSSING),
-        tokyoTower = wFor(TokyoSceneLandmark.TOKYO_TOWER),
-        shinjuku = wFor(TokyoSceneLandmark.SHINJUKU_NEON),
-        asakusa = wFor(TokyoSceneLandmark.ASAKUSA_LANTERN),
-        odaiba = wFor(TokyoSceneLandmark.ODAIBA_BAY),
-        dominantLandmark = if (morphT >= 0.5f) next else curr,
-    )
-}
+internal fun resolveTokyoWalkBlend(landmark: TokyoSceneLandmark, timeSec: Float): TokyoWalkBlend =
+    TokyoWalkBlend.single(landmark)
 
 internal fun lerpWalkBlend(a: TokyoWalkBlend, b: TokyoWalkBlend, t: Float): TokyoWalkBlend {
+    if (a.dominantLandmark == TokyoSceneLandmark.CITY_WALK || b.dominantLandmark == TokyoSceneLandmark.CITY_WALK) return b
     val c = t.coerceIn(0f, 1f)
     val s = lerpF(a.shibuya, b.shibuya, c)
     val tt = lerpF(a.tokyoTower, b.tokyoTower, c)
@@ -160,6 +117,8 @@ internal fun resolveCityWalkBillboardStyle(
     timeSec: Float,
 ): CityWalkBillboardStyle {
     val blend = resolveTokyoWalkBlend(landmark, timeSec)
+    if (landmark==TokyoSceneLandmark.CITY_WALK) return CityWalkBillboardStyle(
+        wallTiltYDeg=16f,wallTiltXDeg=6f,pitchBiasDeg=3.5f,strideCadence=timeSec*1.48f)
     val tiltY = blend.shibuya * 21f +
         blend.shinjuku * 29f +
         blend.tokyoTower * 15f +
@@ -415,6 +374,45 @@ private fun lerpLighting(a: TokyoLightingState, b: TokyoLightingState, t: Float)
 internal fun tokyoCamera(w: Float, h: Float, tilt: Offset, phase: Float, walk: TokyoWalkBlend): Camera3D {
     val wide = smoothStep(0.72f, 1.6f, w / h)
     val drift = phase * (2f * PI.toFloat() / 30f)
+    if (walk.dominantLandmark==TokyoSceneLandmark.CITY_WALK) {
+        // AliveSmusic AGPL-3.0-or-later walking camera. Pin the commercial avenue,
+        // so returning to the lyrics cannot restart the five-district tour at Shibuya.
+        val walkBlend = TokyoWalkBlend.single(TokyoSceneLandmark.SHINJUKU_NEON)
+        val aspect = (w / h).coerceIn(0.40f, 2.60f)
+        val landscapeMix = ((aspect - 0.85f) / 0.85f).coerceIn(0f, 1f)
+    
+        val strideRad = phase * 1.48f * (2f * PI.toFloat())
+        val walkBobY = (abs(sin(strideRad)) - 0.5f) * 0.30f
+        val walkSwayX = cos(strideRad * 0.5f) * 0.36f
+    
+        val camHeight = walkBlend.shibuya * 7.2f +
+            walkBlend.shinjuku * 4.5f +
+            walkBlend.tokyoTower * 5.2f +
+            walkBlend.asakusa * 3.9f +
+            walkBlend.odaiba * 6.2f + walkBobY
+    
+        val yawBias = walkBlend.shinjuku * 0.024f - walkBlend.tokyoTower * 0.018f + walkBlend.odaiba * 0.022f
+        val horizonFrac = lerpF(0.47f, 0.495f, landscapeMix) + walkBlend.shinjuku * 0.015f
+        val horizonY = h * horizonFrac + tilt.y * h * 0.042f + walkBobY * 3.8f
+    
+        val yaw = -tilt.x * 0.068f + yawBias
+        val pitch = tilt.y * 0.036f - 0.014f
+        val baseFocal = lerpF(w * 1.12f, h * 1.32f, landscapeMix)
+        val focal = baseFocal * (1f + walkBlend.shinjuku * 0.05f - walkBlend.odaiba * 0.04f)
+    
+        return Camera3D(
+            x = tilt.x * 7.5f + walkSwayX,
+            y = camHeight,
+            z = -18f,
+            sinYaw = sin(yaw),
+            cosYaw = cos(yaw),
+            sinPitch = sin(pitch),
+            cosPitch = cos(pitch),
+            focal = focal,
+            halfW = w * 0.5f,
+            horizonY = horizonY,
+        )
+    }
     val height = 9f + walk.shibuya * 4.5f + walk.odaiba * 4f - walk.asakusa * 3.5f - walk.shinjuku * 2f
     val focal = min(w * 0.85f, h * 0.79f)
     return Camera3D(
@@ -453,7 +451,7 @@ internal fun drawTokyoCityscapeScene(
 
     // Fade the assembled district as one layer. Per-window alpha during a
     // dissolve makes the backs of buildings show through their front faces.
-    for (district in CITY_WALK_TOUR_ORDER) {
+    for (district in TokyoSceneLandmark.entries) {
         val weight = walkBlend.weightOf(district)
         if (weight <= 0.001f) continue
         val canvas = scope.drawContext.canvas
@@ -467,7 +465,7 @@ internal fun drawTokyoCityscapeScene(
             TokyoSceneLandmark.SHINJUKU_NEON -> drawShinjukuDistrict(scope, cam, scratch, lighting, phase, wide, 1f)
             TokyoSceneLandmark.TOKYO_TOWER -> drawTokyoTowerDistrict(scope, cam, scratch, lighting, phase, wide, 1f)
             TokyoSceneLandmark.ASAKUSA_LANTERN -> drawAsakusaDistrict(scope, cam, scratch, lighting, phase, wide, 1f)
-            TokyoSceneLandmark.CITY_WALK -> Unit
+            TokyoSceneLandmark.CITY_WALK -> drawOriginalWalkingAvenue(scope,cam,scratch,lighting,phase,wide,1f)
         }
         if (weight < 0.999f) canvas.restore()
     }
@@ -1328,4 +1326,157 @@ private fun drawTokyoAtmosphereVeil(scope: DrawScope, lighting: TokyoLightingSta
         0.43f to ink.copy(alpha = 0.12f),
         1f to ink.copy(alpha = 0.12f + wide * 0.34f),
     ))
+}
+
+// Walking road and storefronts adapted from AliveSmusic PlayerTokyoCityScene.kt (AGPL-3.0-or-later).
+private fun drawOriginalWalkRoad(
+    scope: DrawScope,
+    cam: Camera3D,
+    scratch: TokyoRenderScratch,
+    lighting: TokyoLightingState,
+    roadHalfW: Float,
+    laneAccentColor: Color,
+    phase: Float,
+    blend: Float,
+    pedestrianPromenade: Boolean = false,
+) {
+    if (blend <= 0.01f) return
+    val roadNearCol = lighting.roadBaseColor.copy(alpha = 0.96f * blend)
+    val roadFarCol = lerp(lighting.roadBaseColor, lighting.horizonColor, 0.30f).copy(alpha = 0.90f * blend)
+    drawClippedQuad3D(
+        scope, cam, scratch,
+        -190f, 0f, -14f,
+        190f, 0f, -14f,
+        240f, 0f, 225f,
+        -240f, 0f, 225f,
+        lerp(roadNearCol, roadFarCol, 0.38f),
+    )
+
+    // Raised Japanese sidewalks with 3D vertical curb riser & tactile yellow Braille blocks
+    val sidewalkCol = lerp(lighting.facadeSideDay, lighting.roadBaseColor, 0.38f).copy(alpha = 0.93f * blend)
+    val curbRiserCol = lerp(lighting.celShadowColor, lighting.inkOutlineColor, 0.35f).copy(alpha = 0.94f * blend)
+    val outerSpan = 160f
+    drawGroundRect(scope, cam, scratch, -outerSpan, -roadHalfW, -14f, 185f, sidewalkCol, y = 0.22f)
+    drawGroundRect(scope, cam, scratch, roadHalfW, outerSpan, -14f, 185f, sidewalkCol, y = 0.22f)
+
+    val ink = lighting.inkOutlineColor.copy(alpha = 0.84f * blend)
+    drawClippedQuad3D(scope, cam, scratch, -roadHalfW, 0f, -14f, -roadHalfW, 0.22f, -14f, -roadHalfW, 0.22f, 185f, -roadHalfW, 0f, 185f, curbRiserCol, ink, 1.15f)
+    drawClippedQuad3D(scope, cam, scratch, roadHalfW, 0f, -14f, roadHalfW, 0.22f, -14f, roadHalfW, 0.22f, 185f, roadHalfW, 0f, 185f, curbRiserCol, ink, 1.15f)
+
+    // Iconic Japanese yellow tactile paving strips along both sidewalks
+    val tactileCol = lerp(Color(0xFFE5BA42), lighting.horizonColor, 0.16f + 0.36f * lighting.nightness)
+        .copy(alpha = lerpF(0.65f, 0.88f, lighting.daylight) * blend)
+    drawGroundRect(scope, cam, scratch, -roadHalfW - 1.55f, -roadHalfW - 0.95f, -10f, 155f, tactileCol, y = 0.24f)
+    drawGroundRect(scope, cam, scratch, roadHalfW + 0.95f, roadHalfW + 1.55f, -10f, 155f, tactileCol, y = 0.24f)
+
+    val strideSpacing = 20f
+    val travelZ = (phase * 7.8f) % strideSpacing
+    if (!pedestrianPromenade) {
+        // Center road dashed divider lines
+        val laneDashCol = lerp(Color(0xFFD5DFED), lighting.horizonColor, 0.25f)
+            .copy(alpha = lerpF(0.45f, 0.72f, lighting.daylight) * blend)
+        for (slot in 0..8) {
+            val z0 = slot * strideSpacing - travelZ
+            if (z0 < -10f || z0 > 165f) continue
+            drawGroundRect(scope, cam, scratch, -0.22f, 0.22f, z0, z0 + 7.2f, laneDashCol, y = 0.05f)
+        }
+    }
+
+    val curbGlow = laneAccentColor.copy(alpha = (0.20f + 0.42f * lighting.cityLights) * blend)
+    for (slot in 0..7) {
+        val z0 = slot * strideSpacing - travelZ
+        if (z0 < -8f || z0 > 155f) continue
+        val z1 = z0 + 6.5f
+        drawClippedQuad3D(scope, cam, scratch, -roadHalfW - 0.18f, 0.24f, z0, -roadHalfW, 0.24f, z0, -roadHalfW, 0.24f, z1, -roadHalfW - 0.18f, 0.24f, z1, curbGlow)
+        drawClippedQuad3D(scope, cam, scratch, roadHalfW, 0.24f, z0, roadHalfW + 0.18f, 0.24f, z0, roadHalfW + 0.18f, 0.24f, z1, roadHalfW, 0.24f, z1, curbGlow)
+    }
+}
+
+private fun drawOriginalWalkingAvenue(
+    scope: DrawScope,
+    cam: Camera3D,
+    scratch: TokyoRenderScratch,
+    lighting: TokyoLightingState,
+    phase: Float,
+    landscapeMix: Float,
+    blend: Float,
+) {
+    drawOriginalWalkRoad(scope, cam, scratch, lighting, roadHalfW = 11.5f, laneAccentColor = lighting.billboardAccentB, phase = phase, blend = blend)
+
+    // Soft pastel anime rain-mirror sheen across central Kabukicho street
+    if (lighting.cityLights > 0.1f &&
+        cam.projectPoint(-8.5f, 0.06f, 8f, 0, scratch) &&
+        cam.projectPoint(8.5f, 0.06f, 8f, 1, scratch) &&
+        cam.projectPoint(8.5f, 0.06f, 125f, 2, scratch) &&
+        cam.projectPoint(-8.5f, 0.06f, 125f, 3, scratch)
+    ) {
+        fillQuad(
+            scope, scratch, 0, 1, 2, 3,
+            Brush.horizontalGradient(
+                0.0f to lighting.billboardAccentB.copy(alpha = 0.22f * lighting.cityLights * blend),
+                0.5f to lighting.billboardAccentA.copy(alpha = 0.16f * lighting.cityLights * blend),
+                1.0f to Color(0xFFFFB25C).copy(alpha = 0.18f * lighting.cityLights * blend),
+                startX = scratch.sx[0].coerceAtMost(scratch.sx[1]),
+                endX = scratch.sx[0].coerceAtLeast(scratch.sx[1]),
+            ),
+        )
+    }
+
+    // Dense cel-shaded zakkyo buildings, flanking skyline in landscape, bracket signs & catenary wires!
+    val spacing = 22f
+    val bScroll = (phase * 7.8f) % spacing
+    var prevPoleZ: Float? = null
+    for (position in 7 downTo 0) {
+        val slot=(position + kotlin.math.floor(phase * 7.8f / spacing).toInt()) % 120
+        val zCenter = 12f + position * spacing - bScroll
+        if (zCenter < -8f || zCenter > 160f) continue
+
+        if (landscapeMix > 0.04f) {
+            drawCelBuildingPair(
+                scope = scope, cam = cam, scratch = scratch, lighting = lighting,
+                xInner = 34f, width = 24f, depth = 20f, zCenter = zCenter + 4f,
+                leftHeight = 56f + (slot % 3) * 12f,
+                rightHeight = 60f + ((slot + 1) % 3) * 14f,
+                style = TokyoBuildingStyle.GLASS_TOWER,
+                hasMegaScreen = false, hasBalconies = false, phase = phase,
+                blend = blend * (0.68f + 0.26f * landscapeMix),
+                seed = 820 + slot * 13,
+            )
+        }
+
+        drawCelBuildingPair(
+            scope = scope,
+            cam = cam,
+            scratch = scratch,
+            lighting = lighting,
+            xInner = 12.2f,
+            width = 18f,
+            depth = 15f,
+            zCenter = zCenter,
+            leftHeight = 40f + (slot % 3) * 10f,
+            rightHeight = 44f + ((slot + 1) % 3) * 12f,
+            style = TokyoBuildingStyle.ZAKKYO_COMMERCIAL,
+            hasMegaScreen = false,
+            hasBalconies = true,
+            phase = phase,
+            blend = blend,
+            seed = 120 + slot * 19,
+        )
+        drawVerticalBracketSign3D(scope, cam, scratch, -12.0f, 3.3f, zCenter - 2.5f, 8.5f, 25.5f, -1, lighting, phase, blend, slot * 7)
+        drawVerticalBracketSign3D(scope, cam, scratch, 12.0f, 3.3f, zCenter + 2.5f, 10f, 28.5f, 1, lighting, phase, blend, slot * 11 + 3)
+        if (slot % 2 == 1) {
+            drawVendingMachine3D(scope, cam, scratch, -11.6f, zCenter + 6.5f, facingSign = 1f, lighting = lighting, blend = blend, seed = slot + 2)
+        }
+
+        drawUtilityPole3D(scope, cam, scratch, -10.8f, zCenter, 19f, lighting, blend)
+        drawUtilityPole3D(scope, cam, scratch, 10.8f, zCenter + 4f, 19f, lighting, blend)
+        if (slot % 2 == 0) {
+            drawCatenaryWireSpan(scope, cam, scratch, -10.8f, 17.8f, zCenter, 10.8f, 17.8f, zCenter + 4f, 1.4f, lighting.inkOutlineColor.copy(alpha = 0.68f * blend), 1.0f)
+        }
+        prevPoleZ?.let { pz ->
+            drawCatenaryWireSpan(scope, cam, scratch, -10.8f, 17.5f, pz, -10.8f, 17.5f, zCenter, 1.2f, lighting.inkOutlineColor.copy(alpha = 0.68f * blend), 1.0f)
+            drawCatenaryWireSpan(scope, cam, scratch, 10.8f, 17.5f, pz + 4f, 10.8f, 17.5f, zCenter + 4f, 1.2f, lighting.inkOutlineColor.copy(alpha = 0.68f * blend), 1.0f)
+        }
+        prevPoleZ = zCenter
+    }
 }

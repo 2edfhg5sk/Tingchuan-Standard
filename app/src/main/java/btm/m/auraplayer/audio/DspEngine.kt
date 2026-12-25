@@ -121,15 +121,27 @@ object DspResponseMath {
 
 /** No sample-rate conversion, delay lines or allocations in the sample loop. Stereo operations
  * only apply to actual stereo, never arbitrarily to surround channel pairs. */
-class DspEngine(val config: DspConfig, private val sampleRate: Int, private val channels: Int) {
+class DspEngine(val config: DspConfig, private val sampleRate: Int, private val channels: Int) : AudioFrameProcessor {
+    companion object {
+        private const val LIMITER_CEILING = 0.89 // -1.0 dBFS sample peak leaves true-peak margin
+    }
+
     private val filters: Array<Biquad>
+    /**
+     * Informational peak-budget estimate for UI/diagnostics (combined EQ peak + width + 1 dB).
+     * Signal gain is no longer statically reduced by this budget: the active output look-ahead
+     * limiter guards peaks dynamically so presets keep their designed loudness.
+     */
     val headroomDb: Double
     private val gain: Double
-    private val safetyGain: Double
     private val attack: Double
     private val release: Double
     private val limiterAttack: Double
     private val limiterRelease: Double
+    private val limiterLookahead: Int
+    private val limiterLine: Array<DoubleArray>
+    private val limiterPos: IntArray
+    private val limiterPeaks: SlidingMax
     private val crossPole: Double
     private val hasCompressor: Boolean
     private val thresholdLinear: Double
@@ -141,21 +153,24 @@ class DspEngine(val config: DspConfig, private val sampleRate: Int, private val 
     init {
         config.validate(); require(sampleRate in 8000..384000 && channels in 1..32)
         filters = config.bands.map { Biquad(it, sampleRate, channels) }.toTypedArray()
-        // Reserve for the combined response, rather than adding boosts at unrelated frequencies.
-        // A dense response grid + band centers + 0.1 dB margin is an estimate, not a peak guarantee;
-        // the final linked limiter still guards transients and high-Q custom responses.
+        // Informational peak budget estimate (combined response + width + 1 dB margin).
         val eqPeakDb = estimateEqPeakDb()
         headroomDb = if (config.bypass) 0.0 else config.preampDb - eqPeakDb -
             20 * log10(max(1.0, if (channels == 2) config.width else 1.0)) - 1.0
-        gain = 10.0.pow(headroomDb / 20)
-        safetyGain = 10.0.pow((headroomDb - config.preampDb) / 20)
+        // Loudness-neutral gain staging: only the user preamp applies statically; automatic
+        // EQ/width headroom is handled by the transparent look-ahead limiter at the output.
+        gain = 10.0.pow(config.preampDb / 20.0)
         attack = exp(-1 / (sampleRate * config.attackMs / 1000))
         release = exp(-1 / (sampleRate * config.releaseMs / 1000))
-        limiterAttack = exp(-1 / (sampleRate * .0005))
-        limiterRelease = exp(-1 / (sampleRate * .08))
+        limiterLookahead = (sampleRate * 0.003).roundToInt().coerceAtLeast(1)
+        limiterAttack = exp(-1.0 / (sampleRate * 0.0008))
+        limiterRelease = exp(-1.0 / (sampleRate * 0.12))
+        limiterLine = Array(channels) { DoubleArray(limiterLookahead) }
+        limiterPos = IntArray(channels)
+        limiterPeaks = SlidingMax(limiterLookahead + 1)
         crossPole = exp(-2 * PI * 700 / sampleRate)
         hasCompressor = config.ratio > 1.0
-        thresholdLinear = safetyGain * 10.0.pow(config.thresholdDb / 20.0)
+        thresholdLinear = 10.0.pow(config.thresholdDb / 20.0)
         compSlope = 1.0 - 1.0 / config.ratio
     }
 
@@ -172,17 +187,14 @@ class DspEngine(val config: DspConfig, private val sampleRate: Int, private val 
         for (band in config.bands) peak = max(peak, responseDb(band.frequency.coerceAtMost(sampleRate * .45)))
         return peak + .1
     }
-    fun processFrame(input: DoubleArray, output: DoubleArray) {
+    override fun processFrame(input: DoubleArray, output: DoubleArray) {
         if (config.bypass) { input.copyInto(output, endIndex = channels); return }
         for (ch in 0 until channels) {
             var x = input[ch] * gain
             for (filter in filters) x = filter.process(x, ch)
             if (config.saturation > 0) {
                 val drive = 1 + 4 * config.saturation
-                // Safety attenuation must not starve the nonlinear stage. The explicit user
-                // preamp still changes its drive; reapply safety gain before the output stage.
-                val driven = x / safetyGain
-                x = (1 - config.saturation) * x + config.saturation * safetyGain * tanh(driven * drive) / drive
+                x = (1 - config.saturation) * x + config.saturation * tanh(x * drive) / drive
             }
             output[ch] = x
         }
@@ -202,23 +214,28 @@ class DspEngine(val config: DspConfig, private val sampleRate: Int, private val 
         val compressorGain = if (hasCompressor) {
             val pole = if (peak > envelope) attack else release
             envelope = peak + pole * (envelope - peak)
-            // Threshold is measured before automatic safety attenuation, after user preamp/EQ.
-            // Otherwise adding an EQ band or widening stereo silently disables compression.
+            // Threshold is measured after user preamp/EQ, at the same level users hear.
             if (envelope > thresholdLinear) (thresholdLinear / envelope).pow(compSlope) else 1.0
         } else 1.0
-        val required = min(1.0, .95 / max(1e-12, peak * compressorGain))
-        val limiterPole = if (required < limiterGain) limiterAttack else limiterRelease
-        limiterGain = required + limiterPole * (limiterGain - required)
-        val postGain = compressorGain * limiterGain
-        for (ch in 0 until channels) output[ch] = softLimit(output[ch] * postGain)
-    }
-
-    /** C1-continuous soft-knee ceiling: identity below 0.88 (-1.11 dBFS), smooth tanh saturation up to 0.98. */
-    private fun softLimit(x: Double): Double {
-        if (!x.isFinite()) return 0.0
-        val ax = abs(x)
-        if (ax <= .88) return x
-        val shaped = (.88 + .10 * tanh((ax - .88) / .10)).coerceAtMost(.98)
-        return if (x >= 0.0) shaped else -shaped
+        var drivenPeak = 0.0
+        for (ch in 0 until channels) {
+            val y = output[ch] * compressorGain
+            output[ch] = y
+            drivenPeak = max(drivenPeak, abs(y))
+        }
+        // Transparent look-ahead limiter: the peak window sees the delayed sample plus the
+        // following look-ahead samples, so gain is already down before a transient exits the line.
+        val windowPeak = limiterPeaks.push(drivenPeak)
+        val target = if (windowPeak > LIMITER_CEILING) LIMITER_CEILING / windowPeak else 1.0
+        val limiterPole = if (target < limiterGain) limiterAttack else limiterRelease
+        limiterGain = target + limiterPole * (limiterGain - target)
+        for (ch in 0 until channels) {
+            val line = limiterLine[ch]
+            val p = limiterPos[ch]
+            val delayed = line[p]
+            line[p] = output[ch]
+            limiterPos[ch] = if (p + 1 >= limiterLookahead) 0 else p + 1
+            output[ch] = (delayed * limiterGain).coerceIn(-0.98, 0.98)
+        }
     }
 }

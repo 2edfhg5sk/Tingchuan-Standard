@@ -18,6 +18,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -143,18 +144,23 @@ internal fun GlowProgressSlider(
     var phasePrimary by remember { mutableFloatStateOf(0f) }
     var phaseSecondary by remember { mutableFloatStateOf(0f) }
     val smoothedBands = remember { FloatArray(OutputWaveform.SPECTRUM_BANDS) }
+    // The eight values can move without changing their mean. Read the revision in DrawScope only.
+    var bandRevision by remember { mutableIntStateOf(0) }
     var hasSpectrum by remember { mutableStateOf(false) }
     var avgEnergy by remember { mutableFloatStateOf(0f) }
 
-    DisposableEffect(waveform, style, active) {
-        waveform?.spectrumEnabled = (style == GlowProgressStyle.ONE && active)
-        onDispose { waveform?.spectrumEnabled = false }
+    val animateWave = style.usesSpectrum && active && playing && !dragging && enabled &&
+        !btm.m.auraplayer.ui.LocalLowPower.current && android.animation.ValueAnimator.areAnimatorsEnabled()
+    DisposableEffect(waveform, animateWave) {
+        val owner = Any()
+        if (animateWave) waveform?.requestSpectrum(owner, true)
+        onDispose { if (animateWave) waveform?.requestSpectrum(owner, false) }
     }
 
-    val animateWave = style == GlowProgressStyle.ONE && active && playing && !dragging && enabled
-    LaunchedEffect(style, active, playing, dragging, enabled, waveform) {
-        if (style != GlowProgressStyle.ONE || !active) {
+    LaunchedEffect(style, animateWave, active, waveform) {
+        if (!style.usesSpectrum || !animateWave || waveform == null) {
             smoothedBands.fill(0f)
+            bandRevision = 0
             hasSpectrum = false
             avgEnergy = 0f
             return@LaunchedEffect
@@ -162,37 +168,37 @@ internal fun GlowProgressSlider(
         val tau = 2f * PI.toFloat()
         var lastNanos = 0L
         while (isActive) {
-            var shouldContinue = animateWave
             withFrameNanos { nanos ->
+                if (nanos-lastNanos < 10_000_000L) return@withFrameNanos
                 val dt = if (lastNanos != 0L) ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f) else 0f
                 lastNanos = nanos
-                val snapshot = waveform?.snapshot
-                val fresh = animateWave &&
-                    snapshot != null &&
-                    snapshot.spectrum.size == smoothedBands.size &&
-                    (System.nanoTime() - snapshot.updatedNanos) < 280_000_000L
+                val snapshot = waveform.snapshot
+                val fresh = snapshot != null && snapshot.spectrum.size == smoothedBands.size &&
+                    spectrumIsFresh(System.nanoTime(), snapshot.updatedNanos)
                 hasSpectrum = fresh
                 var sum = 0f
-                var maxBand = 0f
+                var changed = false
                 for (i in smoothedBands.indices) {
+                    val old = smoothedBands[i]
                     val target = if (fresh) snapshot.spectrum[i] else 0f
-                    val rate = if (target > smoothedBands[i]) 0.30f else 0.12f
+                    val rate = if (style == GlowProgressStyle.SPECTRUM)
+                        spectrumSmoothing(dt, target > smoothedBands[i])
+                    else if (target > smoothedBands[i]) 0.30f else 0.12f
                     smoothedBands[i] += (target - smoothedBands[i]) * rate
                     if (smoothedBands[i] < 0.001f && target == 0f) smoothedBands[i] = 0f
                     sum += smoothedBands[i]
-                    if (smoothedBands[i] > maxBand) maxBand = smoothedBands[i]
+                    if (old != smoothedBands[i]) changed = true
                 }
                 val mean = sum / smoothedBands.size
-                avgEnergy = mean
-                if (animateWave) {
+                if (style == GlowProgressStyle.SPECTRUM) {
+                    if (changed) bandRevision = if (sum > .0001f) bandRevision + 1 else 0
+                } else if (style == GlowProgressStyle.ONE) {
+                    avgEnergy = mean
                     val flowSpeed = if (fresh) (1.35f + mean * 1.45f) else 1.75f
                     phasePrimary = (phasePrimary + dt * flowSpeed) % tau
                     phaseSecondary = (phaseSecondary + dt * flowSpeed * 1.65f) % tau
-                } else {
-                    shouldContinue = maxBand > 0.002f
                 }
             }
-            if (!shouldContinue) break
         }
     }
 
@@ -213,6 +219,11 @@ internal fun GlowProgressSlider(
     )
 
     val displayed = if (dragging) dragFraction else valueState
+    val signature = style.illustrated
+    val turn by rememberTurn(signature && !style.usesSpectrum && active && enabled && playing && !dragging, 4.8f)
+    val trail = if (signature) remember(accentColor, trackColor, isLightSurface) {
+        SignatureProgress(accentColor, trackColor, isLightSurface)
+    } else null
 
     val hdrPeakGain = if (enabled) LocalHdrControlPeakGain.current else 1f
     val rainTrack = if (style == GlowProgressStyle.ONE) {
@@ -261,6 +272,10 @@ internal fun GlowProgressSlider(
                 hdrPeakGain = hdrPeakGain,
             )
             GlowProgressStyle.OFF -> Unit
+            else -> if (trail != null) {
+                with(trail) { drawTrack(style, displayed, turn, dragging,
+                    if (style == GlowProgressStyle.SPECTRUM && bandRevision != 0) smoothedBands else null) }
+            }
         }
     }
 }

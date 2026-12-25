@@ -37,7 +37,7 @@ internal fun sodaQrFailure(root: JSONObject, code: Int, status: String): String?
     val detail = root.optJSONObject("data")?.optString("description").orEmpty() +
         root.optString("description") + root.optString("message")
     return when {
-        code == 2046 -> "汽水要求安全验证（2046），请在官方 App 完成验证后重试"
+        code == 2046 -> "汽水要求额外安全验证（2046），请使用安全组件扫码登录完成验证后重试"
         code == 7 && listOf("安全", "验证", "短信", "风险").any { it in detail } ->
             "为保证账号安全，请先在汽水音乐 App 完成验证（7）"
         code == 7 -> "汽水未完成授权（7），可能是访问频繁或需要验证。请在官方 App 核实后稍候重试"

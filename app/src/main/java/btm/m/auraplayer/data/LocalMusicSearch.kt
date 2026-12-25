@@ -66,8 +66,18 @@ internal fun localMusicSearch(
     }
     if (config.searchLyrics && request.category in listOf(SearchCategory.ALL, SearchCategory.LYRICS)) {
         val matchedSongKeys = hits.filter { it.kind == SearchCategory.SONG }.mapNotNullTo(mutableSetOf()) { it.song?.key }
+        // Reading embedded/sidecar lyrics touches every file. On a large local library a
+        // metadata search must not block on thousands of file reads; cap the lyric scan
+        // per request (the dedicated lyrics tab gets a larger budget).
+        val lyricBudgetMs = when {
+            songs.size <= 120 -> 2000L
+            request.category == SearchCategory.LYRICS -> 4500L
+            else -> 400L
+        }
+        val started = System.nanoTime()
         for (song in songs) {
             if (song.key in matchedSongKeys) continue
+            if (System.nanoTime() - started > lyricBudgetMs * 1_000_000L) break
             val snippet = matchLyrics(song, ::matchesText) ?: continue
             val subtitle = listOf(song.artist, snippet).filter { it.isNotBlank() }.joinToString(" · ")
             hits += MusicSearchHit(song.id, SearchCategory.LYRICS, song.title, subtitle, song.artwork, song, cloud = false)

@@ -32,8 +32,9 @@ internal fun AuraViewModel.startAudioFile(song:Song,url:String?,quality:String?,
     AppJournal.record(AppEvent.DOWNLOAD_START,MixRank.source(song))
     val row=FileTransfer(song,quality,"排队中")
     fileTransfers[key]=row
-    fun failed(message:String) {
+    fun failed(message:String, reason:String=message) {
         AppJournal.record(AppEvent.DOWNLOAD_FAILED,MixRank.source(song))
+        AppJournal.activity("DOWNLOAD_FAILED_DETAIL", "${MixRank.source(song)} | ${song.title.take(60)} - ${song.artist.take(60)} | ${diagnosticDetail(reason)}")
         fileTransfers[key]=row.copy(stage=message,failed=true)
         notify(message)
     }
@@ -73,7 +74,10 @@ internal fun AuraViewModel.startAudioFile(song:Song,url:String?,quality:String?,
             })
         } catch(e:CancellationException){AppJournal.record(AppEvent.DOWNLOAD_CANCEL,MixRank.source(song));throw e}
         catch(e:SourceFailure){ failed(e.message ?: "没有可保存的完整音频") }
-        catch(e:Exception){android.util.Log.w("AudioSave","storage: ${e.javaClass.simpleName}");failed("无法保存至音乐库，请检查存储空间与系统权限")}
+        catch(e:Exception){
+            android.util.Log.w("AudioSave","storage: ${e.javaClass.simpleName}")
+            failed("无法保存至音乐库，请检查存储空间与系统权限", "${e.javaClass.simpleName}: ${e.message.orEmpty()}")
+        }
         finally {
             if (fileJobs[key] === owner) {
                 fileJobs.remove(key)

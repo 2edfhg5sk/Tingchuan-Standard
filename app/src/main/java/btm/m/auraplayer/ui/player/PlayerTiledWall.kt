@@ -369,7 +369,8 @@ internal fun PlayerTiledStage(
     val haptics = LocalHapticFeedback.current
     val advancedMaterial = LocalAdvancedMaterialEnabled.current
 
-    val visibleQueue = remember(model.queue, model.queueIndex, model.playbackMode) {
+    val fromKeyguard=LocalLockedPlayback.current!=null
+    val visibleQueue = if(fromKeyguard)listOf(song) else remember(model.queue, model.queueIndex, model.playbackMode) {
         if (model.playbackMode == btm.m.auraplayer.ROAMING_PLAYBACK_MODE) {
             model.queue.take((model.queueIndex + 1).coerceIn(0, model.queue.size))
         } else {
@@ -680,7 +681,7 @@ internal fun PlayerTiledStage(
                                 scope.launch { panCol.animateTo(locked.col.toFloat(), lockSpec) }
                                 scope.launch { panRow.animateTo(locked.row.toFloat(), lockSpec) }
                                 if (chosenTrack != latestTargetIdx) {
-                                    model.queueTo(chosenTrack)
+                                    if(!fromKeyguard) model.queueTo(chosenTrack)
                                 }
                             } else {
                                 val backTo = latestAnchored
@@ -1187,7 +1188,7 @@ internal fun PlayerTiledStage(
         }
 
         // Top-left queue badge (dimmed cleanly while dragging)
-        if (LocalCastFrame.current == null) PlayerQueueCounterBadge(
+        if (!fromKeyguard && LocalCastFrame.current == null) PlayerQueueCounterBadge(
             currentOneBased = targetIndex + 1,
             totalCount = tracks.size,
             miuixBackdrop = miuixBackdrop,

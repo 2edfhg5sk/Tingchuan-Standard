@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,7 +48,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import btm.m.auraplayer.AuraApplication
 import btm.m.auraplayer.AuraViewModel
 import btm.m.auraplayer.R
@@ -110,10 +114,100 @@ internal fun DesktopWidgetSettingsPage(
     val appearance = model.settings.value
     val backdrop = LocalToolbarBackdrop.current
     val configuration = LocalConfiguration.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val launcherName = remember(context) { WidgetUpdateCoordinator.launcherName(context) }
 
-    var previewPlaying by remember { mutableStateOf(model.playing || true) }
+    var previewPlaying by remember { mutableStateOf(true) }
     var previewFavorite by remember { mutableStateOf(true) }
     var activeCount by remember { mutableIntStateOf(WidgetUpdateCoordinator.activeWidgetCount(context)) }
+    var pinHint by remember { mutableStateOf("") }
+    var pinAttempt by remember { mutableIntStateOf(0) }
+    var previousIds by remember { mutableStateOf(emptySet<Int>()) }
+    var pinProvider by remember { mutableStateOf<Class<*>?>(null) }
+    var pendingPin by remember { mutableStateOf(false) }
+    var showWidgetGuide by remember { mutableStateOf(false) }
+    var pinRequestedAt by remember { mutableLongStateOf(0L) }
+    fun ids(provider:Class<*>)=android.appwidget.AppWidgetManager.getInstance(context)
+        .getAppWidgetIds(android.content.ComponentName(context,provider)).toSet()
+    var pinBefore by remember { mutableLongStateOf(0L) }
+    fun request(provider:Class<*>){
+        pinProvider=provider
+        previousIds=ids(provider)
+        pinBefore=context.getSharedPreferences("widget_pin",0).getLong("last",0L)
+        val sent=WidgetUpdateCoordinator.requestPinWidget(context,provider)
+        pendingPin=sent
+        pinRequestedAt=System.currentTimeMillis()
+        if(!sent) showWidgetGuide=true
+        pinHint=if(sent)"已向 $launcherName 请求添加，请在系统弹窗中确认；若没有弹窗，将自动显示手动添加步骤"
+            else "$launcherName 未接受应用内直接添加，请按引导长按桌面空白处 → 小部件 → 听川 添加"
+        pinAttempt++
+    }
+    fun openDesktopPicker(){
+        val opened=WidgetUpdateCoordinator.openWidgetPicker(context)
+        pinHint=if(opened)"已尝试打开 $launcherName 的小部件选择器，请选择听川组件添加"
+            else "请在 $launcherName 长按桌面空白处 → 小部件 / 原子组件 → 听川，拖动所需尺寸；若桌面已锁定布局请先解除锁定"
+    }
+    LaunchedEffect(pinAttempt){
+        val provider=pinProvider?:return@LaunchedEffect
+        var waited=0L
+        while(waited<90000L){
+            kotlinx.coroutines.delay(if(waited<6000L) 250L else 1000L)
+            waited += if(waited<6000L) 250L else 1000L
+            val confirmed=context.getSharedPreferences("widget_pin",0).getLong("last",0L)>pinBefore
+            if(confirmed || (ids(provider)-previousIds).isNotEmpty()){
+                activeCount=WidgetUpdateCoordinator.activeWidgetCount(context)
+                pinHint="已检测到新组件"
+                pendingPin=false
+                showWidgetGuide=false
+                WidgetUpdateCoordinator.requestUpdate(context)
+                return@LaunchedEffect
+            }
+            // Launcher silently ignored requestPinAppWidget (common on OEM launchers).
+            if(pendingPin && waited>=2500L && context.getSharedPreferences("widget_pin",0).getLong("last",0L)<=pinBefore){
+                pendingPin=false
+                pinHint="未检测到桌面确认，已显示手动添加步骤"
+                showWidgetGuide=true
+            }
+        }
+        pendingPin=false
+        pinHint="尚未检测到新组件，请按引导长按桌面空白处 → 小部件 → 听川手动添加"
+    }
+    DisposableEffect(lifecycleOwner, pendingPin, pinBefore) {
+        var paused = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> if (pendingPin) paused = true
+                Lifecycle.Event.ON_RESUME -> if (paused && pendingPin) {
+                    paused = false
+                    val confirmed = context.getSharedPreferences("widget_pin", 0).getLong("last", 0L) > pinBefore
+                    if (!confirmed) {
+                        pendingPin = false
+                        pinHint = "系统未显示添加确认，请按引导手动添加"
+                        showWidgetGuide = true
+                    }
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    if (showWidgetGuide) {
+        AuraConfirmationDialog(
+            show = showWidgetGuide,
+            title = "添加到桌面（$launcherName）",
+            summary = "若系统没有弹出「添加到桌面」确认，请手动添加：\n\n1. 若桌面启用了「锁定布局」，先长按桌面空白处解除锁定；\n2. 长按桌面空白处 → 小部件 / 原子组件 / 添加小部件；\n3. 找到「听川」或「听川 · 工坊组件」，拖动到桌面即可。\n\n也可点下方按钮尝试打开桌面的小部件选择器。",
+            confirmLabel = "打开桌面 / 选择器",
+            cancelLabel = "知道了",
+            onDismissRequest = { showWidgetGuide = false },
+            onConfirm = {
+                showWidgetGuide = false
+                if (!WidgetUpdateCoordinator.openWidgetPicker(context)) {
+                    pinHint = "请在 $launcherName 长按桌面空白处 → 小部件 / 原子组件 → 听川 添加"
+                }
+            },
+        )
+    }
     var confirmReset by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -325,29 +419,10 @@ internal fun DesktopWidgetSettingsPage(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = if (activeCount > 0) {
-                                tr("widget_active_count", "桌面已添加 %d 个小组件").format(activeCount)
-                            } else {
-                                tr("widget_none_active", "点击右侧按钮可直接添加到桌面")
-                            },
-                            style = MiuixTheme.textStyles.body2,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
                         GlassDialogButton(
                             onClick = {
                                 val provider = WidgetUpdateCoordinator.providerClassForTier(selectedTier)
-                                val pinned = WidgetUpdateCoordinator.requestPinWidget(context, provider)
-                                if (!pinned) {
-                                    Toast.makeText(
-                                        context,
-                                        tr("widget_pin_unsupported", "当前桌面不支持直接添加，请从桌面小部件列表添加听川"),
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
+                                request(provider)
                             },
                             colors = ButtonDefaults.buttonColorsPrimary(),
                         ) {

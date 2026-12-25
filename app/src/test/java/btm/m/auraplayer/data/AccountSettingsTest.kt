@@ -4,8 +4,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AccountSettingsTest {
-    @Test fun sixSearchTargetsUseTheirOwnProvider() {
-        val expected = listOf("netease", "qq", "kugou", "qishui", "bodian", "kuwo")
+    @Test fun sevenSearchTargetsUseTheirOwnProvider() {
+        val expected = listOf("netease", "qq", "kugou", "qishui", "bodian", "kuwo", "kugou_music")
         assertEquals(expected.toSet(), nativeSources.toSet())
         for (id in expected) assertEquals(id, accountSettingsProvider("cloud_${id}_account"))
     }

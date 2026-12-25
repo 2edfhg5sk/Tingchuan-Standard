@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import btm.m.auraplayer.AuraApplication
+import btm.m.auraplayer.data.FloatingMode
 import btm.m.auraplayer.data.FLOATING_LYRICS_FONT_SIZE_DEFAULT_SP
 import btm.m.auraplayer.data.FLOATING_LYRICS_FONT_SIZE_MAX_SP
 import btm.m.auraplayer.data.FLOATING_LYRICS_FONT_SIZE_MIN_SP
@@ -43,6 +44,9 @@ fun FloatingLyricsSettingsPage(padding: PaddingValues, open: (String) -> Unit = 
     val store = app.floatingLyrics
     val controller = app.floatingLyricsController
     val config by store.state.collectAsState()
+    val capsule by app.surfaceSettings.capsule.collectAsState()
+    val mode by app.surfaceSettings.floatingMode.collectAsState()
+    val enabled=config.enabled || capsule.enabled
     val previewColor by store.previewColor.collectAsState()
     val backdrop = LocalToolbarBackdrop.current
 
@@ -58,20 +62,23 @@ fun FloatingLyricsSettingsPage(padding: PaddingValues, open: (String) -> Unit = 
     val brandGuide = FloatingLyricsBrandAdapter.brandPermissionGuide(detectedBrand)
 
     DisposableEffect(Unit) {
-        controller.setSettingsPreview(true)
         onDispose {
             store.setPreviewColor(null)
-            controller.setSettingsPreview(false)
         }
     }
 
+    LifecycleResumeEffect(mode,config.enabled) {
+        val editingClassic=mode==FloatingMode.DESKTOP && config.enabled
+        if(editingClassic)controller.setSettingsPreview(true)
+        onPauseOrDispose { if(editingClassic) controller.setSettingsPreview(false) }
+    }
     LifecycleResumeEffect(Unit) {
         val granted = FloatingLyricsBrandAdapter.canDrawOverlays(context)
         canDrawOverlays = granted
         ignoringBatteryOpt = FloatingLyricsBrandAdapter.isIgnoringBatteryOptimizations(context)
         if (pendingOverlayPermissionEnable && granted) {
             pendingOverlayPermissionEnable = false
-            store.update { it.copy(enabled = true, locked = false) }
+            controller.selectFloating(mode,true)
         } else if (!granted && config.enabled) {
             store.update { it.copy(enabled = false, locked = false) }
         }
@@ -119,7 +126,9 @@ fun FloatingLyricsSettingsPage(padding: PaddingValues, open: (String) -> Unit = 
             ) {
                 SwitchPreference(
                     title = tr("floating_lyrics_title", "悬浮歌词"),
-                    summary = if (canDrawOverlays) {
+                    summary = if(canDrawOverlays && mode==FloatingMode.CAPSULE) {
+                        "启用灵动胶囊，媒体卡片的「词」按钮也会控制它"
+                    } else if (canDrawOverlays) {
                         tr(
                             "floating_lyrics_master_summary",
                             "在应用外通过悬浮窗同步显示歌词，并联动系统媒体控件「词」按钮",
@@ -130,14 +139,14 @@ fun FloatingLyricsSettingsPage(padding: PaddingValues, open: (String) -> Unit = 
                             "需要授予悬浮窗权限，开启后可在应用外浮窗同步显示歌词并在系统媒体控件中快捷开关",
                         )
                     },
-                    checked = config.enabled && canDrawOverlays,
+                    checked = enabled && canDrawOverlays,
                 ) { checked ->
                     if (!checked) {
                         pendingOverlayPermissionEnable = false
-                        store.update { it.copy(enabled = false, locked = false) }
+                        controller.selectFloating(mode,false)
                     } else if (FloatingLyricsBrandAdapter.canDrawOverlays(context)) {
                         canDrawOverlays = true
-                        store.update { it.copy(enabled = true) }
+                        controller.selectFloating(mode,true)
                     } else {
                         showOverlayPermissionDialog = true
                     }
@@ -145,6 +154,15 @@ fun FloatingLyricsSettingsPage(padding: PaddingValues, open: (String) -> Unit = 
             }
         }
 
+        item("floating_lyrics_presentation") {
+            Group("显示方式") {
+                GlassDropdownPreference("悬浮歌词样式",FloatingMode.entries.map { it.title },mode.ordinal,backdrop=backdrop) {
+                    controller.selectFloating(FloatingMode.entries[it],enabled && canDrawOverlays)
+                }
+                Preference("灵动歌词胶囊",if(mode==FloatingMode.CAPSULE) "${capsule.style.title} · 手势、材质和退出动效" else "查看胶囊样式，可随时切换并保留经典设置") { open("lyric_capsule") }
+                Preference("机型与权限","查看悬浮窗、后台弹出和耗电限制") { open("lock_access") }
+            }
+        }
         item("floating_lyrics_settings_body") {
             BlurAnimatedVisibility(
                 visible = config.enabled && canDrawOverlays,
@@ -407,9 +425,9 @@ fun FloatingLyricsSettingsPage(padding: PaddingValues, open: (String) -> Unit = 
                         Preference(
                             title = rowTitle,
                             summary = if (ignoringBatteryOpt) {
-                                tr("floating_lyrics_battery_unrestricted", "已允许后台无限制运行，切后台更稳定")
+                                tr("floating_lyrics_battery_unrestricted", "已豁免系统电池优化，厂商后台管理需另行核对")
                             } else {
-                                tr("floating_lyrics_battery_restricted", "建议设为不受限制，减少后台切歌时被系统回收")
+                                tr("floating_lyrics_battery_restricted", "按系统电池策略运行，播放中断时再检查后台限制")
                             },
                         ) {
                             FloatingLyricsBrandAdapter.openBatteryOptimizationSettings(context)
@@ -444,7 +462,7 @@ internal fun FloatingLyricsOverlayPermissionDialog(
         title = tr("cutout_ring_overlay_perm_title", "需要悬浮窗权限"),
         summary = tr(
             "floating_lyrics_overlay_perm_message",
-            "开启悬浮歌词需要授予「显示在其他应用上层」权限，以便在其他应用顶部同步显示歌词并支持拖动与锁屏穿透。",
+            "开启悬浮歌词需要授予「显示在其他应用上层」权限，以便在其他应用上方同步显示歌词。锁定防误触后触摸将交给下方应用。",
         ) + "\n\n" + brandGuide,
         onDismissRequest = onDismiss,
     ) {

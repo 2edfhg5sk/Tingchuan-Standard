@@ -21,8 +21,19 @@ class OutputWaveform {
         val spectrum: FloatArray = FloatArray(SPECTRUM_BANDS),
     )
 
+    // A paused Activity may not recompose before its frame clock stops. Gate the
+    // tap at the producer too, without affecting a deliberately visible ring.
+    @Volatile var visualsAllowed = true
     @Volatile var enabled = false
+        get() = visualsAllowed && field
     @Volatile var spectrumEnabled = false
+        get() = visualsAllowed && (field || playerWantsSpectrum)
+    @Volatile private var playerWantsSpectrum = false
+    private val spectrumOwners = mutableSetOf<Any>()
+    @Synchronized fun requestSpectrum(owner: Any, requested: Boolean) {
+        if (requested) spectrumOwners.add(owner) else spectrumOwners.remove(owner)
+        playerWantsSpectrum = spectrumOwners.isNotEmpty()
+    }
     @Volatile var levelEnabled = false
     @Volatile var level: Float = 0f; private set
     @Volatile var snapshot: Snapshot? = null; private set
@@ -75,6 +86,11 @@ class OutputWaveform {
         val publishInterval = (sampleRate / 30).coerceAtLeast(1)
         val channelCount = channels.coerceAtLeast(1)
         val analyzeSpectrum = spectrumEnabled
+        if (!analyzeSpectrum && spectrumFrames > 0) {
+            spectrumFrames = 0
+            bandEnergySq.fill(0.0)
+            lpStates.fill(0f)
+        }
         val analyzeLevel = levelEnabled
         val frameBytes = bytes * channelCount
         val fast16Le = encoding == C.ENCODING_PCM_16BIT

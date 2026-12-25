@@ -218,6 +218,9 @@ enum class LocalBannerStyle {
     AURORA_AMBIENT,
 }
 
+internal fun LocalBannerStyle.playsMotion(dynamic:Boolean, mode:BannerMotionPlayMode) =
+    this!=LocalBannerStyle.NONE && dynamic && mode!=BannerMotionPlayMode.OFF
+
 enum class HomeBackgroundStyle {
     DEFAULT,
     COLOR,
@@ -252,6 +255,26 @@ enum class HomeBannerTarget(val imagePrefix: String) {
     QQ("qq-banner"),
     KUGOU("kugou-banner"),
     SODA("soda-banner"),
+    KUGOU_MUSIC("kugou-music-banner"),
+    BODIAN("bodian-banner"),
+    KUWO("kuwo-banner"),
+    MIXED("mixed-banner"),
+    WORKSHOP("workshop-banner");
+
+    companion object {
+        internal val additional = setOf(KUGOU_MUSIC, BODIAN, KUWO, MIXED, WORKSHOP)
+        internal fun fromPage(id:String) = when(id) {
+            "netease" -> NETEASE
+            "qq" -> QQ
+            KG -> KUGOU
+            KG_APP -> KUGOU_MUSIC
+            QS -> SODA
+            KW -> KUWO
+            BD -> BODIAN
+            MIX -> MIXED
+            else -> if (id.startsWith("workshop:")) WORKSHOP else LOCAL
+        }
+    }
 }
 
 enum class HomeSectionTarget {
@@ -389,10 +412,12 @@ enum class LiquidGlassVersion(val number: Int) {
 enum class LauncherIconMode(val preferenceValue: String) {
     SYSTEM("system"),
     LIGHT("light"),
-    DARK("dark");
+    DARK("dark"),
+    APP("app");
 
-    fun usesDarkIcon(systemDark: Boolean): Boolean =
-        this == DARK || (this == SYSTEM && systemDark)
+    fun usesDarkIcon(systemDark: Boolean, theme: String = "system"): Boolean =
+        this == DARK || (this == SYSTEM && systemDark) ||
+            (this == APP && when(theme) { "dark" -> true; "light" -> false; else -> systemDark })
 
     companion object {
         fun fromPreference(value: String?): LauncherIconMode =
@@ -462,6 +487,7 @@ data class Appearance(
     val predictive: Boolean = true,
     val maxBackProgress: Float = .9f,
     val theme: String = "system",
+    val iconStyle: IconStyle = IconStyle.Classic,
     val launcherIconMode: LauncherIconMode = LauncherIconMode.SYSTEM,
     val uiStyle: String = "hyper",
     val colorExtractionMode: ColorExtractionMode = ColorExtractionMode.OFF,
@@ -475,12 +501,27 @@ data class Appearance(
     val whitelist: Boolean = false,
     val durationFilter: Boolean = false,
     val minimumSeconds: Int = 0,
+    /** Off by default: only common streaming formats are scanned; complex containers need opt-in. */
+    val scanComplexFormats: Boolean = false,
     val blacklist: Set<String> = emptySet(),
     val filenameBlockRules: FilenameBlockRules = FilenameBlockRules(),
     val disableAdvancedMaterial: Boolean = true,
+    val powerMode: PowerMode = PowerMode.AUTO,
+    val pageMotions: List<String> = List(HomeMotion.extraPages.size) { "" },
+    val globalMotion: String = "",
+    val introMotion: String = "",
+    val introEnabled: Boolean = false,
+    val introMatchIcon: Boolean = false,
+    val introStyle: Int = 0,
+    val introDurationsMs: List<Int> = IntroTiming.defaults(),
+    val uiFace: String = "",
+    val lyricFace: String = "",
+    val uiFile: String = "",
+    val lyricFile: String = "",
     val motionKey: String = "",
     val motionEnabled: Boolean = false,
     val motionStrength: Int = 30,
+    val pageStrength: List<Int> = List(HomeMotion.pageSlots.size) { 30 },
     val motionHeightPercent: Int = 100,
     val sharedHomeBanner: Boolean = true,
     val showLibraryShortcuts: Boolean = true,
@@ -509,11 +550,13 @@ data class Appearance(
     /** 可选：各平台播放记录回传（默认关闭；关闭时仅记录本机）。 */
     val qqScrobbleEnabled: Boolean = false,
     val kugouScrobbleEnabled: Boolean = false,
+    val kugouAppScrobbleEnabled: Boolean = false,
     val kuwoScrobbleEnabled: Boolean = false,
     val bodianScrobbleEnabled: Boolean = false,
     val sodaScrobbleEnabled: Boolean = false,
     /** 可选：目录平台红心回传（默认关闭）。 */
     val kugouCloudWriteEnabled: Boolean = false,
+    val kugouAppCloudWriteEnabled: Boolean = false,
     val kuwoCloudWriteEnabled: Boolean = false,
     val bodianCloudWriteEnabled: Boolean = false,
     val sodaCloudWriteEnabled: Boolean = false,
@@ -549,6 +592,7 @@ data class Appearance(
     val sodaBannerConfig: HomeBannerConfig = HomeBannerConfig(followTarget = HomeBannerTarget.NETEASE),
     val sodaHomeLayout: HomeSectionLayoutConfig? = null,
     val kugouBannerConfig: HomeBannerConfig = HomeBannerConfig(followTarget = HomeBannerTarget.QQ),
+    val additionalBanners: Map<HomeBannerTarget, HomeBannerConfig> = emptyMap(),
     val kugouHomeLayout: HomeSectionLayoutConfig? = null,
     val kuwoHomeLayout: HomeSectionLayoutConfig? = null,
     val bodianHomeLayout: HomeSectionLayoutConfig? = null,
@@ -580,6 +624,14 @@ data class Appearance(
         return copy(localBannerStyleConfigs = localBannerStyleConfigs + (style to updated))
     }
 
+    // Until a page is customized, preserve the banner it displayed before it had its own editor.
+    internal fun mixBannerParent() = when {
+        "netease" in mixSources || BD in mixSources -> HomeBannerTarget.NETEASE
+        "qq" in mixSources || KG in mixSources || KG_APP in mixSources || KW in mixSources -> HomeBannerTarget.QQ
+        QS in mixSources -> HomeBannerTarget.NETEASE
+        else -> HomeBannerTarget.LOCAL
+    }
+
     fun bannerConfig(target: HomeBannerTarget): HomeBannerConfig = when (target) {
         HomeBannerTarget.LOCAL -> HomeBannerConfig(
             style = localBannerStyle,
@@ -593,9 +645,19 @@ data class Appearance(
         HomeBannerTarget.QQ -> qqBannerConfig
         HomeBannerTarget.SODA -> sodaBannerConfig
         HomeBannerTarget.KUGOU -> kugouBannerConfig
+        else -> additionalBanners[target] ?: HomeBannerConfig(followTarget = when (target) {
+            HomeBannerTarget.KUGOU_MUSIC -> HomeBannerTarget.KUGOU
+            HomeBannerTarget.KUWO -> HomeBannerTarget.QQ
+            HomeBannerTarget.MIXED -> mixBannerParent()
+            else -> HomeBannerTarget.NETEASE
+        })
     }
 
     internal val activePlatforms get() = nativeSources.filterNot { it in disabledPlatforms }
+    // Older saved selections can still include a disabled or removed provider.
+    internal val activeMixSources get() = mixSources.filterTo(linkedSetOf()) {
+        it == "local" || (!cloudDisabled && it in nativeSources && it !in disabledPlatforms)
+    }
     internal fun enablePlatform(id:String, on:Boolean):Appearance {
         if (id !in nativeSources || (!on && activePlatforms == listOf(id))) return this
         val off = if(on) disabledPlatforms-id else disabledPlatforms+id
@@ -620,14 +682,20 @@ data class Appearance(
         resolveBannerTarget(target, mutableSetOf()) ?: target
 
     internal fun canFollowBanner(target: HomeBannerTarget, source: HomeBannerTarget?): Boolean =
-        source == null || resolveBannerTarget(source, mutableSetOf(target)) != null
+        source == null || resolveBannerTarget(source, mutableSetOf(target),checkMix=true) != null
 
     private fun resolveBannerTarget(
         start: HomeBannerTarget,
         visited: MutableSet<HomeBannerTarget>,
+        checkMix:Boolean = false,
     ): HomeBannerTarget? {
         var current = start
         while (visited.add(current)) {
+            // An untouched mix can change parent when the user changes its platform selection.
+            if (checkMix && current==HomeBannerTarget.MIXED && current !in additionalBanners) {
+                val parents=listOf(HomeBannerTarget.NETEASE, HomeBannerTarget.QQ, HomeBannerTarget.LOCAL)
+                if (parents.any { resolveBannerTarget(it,visited.toMutableSet())==null }) return null
+            }
             current = bannerConfig(current).followTarget ?: return current
         }
         return null
@@ -653,6 +721,13 @@ data class Appearance(
         }
         HomeBannerTarget.KUGOU -> copy(kugouBannerConfig = transform(kugouBannerConfig))
         HomeBannerTarget.SODA -> copy(sodaBannerConfig = transform(sodaBannerConfig))
+        HomeBannerTarget.KUGOU_MUSIC, HomeBannerTarget.BODIAN, HomeBannerTarget.KUWO,
+        HomeBannerTarget.MIXED, HomeBannerTarget.WORKSHOP -> {
+            val next = transform(bannerConfig(target))
+            copy(additionalBanners = additionalBanners + (target to next.copy(
+                styleConfigs = next.styleConfigs.mapValues { (_, cfg) -> cfg.normalized() },
+            )))
+        }
         HomeBannerTarget.QQ -> {
             val next = transform(qqBannerConfig)
             copy(qqBannerConfig = next.copy(styleConfigs = next.styleConfigs.mapValues { (_, cfg) -> cfg.normalized() }))
@@ -691,6 +766,13 @@ class AuraSettings(context: Context) {
     private val prefs = LibraryPreferences(context.getSharedPreferences("aura.settings", Context.MODE_PRIVATE))
     var value by mutableStateOf(read()); private set
     private fun read(): Appearance {
+        // App settings may have been restored without the files in noBackupFilesDir.
+        // A stale override must not mask the global wallpaper, even after a restart.
+        fun wallpaperKey(name: String): String {
+            val key = prefs.getString(name, "").orEmpty()
+            val file = HomeMotion.file(appContext, key) ?: return ""
+            return if (file.isFile && file.length() > 0L) key else ""
+        }
         val legacyRefraction = prefs.getInt("localBannerGlassRefraction", 100).coerceIn(0, 200)
         val legacyBlur = prefs.getInt("localBannerGlassBlur", 100).coerceIn(0, 300)
         val legacyOpacity = prefs.getInt("localBannerGlassOpacity", 100).coerceIn(0, 250)
@@ -733,6 +815,7 @@ class AuraSettings(context: Context) {
             predictive = prefs.getBoolean("predictive", true),
             maxBackProgress = prefs.getFloat("backMaximum", .9f).coerceIn(.1f, 1f),
             theme = prefs.getString("theme", "system")!!,
+            iconStyle = IconStyle.read(prefs.getString("iconStyle", null)),
             launcherIconMode = LauncherIconMode.fromPreference(prefs.getString("launcherIconMode", null)),
             uiStyle = normalizeUiStyle(prefs.getString("uiStyle", "hyper")),
             colorExtractionMode = ColorExtractionMode.fromPref(
@@ -748,6 +831,7 @@ class AuraSettings(context: Context) {
             whitelist = prefs.getBoolean("whitelist", false),
             durationFilter = prefs.getBoolean("durationFilter", false),
             minimumSeconds = prefs.getInt("minimumSeconds", 0).coerceIn(SCAN_MINIMUM_SECONDS_RANGE),
+            scanComplexFormats = prefs.getBoolean("scanComplexFormats", false),
             blacklist = prefs.getStringSet("blacklist", emptySet())!!.toSet(),
             filenameBlockRules = FilenameBlockRules(
                 enabled = prefs.getBoolean("filenameBlockEnabled", true),
@@ -755,12 +839,27 @@ class AuraSettings(context: Context) {
                 patterns = prefs.getString("filenameBlockPatterns", "").orEmpty(),
             ),
             disableAdvancedMaterial = prefs.getBoolean("disableAdvancedMaterial", true),
+            powerMode = PowerMode.read(prefs.getString("visualPowerMode", null)),
             libraryMask = prefs.getInt("sonora.library.mask", 15) and 15,
             playerHandle = prefs.getBoolean("sonora.player.handle", true),
-            motionKey = prefs.getString("homeMotionKey", null)?.takeIf(HomeMotion::valid).orEmpty(),
+            pageMotions = HomeMotion.extraPages.map { wallpaperKey("motion.page.$it") },
+            globalMotion = wallpaperKey("globalMotion"),
+            introMotion = prefs.getString("introMotion","").orEmpty().takeIf(HomeMotion::valid).orEmpty(),
+            introEnabled = prefs.getBoolean("introEnabled",false),
+            introMatchIcon = prefs.getBoolean("introMatchIcon", false),
+            introStyle = prefs.getInt("introStyle",0).takeIf { it in 0 until IntroTiming.COUNT } ?: 0,
+            introDurationsMs = List(IntroTiming.COUNT) { i ->
+                IntroTiming.read(i, prefs.getInt(IntroTiming.key(i), IntroTiming.defaultMs(i)))
+            },
+            uiFace = prefs.getString("uiFace","").orEmpty(),
+            lyricFace = prefs.getString("lyricFace","").orEmpty(),
+            uiFile = prefs.getString("uiFile","").orEmpty(),
+            lyricFile = prefs.getString("lyricFile","").orEmpty(),
+            motionKey = wallpaperKey("homeMotionKey"),
             motionEnabled = prefs.getBoolean("homeMotionEnabled", false),
             motionHeightPercent = prefs.getInt("homeMotionHeightPercent", 100).coerceIn(20, 100),
-            motionStrength = prefs.getInt("homeMotionStrength", 30).coerceIn(10,55),
+            motionStrength = prefs.getInt("homeMotionStrength", 30).coerceIn(10,100),
+            pageStrength = HomeMotion.pageSlots.map { prefs.getInt("wallpaperStrength.$it",prefs.getInt("homeMotionStrength",30)).coerceIn(10,100) },
             sharedHomeBanner = prefs.getBoolean("sharedHomeBanner", true),
             showLibraryShortcuts = prefs.getBoolean("showLibraryShortcuts", true),
             adaptIrregularCovers = prefs.getBoolean("adaptIrregularCovers", false),
@@ -786,6 +885,9 @@ class AuraSettings(context: Context) {
                 prefs.getBoolean("qqScrobbleEnabled", false),
             kugouScrobbleEnabled = !prefs.getBoolean("cloudDisabled", false) &&
                 prefs.getBoolean("kugouScrobbleEnabled", false),
+            kugouAppScrobbleEnabled = !prefs.getBoolean("cloudDisabled", false) &&
+                (if (prefs.contains("kugouAppScrobbleEnabled")) prefs.getBoolean("kugouAppScrobbleEnabled", false)
+                else prefs.getBoolean("kugouScrobbleEnabled", false)),
             kuwoScrobbleEnabled = !prefs.getBoolean("cloudDisabled", false) &&
                 prefs.getBoolean("kuwoScrobbleEnabled", false),
             bodianScrobbleEnabled = !prefs.getBoolean("cloudDisabled", false) &&
@@ -794,6 +896,9 @@ class AuraSettings(context: Context) {
                 prefs.getBoolean("sodaScrobbleEnabled", false),
             kugouCloudWriteEnabled = !prefs.getBoolean("cloudDisabled", false) &&
                 prefs.getBoolean("kugouCloudWriteEnabled", false),
+            kugouAppCloudWriteEnabled = !prefs.getBoolean("cloudDisabled", false) &&
+                (if (prefs.contains("kugouAppCloudWriteEnabled")) prefs.getBoolean("kugouAppCloudWriteEnabled", false)
+                else prefs.getBoolean("kugouCloudWriteEnabled", false)),
             kuwoCloudWriteEnabled = !prefs.getBoolean("cloudDisabled", false) &&
                 prefs.getBoolean("kuwoCloudWriteEnabled", false),
             bodianCloudWriteEnabled = !prefs.getBoolean("cloudDisabled", false) &&
@@ -833,6 +938,9 @@ class AuraSettings(context: Context) {
                 it.name == prefs.getString("localBannerFollowTarget", null)
             },
             neteaseBannerConfig = decodeHomeBannerConfig(prefs.getString("neteaseBannerConfig", null)),
+            additionalBanners = HomeBannerTarget.additional.mapNotNull { target ->
+                prefs.getString("homeBanner."+target.name, null)?.let { target to decodeHomeBannerConfig(it) }
+            }.toMap(),
             qqBannerConfig = decodeHomeBannerConfig(prefs.getString("qqBannerConfig", null)),
             sodaBannerConfig = prefs.getString("sodaBannerConfig", null)?.let { decodeHomeBannerConfig(it) }
                 ?: HomeBannerConfig(followTarget = HomeBannerTarget.NETEASE),
@@ -859,10 +967,12 @@ class AuraSettings(context: Context) {
                 qqCloudWriteEnabled = !it.cloudDisabled && it.qqCloudWriteEnabled,
                 qqScrobbleEnabled = !it.cloudDisabled && it.qqScrobbleEnabled,
                 kugouScrobbleEnabled = !it.cloudDisabled && it.kugouScrobbleEnabled,
+                kugouAppScrobbleEnabled = !it.cloudDisabled && it.kugouAppScrobbleEnabled,
                 kuwoScrobbleEnabled = !it.cloudDisabled && it.kuwoScrobbleEnabled,
                 bodianScrobbleEnabled = !it.cloudDisabled && it.bodianScrobbleEnabled,
                 sodaScrobbleEnabled = !it.cloudDisabled && it.sodaScrobbleEnabled,
                 kugouCloudWriteEnabled = !it.cloudDisabled && it.kugouCloudWriteEnabled,
+                kugouAppCloudWriteEnabled = !it.cloudDisabled && it.kugouAppCloudWriteEnabled,
                 kuwoCloudWriteEnabled = !it.cloudDisabled && it.kuwoCloudWriteEnabled,
                 bodianCloudWriteEnabled = !it.cloudDisabled && it.bodianCloudWriteEnabled,
                 sodaCloudWriteEnabled = !it.cloudDisabled && it.sodaCloudWriteEnabled,
@@ -901,6 +1011,7 @@ class AuraSettings(context: Context) {
             .putStringSet("bottomNavigationTabs", v.bottomNavigationTabs.mapTo(mutableSetOf()) { it.key })
             .putBoolean("predictive", v.predictive).putFloat("backMaximum", v.maxBackProgress)
             .putString("theme", v.theme).putString("uiStyle", v.uiStyle)
+            .putString("iconStyle", v.iconStyle.name)
             .putString("launcherIconMode", v.launcherIconMode.preferenceValue)
             .putString("colorExtractionMode", v.colorExtractionMode.prefValue)
             .putBoolean("monet", v.colorExtractionMode == ColorExtractionMode.MONET)
@@ -910,17 +1021,27 @@ class AuraSettings(context: Context) {
             .putString("homeContent", v.homeContent)
             .putBoolean("linkHomeCloud", v.linkHomeCloud)
             .putBoolean("durationFilter", v.durationFilter).putInt("minimumSeconds", v.minimumSeconds)
+            .putBoolean("scanComplexFormats", v.scanComplexFormats)
             .putStringSet("blacklist", v.blacklist)
             .putBoolean("filenameBlockEnabled", v.filenameBlockRules.enabled)
             .putString("filenameBlockKeywords", v.filenameBlockRules.keywords)
             .putString("filenameBlockPatterns", v.filenameBlockRules.patterns)
             .putBoolean("disableAdvancedMaterial", v.disableAdvancedMaterial)
+            .putString("visualPowerMode", v.powerMode.name)
             .putInt("sonora.library.mask", v.libraryMask and 15)
             .putBoolean("sonora.player.handle", v.playerHandle)
+            .apply { HomeMotion.extraPages.forEach { putString("motion.page.$it", v.motionAt(it)) } }
+            .putString("globalMotion",v.globalMotion).putString("introMotion",v.introMotion)
+            .putBoolean("introEnabled",v.introEnabled).putInt("introStyle",v.introStyle)
+            .putBoolean("introMatchIcon", v.introMatchIcon)
+            .apply { for (i in 0 until IntroTiming.COUNT) putInt(IntroTiming.key(i), v.introTime(i)) }
+            .putString("uiFace",v.uiFace).putString("lyricFace",v.lyricFace)
+            .putString("uiFile",v.uiFile).putString("lyricFile",v.lyricFile)
             .putString("homeMotionKey", v.motionKey)
             .putBoolean("homeMotionEnabled", v.motionEnabled)
             .putInt("homeMotionHeightPercent", v.motionHeightPercent.coerceIn(20, 100))
-            .putInt("homeMotionStrength", v.motionStrength.coerceIn(10,55))
+            .putInt("homeMotionStrength", v.motionStrength.coerceIn(10,100))
+            .apply { HomeMotion.pageSlots.forEach { putInt("wallpaperStrength.$it", v.pageOpacity(it)) } }
             .putBoolean("sharedHomeBanner", v.sharedHomeBanner)
             .putBoolean("showLibraryShortcuts", v.showLibraryShortcuts)
             .putBoolean("adaptIrregularCovers", v.adaptIrregularCovers)
@@ -936,10 +1057,12 @@ class AuraSettings(context: Context) {
             .putBoolean("qqCloudWriteEnabled", v.qqCloudWriteEnabled)
             .putBoolean("qqScrobbleEnabled", v.qqScrobbleEnabled)
             .putBoolean("kugouScrobbleEnabled", v.kugouScrobbleEnabled)
+            .putBoolean("kugouAppScrobbleEnabled", v.kugouAppScrobbleEnabled)
             .putBoolean("kuwoScrobbleEnabled", v.kuwoScrobbleEnabled)
             .putBoolean("bodianScrobbleEnabled", v.bodianScrobbleEnabled)
             .putBoolean("sodaScrobbleEnabled", v.sodaScrobbleEnabled)
             .putBoolean("kugouCloudWriteEnabled", v.kugouCloudWriteEnabled)
+            .putBoolean("kugouAppCloudWriteEnabled", v.kugouAppCloudWriteEnabled)
             .putBoolean("kuwoCloudWriteEnabled", v.kuwoCloudWriteEnabled)
             .putBoolean("bodianCloudWriteEnabled", v.bodianCloudWriteEnabled)
             .putBoolean("sodaCloudWriteEnabled", v.sodaCloudWriteEnabled)
@@ -970,6 +1093,11 @@ class AuraSettings(context: Context) {
             .putString("localBannerStyleConfigs", encodeBannerStyleConfigs(v.localBannerStyleConfigs))
             .putString("localBannerFollowTarget", v.localBannerFollowTarget?.name)
             .putString("neteaseBannerConfig", encodeHomeBannerConfig(v.neteaseBannerConfig))
+            .apply {
+                HomeBannerTarget.additional.forEach { target ->
+                    putString("homeBanner."+target.name, v.additionalBanners[target]?.let { encodeHomeBannerConfig(it) })
+                }
+            }
             .putString("qqBannerConfig", encodeHomeBannerConfig(v.qqBannerConfig))
             .putString("sodaBannerConfig", encodeHomeBannerConfig(v.sodaBannerConfig))
             .putString("sodaHomeLayout", v.sodaHomeLayout?.let { encodeHomeSectionLayout(it, HomeSectionTarget.SODA) })
@@ -1340,12 +1468,37 @@ class LibraryHistory(context: Context) {
     internal fun catalogHistory(id:String):List<String> = prefs.getString("played.$id","").orEmpty()
         .lineSequence().filter { validRecentKey(id,it) }.distinct().take(100).toList()
 
+    internal fun hiddenHistory(source: String, owner: String?): Set<String> =
+        if (owner.isNullOrBlank()) emptySet() else prefs.getStringSet("recent.hidden.$source.$owner", emptySet()).orEmpty()
+
+    internal fun removePlays(rows: List<Song>, owner: (String) -> String?) {
+        if (rows.isEmpty()) return
+        val edit = prefs.edit()
+        rows.groupBy(MixRank::source).forEach { (source, songs) ->
+            val keys = songs.mapTo(hashSetOf(), Song::key)
+            keys.forEach { edit.remove("recent.$it") }
+            if (source in nativeSources) {
+                edit.putString("played.$source", retainedRecentKeys(catalogHistory(source), keys).joinToString("\n"))
+                val account = owner(source)
+                if (!account.isNullOrBlank()) {
+                    val hidden = hiddenHistory(source, account) + keys
+                    edit.putStringSet("recent.hidden.$source.$account", hidden)
+                }
+            }
+        }
+        edit.apply()
+        revision++
+    }
+
     // Only the playback service commits real starts. Selecting, buffering or failing a track is not a play.
     internal fun rememberPlayed(song:Song) {
         val source=MixRank.source(song)
         val edit=prefs.edit().putLong("recent.${song.key}",System.currentTimeMillis())
             .putInt("count.${song.key}", count(song)+1)
         if ((song.isCatalog || song.canRestoreNativeFavorite()) && validRecentKey(source,song.key)) {
+            val owner = mediaOwner?.get()?.historyOwner(source)
+            val hidden = hiddenHistory(source, owner)
+            if (song.key in hidden) edit.putStringSet("recent.hidden.$source.$owner", hidden - song.key)
             saveWorkshopSongs(listOf(song))
             val keys=(listOf(song.key)+catalogHistory(source)).distinct().take(100)
             edit.putString("played.$source",keys.joinToString("\n"))

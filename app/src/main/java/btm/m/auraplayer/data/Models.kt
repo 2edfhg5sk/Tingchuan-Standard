@@ -26,6 +26,8 @@ data class Song(
     val vip: Boolean = false,
     val albumRemoteId: String = "",
     val listeningTags: List<String> = emptyList(),
+    @Transient internal val sourceAttempts: List<String> = emptyList(),
+    @Transient internal val audioRequest: AudioRequestHeaders? = null,
 ) {
     val key: String get() = when {
         !cloud -> "local:$uri"

@@ -146,7 +146,7 @@ internal object PlaybackTags {
         when (id) {
             "netease" -> OnlineMetadataSource.NETEASE
             PROVIDER_QQ -> OnlineMetadataSource.QQ_MUSIC
-            KG -> OnlineMetadataSource.KUGOU
+            KG, KG_APP -> OnlineMetadataSource.KUGOU
             QS -> OnlineMetadataSource.QISHUI
             BD -> OnlineMetadataSource.BODIAN
             KW -> OnlineMetadataSource.KUWO

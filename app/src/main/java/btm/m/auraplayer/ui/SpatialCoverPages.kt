@@ -352,7 +352,7 @@ fun SpatialCoverDownloadsPage(padding: PaddingValues) {
                 }
             }
         }
-        if (qnnResource != null) {
+        if (qnnResource != null && isQtiSoc && !AuraSingQualcommNpu.isMediaTekSoC()) {
             item(key = btm.m.auraplayer.sing.AuraSingQualcommNpu.QNN_RESOURCE_ID) {
                 val qnnTitle = tr("aura_sing_qnn_runtime_title", "Qualcomm QNN NPU 运行库（骁龙 8 Elite+）")
                 val qnnSummary = when {

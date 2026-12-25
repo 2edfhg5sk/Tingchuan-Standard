@@ -248,6 +248,9 @@ internal fun TagEditorPage(model: AuraViewModel, song: Song, back: () -> Unit, i
             },
             confirmLabel = tr("save", "保存"),
         ) {
+            if(editing==AudioTagField.LYRICS) TagLyricLookup(model, song,
+                draft?.get(AudioTagField.TITLE).orEmpty().ifBlank { song.title },
+                draft?.get(AudioTagField.ARTIST).orEmpty().ifBlank { song.artist }) { fieldText=it }
             MochiFormField(
                 value = fieldText,
                 onValueChange = { if (editing?.accepts(it) == true) fieldText = it },

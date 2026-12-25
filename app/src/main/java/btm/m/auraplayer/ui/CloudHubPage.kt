@@ -275,7 +275,7 @@ internal fun CloudHubPage(
                             onPlay = {
                                 when {
                                     user == null -> login()
-                                    model.cloudRankPreviewSongs.isNotEmpty() -> model.play(model.cloudRankPreviewSongs, 0)
+                                    model.cloudRankPreviewSongs.isNotEmpty() -> model.play(model.cloudRankPreviewSongs)
                                     else -> model.openListeningRank()
                                 }
                             },
@@ -318,7 +318,7 @@ internal fun CloudHubPage(
                             onPlay = {
                                 when {
                                     user == null -> login()
-                                    model.cloudPurchasedSongs.isNotEmpty() -> model.play(model.cloudPurchasedSongs, 0)
+                                    model.cloudPurchasedSongs.isNotEmpty() -> model.play(model.cloudPurchasedSongs)
                                     model.cloudPurchasedAlbums.isNotEmpty() -> model.openCatalogAlbum(model.cloudPurchasedAlbums.first().toCatalogAlbum())
                                     else -> openPurchased()
                                 }
@@ -903,7 +903,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.qqSection(
                 onPlay = {
                     when {
                         !hasUser -> loginQq()
-                        model.qqPurchasedSongs.isNotEmpty() -> model.play(model.qqPurchasedSongs, 0)
+                        model.qqPurchasedSongs.isNotEmpty() -> model.play(model.qqPurchasedSongs)
                         model.qqPurchasedAlbums.isNotEmpty() -> model.openCatalogAlbum(model.qqPurchasedAlbums.first().toCatalogAlbum())
                         else -> openQqPurchased()
                     }

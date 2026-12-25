@@ -84,34 +84,20 @@ internal fun PopularSongStrip(
     val rowHeight = 48.dp * 1.35f * .92f * .93f
     val columns=(songs.size+4)/5
     val scroll=rememberLazyListState()
-    val first=songs.first().key
-    val batchKey=remember(songs){"${songs.first().key}:${songs.last().key}:${songs.size}"}
-    val requestMore by rememberUpdatedState(onNearEnd)
-    var endTriggeredBatch by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(batchKey,columns,scroll) {
-        // Reset before observing the new batch so a row left at the last column cannot race
-        // into an immediate second refresh on the freshly loaded batch.
-        if (scroll.firstVisibleItemIndex > 0) scroll.scrollToItem(0)
-        if (onNearEnd == null) return@LaunchedEffect
-        // Trigger exactly once per batch when the user reaches the last column (never on every
-        // extra swipe at the end, and never before the last column settles into view).
-        snapshotFlow {
-            val layout=scroll.layoutInfo
-            val total=layout.totalItemsCount
-            val firstVisible=scroll.firstVisibleItemIndex
-            val lastVisible=layout.visibleItemsInfo.lastOrNull()?.index ?: -1
-            columns>1 && total>0 && firstVisible>0 &&
-                (firstVisible>=columns-1 || (lastVisible>=total-1 && !scroll.canScrollForward))
-        }.collect { atEnd ->
-            if (atEnd && endTriggeredBatch!=batchKey) {
-                endTriggeredBatch=batchKey
-                requestMore?.invoke()
-            }
-        }
+    val keys=remember(songs) { songs.map { it.key } }
+    var previous by remember { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(keys,scroll) {
+        val reset=!RecommendationEnd.keepsPosition(previous,keys)
+        previous=keys
+        if(reset && (scroll.firstVisibleItemIndex>0 || scroll.firstVisibleItemScrollOffset!=0))scroll.scrollToItem(0)
     }
+    val swipe=Modifier.recommendationSwipe(keys,onNearEnd,
+        atEnd={ scroll.layoutInfo.totalItemsCount==columns && !scroll.canScrollForward &&
+            scroll.layoutInfo.visibleItemsInfo.lastOrNull()?.index==columns-1 },
+        moving={scroll.isScrollInProgress}, fits={!scroll.canScrollBackward && !scroll.canScrollForward})
     BoxWithConstraints(Modifier.fillMaxWidth().studioContentOnly()) {
         val width=artistTopSongCardWidth(maxWidth,margin,columns)
-        LazyRow(Modifier.fillMaxWidth().padding(horizontal=margin),state=scroll,
+        LazyRow(Modifier.fillMaxWidth().padding(horizontal=margin).then(swipe),state=scroll,
             flingBehavior=androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior(
                 scroll,androidx.compose.foundation.gestures.snapping.SnapPosition.Start),
             horizontalArrangement=Arrangement.spacedBy(12.dp)) {

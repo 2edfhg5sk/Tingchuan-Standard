@@ -17,6 +17,8 @@ final class LyricWordRenderer {
         default long ink(float alpha, float emphasis) { return ink(alpha, emphasis, false); }
         long white(float alpha, float gain);
         float glowGain(float glow);
+        default float liftOffset(int index, float em, float cursor) { return 0f; }
+        default Shader foreground(float at, float em) { return null; }
     }
     static final int LIFT_MIN_MS = 320, GLOW_MIN_MS = 1000, GLOW_TAIL_MS = 380;
     static final float FEATHER_EM = .45f, GLOW_ALPHA = .55f, GLOW_SWELL = .045f;
@@ -47,20 +49,26 @@ final class LyricWordRenderer {
                 float xb = ch + 1 < re ? xs[ch + 1] : lay.getLineRight(r);
                 p.setColor(0xFFFFFFFF);
                 rowAt = xa + (xb - xa) * f;
-                p.setShader(gradient(colors.ink(sungA, e, backing), colors.ink(unsungA, 0f, backing), rowAt, feather,
-                        gradSlot));
+                Shader highlight = backing ? null : colors.foreground(rowAt,p.getTextSize());
+                if (highlight != null) {
+                    p.setAlpha(Math.round(sungA * 255));
+                    p.setShader(highlight);
+                } else {
+                    p.setShader(gradient(colors.ink(sungA, e, backing), colors.ink(unsungA, 0f, backing), rowAt, feather,
+                            gradSlot));
+                }
             }
             rowFeather = feather;
             rowSungA = sungA;
             rowUnsungA = unsungA;
-            drawSyllables(c, l, lay, p, xs, e, r, liftScale, glowOn, ms, masks, colors);
+            drawSyllables(c, l, lay, p, xs, e, r, liftScale, glowOn, ms, masks, colors, sung, backing);
             p.setShader(null);
             p.setColor(0xFFFFFFFF);
         }
     }
 
     private void drawSyllables(Canvas c, LyricLine l, StaticLayout lay, TextPaint p, float[] xs,
-                               float e, int r, float liftScale, boolean glowOn, int ms, LyricGlowMask masks, Colors colors) {
+                               float e, int r, float liftScale, boolean glowOn, int ms, LyricGlowMask masks, Colors colors, float sung, boolean backing) {
         // Belt and braces: every caller is supposed to have asked hasWords() first.
         if (l.sylStart == null) return;
         int count = l.sylStart.length;
@@ -73,6 +81,7 @@ final class LyricWordRenderer {
             int s = l.sylStart[k], end = l.sylEnd[k], dur = end - s;
             float rise = ms <= s ? 0f : clamp01((ms - s) / (float) Math.max(dur, LIFT_MIN_MS));
             float lift = liftScale * e * (1f - (1f - rise) * (1f - rise));
+            if (!backing) lift -= colors.liftOffset(cs, p.getTextSize(), sung) * e;
             float glow = 0f;
             if (glowOn && dur >= GLOW_MIN_MS && ms > s) {
                 glow = ms < end ? clamp01((ms - s) / (dur * 0.3f))

@@ -1,9 +1,3 @@
-听川独立版 1.4.46 · 2026-12-19
-
-本版由 2edfhg5sk/Tingchuan-Standard 独立维护，基于 Aura Player 修改。保留原作者、贡献者和第三方许可声明。本版修改涉及播放器与平台接入、云端歌单和收藏、构建配置及法律文档。网易云音乐、QQ 音乐、酷狗、汽水、波点、酷我等名称与标识归相应权利人。兼容性说明不代表授权或合作。历史记录涉及的手表版本、预编译库或旧配置不代表本版包含这些文件。本公开版未附带 libkugou_server.so。
-
-https://github.com/2edfhg5sk/Tingchuan-Standard
-
 Aura Player 1.0.2
 Copyright 2026 btm_m
 Distributed under AGPL-3.0-or-later. See licenses/AGPL-3.0-or-later.txt.
@@ -191,3 +185,8 @@ Global glass material & navigation adapters (`AppGlassMaterial.kt`, `MochiGlassM
 
 AuraPlayer 1.0.5 · 2026-12-14
 KugouApiService, QR authorization and playlist logic adapted from AliveSmusic 2.4.3 (AGPL-3.0-or-later), with account isolation and server record checks. libkugou_server.so (arm64) from the supplied AliveSmusic package, originally by zzyoxml/md3Music (AGPL-3.0, https://github.com/zzyoxml/md3Music). The native Rust source is not included in this local build. No Bubble Water executable code included.
+
+Music source subsystem (music-source metadata parsing, 24-hex ID, 20/5 storage limits, LX capability declaration whitelist, QuickJS preload/runtime bridge, downward-only quality fallback resolver, updateAlert/origin update validation & rollback, backup/restore atomic store) adapted from CyShineMusic (https://github.com/KevinllBin/CyShineMusic, MIT License, Copyright (c) 2026 KevinllBin; full license: licenses/CyShineMusic-MIT.txt) — `assets/music_source_preload.js`, `btm/m/auraplayer/data/MusicSource*.kt`, `MusicUrlResolver.kt`. Changes: Kotlin/QuickJS-KT port for Android, Tingchuan playback/download/search/probe integration, HTTP/header consent gating and public-network checks, comprehensive music-source.log diagnostics.
+
+React 18.3.1 / ReactDOM 18.3.1 — https://github.com/facebook/react (MIT License, Copyright (c) Meta Platforms, Inc. and affiliates)
+Bundled verbatim in `assets/soda-login.html` (production UMD builds, unmodified) so the official Qishui (汽水音乐) secondary security-verification component can render inside the isolated same-origin passport login page.

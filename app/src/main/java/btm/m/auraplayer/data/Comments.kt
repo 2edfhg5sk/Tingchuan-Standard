@@ -84,7 +84,7 @@ internal object CommentsClient {
     private val client: OkHttpClient by lazy { CloudHttpClient.api.newBuilder().callTimeout(12, TimeUnit.SECONDS).build() }
 
     /** Providers whose songs can show comments. */
-    val supportedProviders: Set<String> = setOf("netease", PROVIDER_QQ, KG, KW, BD, QS)
+    val supportedProviders: Set<String> = setOf("netease", PROVIDER_QQ, KG, KG_APP, KW, BD, QS)
 
     fun supports(song: Song): Boolean {
         if (!song.cloud) return false
@@ -97,6 +97,7 @@ internal object CommentsClient {
         "netease" -> "网易云"
         PROVIDER_QQ -> "QQ 音乐"
         KG -> "酷狗"
+        KG_APP -> "酷狗音乐"
         KW -> "酷我"
         BD -> "波点"
         QS -> "汽水"
@@ -260,7 +261,7 @@ internal object CommentsClient {
             song.netease -> loadNetease(song, sort, page, neteaseCookie)
             song.provider == KW || song.provider == BD -> loadKuwo(song, sort, page)
             song.provider == QS -> loadQishui(song, sort, page, cursor, qishuiSession, qishuiDevice)
-            song.provider == KG -> loadKugou(song, sort, page, kugouUserId)
+            song.provider == KG || song.provider == KG_APP -> loadKugou(song, sort, page, kugouUserId)
             else -> throw CommentException("UNSUPPORTED")
         }
     }
@@ -268,7 +269,7 @@ internal object CommentsClient {
     /** 平台是否具备按需分页加载楼中楼回复的接口；不支持时页面只展开已内联的回复。 */
     fun supportsReplyPaging(song: Song): Boolean = when {
         song.netease -> true
-        song.provider == KG -> true
+        song.provider == KG || song.provider == KG_APP -> true
         song.provider == QS -> true
         else -> false
     }
@@ -299,7 +300,7 @@ internal object CommentsClient {
         if (!supports(song) || rootId.isBlank()) return CommentPage(emptyList(), 0L, false)
         return when {
             song.netease -> withContext(Dispatchers.IO) { loadNeteaseFloor(song, rootId, cursor, neteaseCookie) }
-            song.provider == KG -> loadKugouFloorReplies(song, rootId, rootSpecialId, page, concept, conceptSession, myUserId)
+            song.provider == KG || song.provider == KG_APP -> loadKugouFloorReplies(song, rootId, rootSpecialId, page, concept, conceptSession, myUserId)
             song.provider == QS -> withContext(Dispatchers.IO) {
                 loadQishuiReplies(song, rootId, cursor, qishuiSession, qishuiDevice)
             }
@@ -891,7 +892,7 @@ internal object CommentsClient {
             song.provider == QS -> QS
             song.netease -> "netease"
             song.isQq -> PROVIDER_QQ
-            song.provider == KG -> KG
+            song.provider == KG || song.provider == KG_APP -> song.provider
             else -> null
         }
     }

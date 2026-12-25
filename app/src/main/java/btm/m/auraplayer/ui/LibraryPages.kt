@@ -299,6 +299,7 @@ fun SongRow(
     outerVerticalPadding: Dp = 2.dp,
     useLocalThumbnail: Boolean = false,
     originLabel: String = "",
+    historyEntry: Boolean = false,
 ) {
     val layout = LocalAuraLayout.current
     val artworkSize = if (layout.tablet) 48.dp else 44.dp
@@ -363,7 +364,7 @@ fun SongRow(
                 fadeOut(tween(160)) +
                 scaleOut(tween(200), targetScale = 0.8f),
         ) {
-            IconButton(onClick = { openActions(SongActionRequest(song, backdrop, onLongAction)) }, modifier = Modifier.size(buttonSize)) {
+            IconButton(onClick = { openActions(SongActionRequest(song, backdrop, onLongAction, historyEntry)) }, modifier = Modifier.size(buttonSize)) {
                 Image(AuraMoreHorizontalIcon, tr("more", "更多"), Modifier.size(iconSize), colorFilter = ColorFilter.tint(moreTint))
             }
         }
@@ -545,7 +546,7 @@ fun SongRow(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 if (showVip) SongVipBadge(MiuixTheme.colorScheme.primary)
-                            MvBadge(model, song)
+                MvBadge(model, song)
                 Text(listOf(originLabel, song.artist, song.album).filter(String::isNotBlank).distinct().joinToString(" · "), style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -571,6 +572,7 @@ private fun LazyListScope.songRows(
     columns: Int,
     horizontalPadding: Dp = 0.dp,
     onRemove: ((Song) -> Unit)? = null,
+    historyEntry: Boolean = false,
     onPlay: ((Int) -> Unit)? = null,
     selectionMode: Boolean = false,
     selectedKeys: Set<String> = emptySet(),
@@ -579,6 +581,7 @@ private fun LazyListScope.songRows(
     useLocalThumbnails: Boolean = false,
     cloudKeys: Set<String>? = null,
     localKeys: Set<String> = emptySet(),
+    savedDetails: Map<String,String> = emptyMap(),
 ) {
     val rowCount = (tracks.size + columns - 1) / columns
     items(rowCount, key = { tracks[it * columns].key }, contentType = { "song_row" }) { rowIndex ->
@@ -599,12 +602,13 @@ private fun LazyListScope.songRows(
                             else onPlay?.invoke(index) ?: model.play(tracks, index)
                         },
                         onLongAction = onRemove?.let { { it(song) } },
+                        historyEntry = historyEntry,
                         selectionMode = selectionMode,
                         selected = song.key in selectedKeys,
                         showDragHandle = false,
                         onLongPress = onLongPress?.let { { it(song) } },
                         useLocalThumbnail = useLocalThumbnails,
-                        originLabel = playlistOrigin(song,cloudKeys,localKeys),
+                        originLabel = savedDetails[song.uri] ?: playlistOrigin(song,cloudKeys,localKeys),
                     )
                 }
             }
@@ -628,6 +632,8 @@ fun SongsPage(
     model: AuraViewModel,
     padding: PaddingValues,
     requestPermission: () -> Unit,
+    locateKey: String? = null,
+    onLocated: () -> Unit = {},
     selectionMode: Boolean = false,
     selectedKeys: Set<String> = emptySet(),
     onEnterSelection: (Song) -> Unit = {},
@@ -657,8 +663,6 @@ fun SongsPage(
         try {
             model.refreshLibrary()
             snapshotFlow { model.scanning }.first { !it }
-            val elapsed = System.currentTimeMillis() - start
-            if (elapsed < 350L) delay(350L - elapsed)
         } finally {
             isRefreshing = false
         }
@@ -669,7 +673,27 @@ fun SongsPage(
     val localStudio=rememberStudio()
     val categoryIds=localStudio.ordered("local.categories",(0..3).filter{categoryMask and (1 shl it)!=0}.map{it.toString()})
         .filter{localStudio.editing || !localStudio.hidden("local.categories",it)}
-    val headerCount = (if(selectionMode || (!localStudio.editing && localStudio.hidden("local","downloads"))) 0 else 1) + (if (categoryIds.isNotEmpty() && (localStudio.editing || !localStudio.hidden("local","song_categories"))) 1 else 0) + (if (model.hasPermission) 0 else 1)
+    val headerCount = (if(localStudio.hasDesk("local")) 1 else 0) + (if(selectionMode || (!localStudio.editing && localStudio.hidden("local","downloads"))) 0 else 1) + (if (categoryIds.isNotEmpty() && (localStudio.editing || !localStudio.hidden("local","song_categories"))) 1 else 0) + (if (model.hasPermission) 0 else 1)
+    // Only consume a return request on the visible local tab, once the scan and
+    // list measurement have settled. A later track change must not move the list.
+    LaunchedEffect(locateKey, songs, columns, headerCount, selectionMode, model.scanning, model.current?.key) {
+        val key = locateKey ?: return@LaunchedEffect
+        if (selectionMode || model.scanning || localStudio.editing) return@LaunchedEffect
+        if (model.current?.key != key || isFastScrolling || listState.isScrollInProgress) {
+            onLocated()
+            return@LaunchedEffect
+        }
+        val index = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            songs.indexOfFirst { it.key == key }
+        }
+        if (index >= 0) {
+            val row = headerCount + index / columns.coerceAtLeast(1)
+            val layout = snapshotFlow { listState.layoutInfo }.first { it.totalItemsCount > 0 && it.viewportEndOffset > 0 }
+            val space = (layout.viewportEndOffset - layout.afterContentPadding).coerceAtLeast(0)
+            if (!listState.isScrollInProgress) listState.scrollToItem(row, -space / 3)
+        }
+        onLocated()
+    }
     var firstViewportReady by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Use the smallest song cover to cover the viewport across all row styles.
@@ -706,7 +730,7 @@ fun SongsPage(
                 LocalArtworkThumbnail.prefetchCached(context, upcoming)
             }
         }
-        if (!firstViewportReady && (model.scanning || model.songs.isNotEmpty())) return@BoxWithConstraints
+        // Draw rows immediately. Thumbnail prefetch must never gate the first frame.
 
         CompositionLocalProvider(LocalFastScrolling provides isFastScrolling) {
             PullToRefresh(
@@ -895,7 +919,7 @@ internal fun DownloadedMusicPage(model: AuraViewModel, padding: PaddingValues) {
         } else if (all.isNotEmpty() && songs.isEmpty()) {
             item { EmptyState("没有匹配的下载", "请更换关键词或清空搜索") }
         }
-        songRows(songs, model, columns)
+        songRows(songs, model, columns, savedDetails = model.savedAudioDetails)
         }
     }
 }
@@ -1624,6 +1648,18 @@ internal fun CollectionPage(
     onResetSortToDefault: () -> Unit = {},
 ) {
     val revision = model.history.revision
+    val isHistory = btm.m.auraplayer.data.isPlayHistory(collection.key)
+    var deletingHistory by remember(collection.key) { mutableStateOf(emptyList<Song>()) }
+    if (isHistory) AuraConfirmationDialog(
+        show = deletingHistory.isNotEmpty(),
+        title = if (deletingHistory.size == 1) "删除这条播放记录？" else "删除这 ${deletingHistory.size} 条播放记录？",
+        summary = btm.m.auraplayer.data.HISTORY_DELETE_NOTICE,
+        confirmLabel = "删除记录", destructive = true,
+        onDismissRequest = { deletingHistory = emptyList() },
+    ) {
+        model.removePlayHistory(deletingHistory)
+        deletingHistory = emptyList()
+    }
     val localPlaylist = remember(collection.key, revision) { model.history.playlists().find { "playlist:${it.id}" == collection.key } }
     val workshopState by model.app.workshop.state.collectAsState()
     val visibleByKey = remember(model.songs) { model.songs.associateBy { it.key } }
@@ -1875,8 +1911,6 @@ internal fun CollectionPage(
                     snapshotFlow { model.scanning }.first { !it }
                 }
             }
-            val elapsed = System.currentTimeMillis() - start
-            if (elapsed < 350L) delay(350L - elapsed)
         } finally {
             isRefreshing = false
         }
@@ -1945,6 +1979,14 @@ internal fun CollectionPage(
                 }
             }
             if (extraActions != null) item("collection_tools") { extraActions() }
+            if (isHistory && displayTracks.isNotEmpty() && !selectionMode) item("remove_visible_history") {
+                Box(Modifier.padding(horizontal = pageMargin)) {
+                    Preference(if (filtering) "删除筛选出的播放记录" else "清空本页播放记录",
+                        "共 ${displayTracks.size} 条 · 单条记录可点歌曲右侧的更多菜单删除") {
+                        deletingHistory = displayTracks.toList()
+                    }
+                }
+            }
             if (mixed != null) item("mixed_scope") {
                 PlaylistScope(mixed.scope, theme = resolvedTheme, change = mixed.change)
                 mixed.tools()
@@ -2171,7 +2213,8 @@ internal fun CollectionPage(
                     model = model,
                     columns = columns,
                     horizontalPadding = pageMargin,
-                    onRemove = localPlaylist?.let { playlist ->
+                    historyEntry = isHistory,
+                    onRemove = if (isHistory) { song -> deletingHistory = listOf(song) } else localPlaylist?.let { playlist ->
                         { song ->
                             model.removeSongsFromLocalPlaylist(playlist.id, setOf(song.key))
                         }

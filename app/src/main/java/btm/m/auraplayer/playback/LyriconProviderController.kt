@@ -2,200 +2,147 @@
 package btm.m.auraplayer.playback
 
 import android.content.Context
+import android.os.SystemClock
 import btm.m.auraplayer.R
-import btm.m.auraplayer.data.Song as AuraSong
-import btm.m.auraplayer.lyrics.LyricLine
-import io.github.proify.lyricon.lyric.model.LyricWord
-import io.github.proify.lyricon.lyric.model.RichLyricLine
-import io.github.proify.lyricon.lyric.model.Song as LyriconSong
+import btm.m.auraplayer.data.AppJournal
 import io.github.proify.lyricon.provider.ConnectionListener
 import io.github.proify.lyricon.provider.ConnectionStatus
-import io.github.proify.lyricon.provider.LyriconFactory
 import io.github.proify.lyricon.provider.LyriconProvider
 import io.github.proify.lyricon.provider.ProviderLogo
 import io.github.proify.lyricon.provider.ProviderMetadata
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-enum class LyriconProviderConnection {
-    DISABLED,
-    CONNECTING,
-    CONNECTED,
-    DISCONNECTED,
-}
+enum class LyriconProviderConnection { DISABLED, CONNECTING, CONNECTED, DISCONNECTED }
 
-/** Registers Aura Player as a Lyricon Provider and publishes its current playback state. */
+/** The app has one Lyricon session, shared by standalone output and HyperLyrics Enhanced. */
 class LyriconProviderController(context: Context) {
-    private data class PlaybackUpdate(
-        val song: AuraSong?,
-        val lyrics: List<LyricLine>,
-        val positionMs: Long,
-        val isPlaying: Boolean,
-        val translationEnabled: Boolean,
-    )
-
-    private val appContext = context.applicationContext
-    private val provider: LyriconProvider = LyriconFactory.createProvider(
-        context = appContext,
-        providerPackageName = appContext.packageName,
-        playerPackageName = appContext.packageName,
-        logo = ProviderLogo.fromDrawable(appContext, R.drawable.ic_aura),
-        metadata = ProviderMetadata.of(
-            "name" to "听川",
-            "description" to "Lyricon Provider for HyperLyrics Enhanced",
-        ),
-    )
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val updates = Channel<PlaybackUpdate>(Channel.CONFLATED)
+    private val app = context.applicationContext
+    private val wake = Channel<Unit>(Channel.CONFLATED)
     private val mutableConnection = MutableStateFlow(LyriconProviderConnection.DISABLED)
-    val connection: StateFlow<LyriconProviderConnection> = mutableConnection.asStateFlow()
+    val connection = mutableConnection.asStateFlow()
+    private val mutableLines = MutableStateFlow<Int?>(null)
+    val lineCount = mutableLines.asStateFlow()
 
-    @Volatile private var enabled = false
-    @Volatile private var latestUpdate: PlaybackUpdate? = null
-    private var lastSentSongKey: String? = null
-    private var lastSentSong: LyriconSong? = null
+    // Main-thread requests, SDK callbacks and playback ticks only signal the IO worker.
+    // Changing the token invalidates callbacks from an earlier registration.
+    @Volatile private var requested: Any? = null
+    @Volatile private var latest: LyriconFrame? = null
+    private var session: Session? = null
 
-    private val connectionListener = object : ConnectionListener {
-        override fun onConnected(provider: LyriconProvider) = refreshConnectionState()
-        override fun onReconnected(provider: LyriconProvider) = refreshConnectionState()
-        override fun onDisconnected(provider: LyriconProvider) = refreshConnectionState()
-        override fun onConnectTimeout(provider: LyriconProvider) = refreshConnectionState()
+    private inner class Session(val token: Any, val provider: LyriconProvider) : ConnectionListener {
+        val reset = AtomicBoolean(true)
+        var publisher: LyriconPublisher? = null
+        private fun changed() {
+            if (token !== requested) return
+            reset.set(true)
+            wake.trySend(Unit)
+        }
+        override fun onConnected(provider: LyriconProvider) = changed()
+        override fun onReconnected(provider: LyriconProvider) = changed()
+        override fun onDisconnected(provider: LyriconProvider) = changed()
+        override fun onConnectTimeout(provider: LyriconProvider) = changed()
+        fun close() {
+            runCatching { provider.service.removeConnectionListener(this) }
+            runCatching { publisher?.clear() }
+            runCatching { provider.unregister() }
+            runCatching { provider.destroy() }
+            mutableLines.value = null
+        }
     }
 
     init {
-        provider.autoSync = true
-        provider.service.addConnectionListener(connectionListener)
-        scope.launch {
-            for (ignored in updates) {
-                val update = latestUpdate ?: continue
-                if (!enabled) continue
-                publish(update)
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            for (ignored in wake) {
+                try {
+                    sync()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    session?.close()
+                    session = null
+                    latest = null
+                    status(if (requested != null) LyriconProviderConnection.DISCONNECTED else LyriconProviderConnection.DISABLED)
+                    AppJournal.activity("ISLAND_STATE", "lyriconFailure=" + error.javaClass.simpleName)
+                }
             }
         }
     }
 
     fun setEnabled(value: Boolean) {
-        if (enabled == value) return
-        enabled = value
-        scope.launch {
-            if (value) {
-                mutableConnection.value = LyriconProviderConnection.CONNECTING
-                provider.register()
-                latestUpdate?.let(::publish)
-            } else {
-                provider.unregister()
-                lastSentSongKey = null
-                lastSentSong = null
-                mutableConnection.value = LyriconProviderConnection.DISABLED
-            }
-        }
+        if ((requested != null) == value) return
+        requested = if (value) Any() else null
+        if (!value) latest = null
+        wake.trySend(Unit)
     }
 
     fun retryRegistration() {
-        if (!enabled) return
-        scope.launch {
-            mutableConnection.value = LyriconProviderConnection.CONNECTING
-            provider.register()
-            latestUpdate?.let(::publish)
+        if (requested == null) return
+        requested = Any()
+        wake.trySend(Unit)
+    }
+
+    internal fun updatePlayback(frame: LyriconFrame) {
+        if (requested == null) return
+        latest = frame
+        wake.trySend(Unit)
+    }
+
+    private fun sync() {
+        val token = requested
+        if (session?.token !== token) {
+            session?.close()
+            session = null
         }
-    }
-
-    fun updatePlayback(
-        song: AuraSong?,
-        lyrics: List<LyricLine>,
-        positionMs: Long,
-        isPlaying: Boolean,
-        translationEnabled: Boolean,
-    ) {
-        val update = PlaybackUpdate(song, lyrics, positionMs.coerceAtLeast(0L), isPlaying, translationEnabled)
-        latestUpdate = update
-        if (enabled) updates.trySend(update)
-    }
-
-    private fun publish(update: PlaybackUpdate) {
-        val remotePlayer = provider.player
-        val auraSong = update.song
-        val songKey = auraSong?.key
-        val lyriconSong = auraSong?.toLyriconSong(update.lyrics)
-        if (songKey != lastSentSongKey || lyriconSong != lastSentSong) {
-            remotePlayer.setSong(lyriconSong)
-            lastSentSongKey = songKey
-            lastSentSong = lyriconSong
-            remotePlayer.setDisplayTranslation(update.translationEnabled)
-            remotePlayer.setDisplayRoma(true)
+        if (token == null) {
+            status(LyriconProviderConnection.DISABLED)
+            return
         }
-        remotePlayer.setPlaybackState(update.isPlaying)
-        remotePlayer.setPosition(update.positionMs)
-        refreshConnectionState()
-    }
-
-    private fun refreshConnectionState() {
-        mutableConnection.value = when (provider.service.connectionStatus) {
+        val current = session ?: run {
+            status(LyriconProviderConnection.CONNECTING)
+            val provider = createLyricon(app, ProviderLogo.fromDrawable(app, R.drawable.ic_aura),
+                ProviderMetadata.of("name" to "听川", "description" to "听川 · 逐字歌词、翻译、罗马音与对唱"))
+            val created = Session(token, provider)
+            session = created
+            // Resend the latest frame ourselves, with a fresh clock and the current privacy options.
+            provider.autoSync = false
+            provider.service.addConnectionListener(created)
+            if (!provider.register() && provider.service.connectionStatus != ConnectionStatus.CONNECTED) {
+                status(LyriconProviderConnection.DISCONNECTED)
+                return
+            }
+            created
+        }
+        if (token !== requested) return
+        if (current.reset.getAndSet(false)) current.publisher = null
+        val state = when (current.provider.service.connectionStatus) {
             ConnectionStatus.CONNECTED -> LyriconProviderConnection.CONNECTED
             ConnectionStatus.CONNECTING -> LyriconProviderConnection.CONNECTING
-            else -> if (enabled) LyriconProviderConnection.DISCONNECTED else LyriconProviderConnection.DISABLED
+            else -> LyriconProviderConnection.DISCONNECTED
         }
-    }
-}
-
-private fun AuraSong.toLyriconSong(lines: List<LyricLine>): LyriconSong = LyriconSong(
-    id = key,
-    name = title,
-    artist = artist,
-    duration = duration,
-    lyrics = lines.mapNotNull(LyricLine::toLyriconLine),
-).normalize()
-
-private fun LyricLine.toLyriconLine(): RichLyricLine? {
-    if (text.isBlank() || end <= start) return null
-    val primaryWords = timedWords(text, syllableStarts, syllableEnds, characterEnds)
-    val secondaryLine = backgroundLine
-    val secondaryWords = secondaryLine?.let {
-        timedWords(it.text, it.syllableStarts, it.syllableEnds, it.characterEnds)
-    }
-    return RichLyricLine(
-        begin = start.toLong(),
-        end = end.toLong(),
-        isAlignedRight = isOpposite,
-        text = text,
-        words = primaryWords,
-        secondary = secondaryLine?.text?.takeIf(String::isNotBlank),
-        secondaryWords = secondaryWords,
-        translation = translation,
-        roma = roma,
-    )
-}
-
-private fun timedWords(
-    text: String,
-    starts: IntArray?,
-    ends: IntArray?,
-    characterEnds: IntArray?,
-): List<LyricWord>? {
-    if (starts == null || ends == null || characterEnds == null) return null
-    if (starts.isEmpty() || starts.size != ends.size || starts.size != characterEnds.size) return null
-    val words = ArrayList<LyricWord>(starts.size)
-    var previousEnd = 0
-    for (index in starts.indices) {
-        val characterEnd = characterEnds[index].coerceIn(previousEnd, text.length)
-        val wordText = text.substring(previousEnd, characterEnd)
-        if (wordText.isNotEmpty() && ends[index] > starts[index]) {
-            words += LyricWord(
-                begin = starts[index].toLong(),
-                end = ends[index].toLong(),
-                text = wordText,
-            )
+        status(state)
+        if (state != LyriconProviderConnection.CONNECTED) {
+            mutableLines.value = null
+            current.publisher = null
+            latest = null
+            return
         }
-        previousEnd = characterEnd
+        val frame = latest ?: return
+        val out = current.publisher ?: LyriconPublisher(current.provider.player).also { current.publisher = it }
+        out.publish(frame, SystemClock.elapsedRealtime())
+        mutableLines.value = if (frame.song == null) null else out.lineCount
     }
-    if (previousEnd < text.length && words.isNotEmpty()) {
-        words[words.lastIndex] = words.last().copy(text = words.last().text.orEmpty() + text.substring(previousEnd))
+
+    private fun status(next: LyriconProviderConnection) {
+        if (mutableConnection.value == next) return
+        mutableConnection.value = next
+        AppJournal.activity("ISLAND_STATE", "lyricon=" + next.name)
     }
-    return words.takeIf(List<LyricWord>::isNotEmpty)
 }

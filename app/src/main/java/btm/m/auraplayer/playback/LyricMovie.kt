@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.playback
 
@@ -25,7 +26,7 @@ internal object LyricMovie {
 
     suspend fun make(context:Context, track:CastTrack, artist:String, duration:Long, rows:List<LyricLine>,
                      cover:Bitmap?, nearby:List<CastNeighbor?>, size:ScreenSize, ready:(File)->Unit):CastTrack {
-        require(duration in 1000..1800000)
+        require(duration>0)
         val dir=context.cacheDir
         val src=File.createTempFile("tc_input", ".tmp",dir)
         try {

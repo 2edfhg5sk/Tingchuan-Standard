@@ -1,0 +1,66 @@
+<resources>
+    <style name="Theme.Aura.Launch.Flow" parent="Theme.Aura.Launch">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_flow_auto</item>
+    </style>
+    <style name="Theme.Aura.Launch.Flow.Light" parent="Theme.Aura.Launch.Flow">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_flow</item>
+        <item name="android:windowSplashScreenBackground">#F8F9FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="Theme.Aura.Launch.Flow.Dark" parent="Theme.Aura.Launch.Flow">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_flow_dark</item>
+        <item name="android:windowSplashScreenBackground">#080A10</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <style name="Theme.Aura.Launch.Echo" parent="Theme.Aura.Launch">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_echo_auto</item>
+    </style>
+    <style name="Theme.Aura.Launch.Echo.Light" parent="Theme.Aura.Launch.Echo">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_echo</item>
+        <item name="android:windowSplashScreenBackground">#F8F9FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="Theme.Aura.Launch.Echo.Dark" parent="Theme.Aura.Launch.Echo">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_echo_dark</item>
+        <item name="android:windowSplashScreenBackground">#080A10</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <style name="Theme.Aura.Launch.Haze" parent="Theme.Aura.Launch">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_haze_auto</item>
+    </style>
+    <style name="Theme.Aura.Launch.Haze.Light" parent="Theme.Aura.Launch.Haze">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_haze</item>
+        <item name="android:windowSplashScreenBackground">#F8F9FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="Theme.Aura.Launch.Haze.Dark" parent="Theme.Aura.Launch.Haze">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_haze_dark</item>
+        <item name="android:windowSplashScreenBackground">#080A10</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <style name="Theme.Aura.Launch.Ink" parent="Theme.Aura.Launch">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_ink_auto</item>
+    </style>
+    <style name="Theme.Aura.Launch.Ink.Light" parent="Theme.Aura.Launch.Ink">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_ink</item>
+        <item name="android:windowSplashScreenBackground">#F8F9FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="Theme.Aura.Launch.Ink.Dark" parent="Theme.Aura.Launch.Ink">
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/scene_ink_dark</item>
+        <item name="android:windowSplashScreenBackground">#080A10</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <item type="drawable" name="scene_flow_auto">@drawable/scene_flow</item>
+    <item type="drawable" name="scene_echo_auto">@drawable/scene_echo</item>
+    <item type="drawable" name="scene_haze_auto">@drawable/scene_haze</item>
+    <item type="drawable" name="scene_ink_auto">@drawable/scene_ink</item>
+</resources>

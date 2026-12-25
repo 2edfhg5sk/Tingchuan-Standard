@@ -9,6 +9,31 @@ import java.nio.ByteOrder
 
 @UnstableApi
 class OutputWaveformTest {
+    @Test fun visualRequestsAreIndependentOfOtherOwnersAndTheExplicitLevelRing() {
+        val tap = OutputWaveform()
+        val owner = Any(); val dock = Any()
+        val pcm = ByteBuffer.allocate(9600).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(2400) { pcm.putFloat(.5f) }; pcm.flip()
+        fun send() = tap.offer(pcm, C.ENCODING_PCM_FLOAT, 1, 48000)
+        tap.requestSpectrum(owner, true); tap.requestSpectrum(dock, true)
+        tap.requestSpectrum(owner, false); send()
+        assertTrue(tap.spectrumEnabled); assertTrue(tap.snapshot!!.spectrum.max() > .1f)
+        tap.enabled = true; tap.visualsAllowed = false; send()
+        assertFalse(tap.enabled); assertFalse(tap.spectrumEnabled); assertNull(tap.snapshot)
+        tap.levelEnabled = true; send()
+        assertTrue(tap.level > 0f); assertNull(tap.snapshot)
+        tap.visualsAllowed = true; send()
+        assertTrue(tap.enabled); assertTrue(tap.spectrumEnabled)
+        tap.requestSpectrum(dock, false); assertFalse(tap.spectrumEnabled)
+        tap.requestSpectrum(owner, true); tap.requestSpectrum(owner, true)
+        tap.requestSpectrum(owner, false); assertFalse(tap.spectrumEnabled)
+    }
+
+    @Test fun silentPcmHasNoSyntheticBands() {
+        val tap = OutputWaveform().apply { requestSpectrum(Any(), true) }
+        tap.offer(ByteBuffer.allocate(9600), C.ENCODING_PCM_16BIT, 2, 48000)
+        assertArrayEquals(FloatArray(8), tap.snapshot!!.spectrum, 0f)
+    }
     @Test fun readsAllPcmEncodingsWithoutChangingBufferOrByteOrder() {
         for (encoding in AuraAudioProcessor.encodings) {
             val bigEndian = encoding == C.ENCODING_PCM_16BIT_BIG_ENDIAN || encoding == C.ENCODING_PCM_24BIT_BIG_ENDIAN || encoding == C.ENCODING_PCM_32BIT_BIG_ENDIAN

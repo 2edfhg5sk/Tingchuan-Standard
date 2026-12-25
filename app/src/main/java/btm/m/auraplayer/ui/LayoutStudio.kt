@@ -81,6 +81,7 @@ internal class LayoutStudio(context:Context) {
     var sodaAvailable by mutableStateOf(true)
     var target by mutableStateOf<StudioTarget?>(null)
     var line by mutableStateOf<String?>(null)
+    var desk by mutableStateOf("")
     var options by mutableStateOf(false)
     private val history=StudioHistory()
     var canUndo by mutableStateOf(false);private set
@@ -116,6 +117,7 @@ internal class LayoutStudio(context:Context) {
         change(next)
     }
     private fun finish(){
+        desk=""
         history.clear();syncHistory()
         gestureOwner=null;editing=false;options=false;target=null;line=null
     }
@@ -187,9 +189,11 @@ internal fun studioIcon(name:String):@Composable ()->Unit = {
     fun rename(key:String,title:String){
         entry=key to title;text=title;studio.target=null;studio.options=false
     }
+    DeskPicker(studio)
     if(studio.options)CompactActionPanel(show=true,onDismissRequest={studio.options=false},title="个性化定制模式"){
         if(!studio.editing) Preference("开始定制","长按手柄拖动，原地松开可编辑。设置栏目可整组移至其他页面，关联项随主项移动。歌曲列表保持原顺序。",startAction=studioIcon("edit")){studio.enter()}
         else {
+            DeskOptions(studio)
             Preference("保存并退出","确认当前顺序、分组、名称与歌词样式",startAction=studioIcon("ok")){studio.save()}
             Preference("新建设置分组","长按设置条目后松手，选择移至其他分组",studio.groups().size<17,startAction=studioIcon("new")){
                 rename("custom:g"+System.currentTimeMillis(),studio.nextGroupName())
@@ -393,7 +397,7 @@ private class StudioList(val host:LazyListScope,val studio:LayoutStudio,val area
                     "lyrics_translation_interaction"->"翻译与交互"
                     "lyrics_external_display"->"外部歌词"
                     "home_profile"->"首页资料"
-                    "home_motion"->"首页动态背景"
+                    "home_motion"->"页面背景"
                     "shared_home_banner"->"通用首页横幅"
                     "discovery_layout"->"首页栏目排序"
                     "cloud_taste"->"本机推荐与排序"
@@ -420,6 +424,9 @@ private class StudioList(val host:LazyListScope,val studio:LayoutStudio,val area
     }
 }
 internal fun LazyListScope.studioList(studio:LayoutStudio,area:String,block:LazyListScope.()->Unit){
+    val page=area.substringBefore('.')
+    if((page=="home" || page=="cloud" || page=="local") && studio.hasDesk(page))
+        item("desktop.$page") { DeskWidgets(studio,page) }
     val scope=StudioList(this,studio,area)
     scope.block();scope.flush()
 }

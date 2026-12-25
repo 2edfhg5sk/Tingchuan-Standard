@@ -1,8 +1,8 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.playback
 
 import android.content.Context
-import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,14 +12,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.ResolvingDataSource
-import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import btm.m.auraplayer.AuraApplication
 import btm.m.auraplayer.data.CloudHttpClient
-import btm.m.auraplayer.data.NetworkTrafficPolicy
 import btm.m.auraplayer.data.Song
 
 /**
@@ -63,55 +60,9 @@ internal class LyricSnippetPlayer(
         player?.let { return it }
         val app = appContext as AuraApplication
         val http = OkHttpDataSource.Factory(CloudHttpClient.media)
-        val audioCache = PlaybackAudioCache.get(appContext)
-        val resolving = ResolvingDataSource.Factory(http) { spec ->
-            if (spec.uri.scheme == "aura" && spec.uri.host == "netease") {
-                val id = spec.uri.lastPathSegment?.toLongOrNull() ?: throw java.io.IOException("INVALID_SONG")
-                val level = spec.uri.getQueryParameter("quality")
-                    ?: PlaybackPreferences(appContext).defaultQualityFor(isQq = false).level
-                val resolvedUrl = app.api.resolveBlocking(id, level)
-                spec.buildUpon().setUri(Uri.parse(resolvedUrl)).setHttpRequestHeaders(spec.httpRequestHeaders + ("Referer" to "https://music.163.com/")).build()
-            } else if (spec.uri.scheme == "aura" && spec.uri.host == "qqmusic") {
-                val mid = spec.uri.lastPathSegment ?: throw java.io.IOException("INVALID_SONG")
-                val level = spec.uri.getQueryParameter("quality")
-                    ?: PlaybackPreferences(appContext).defaultQualityFor(isQq = true).level
-                val resolvedUrl = app.qq.resolveBlocking(mid, level)
-                spec.withUri(Uri.parse(resolvedUrl))
-            } else spec
-        }
-        val cacheSource = CacheDataSource.Factory()
-            .setCache(audioCache)
-            .setUpstreamDataSourceFactory(resolving)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val cloudSource = ResolvingDataSource.Factory(cacheSource) { spec ->
-            val uri = spec.uri
-            if (uri.scheme == "aura") {
-                val host = uri.host.orEmpty()
-                val trackId = uri.lastPathSegment
-                if (host == "catalog") {
-                    spec.withUri(Uri.parse(btm.m.auraplayer.data.CatalogClient.resolve(app, uri)))
-                } else if (trackId != null && (host == "netease" || host == "qqmusic")) {
-                    val prefs = PlaybackPreferences(appContext)
-                    val requestedLevel = uri.getQueryParameter("quality")
-                        ?: prefs.defaultQualityFor(host == "qqmusic").level
-                    val requestedQuality = StreamQuality.entries.firstOrNull { it.level == requestedLevel }
-                        ?: StreamQuality.STANDARD
-                    val metered = NetworkTrafficPolicy.isMetered(appContext)
-                    val targetQuality = prefs.effectiveQuality(requestedQuality, metered)
-                    val scope = if (host == "netease") app.neteaseAudioCacheScope() else app.qqAudioCacheScope()
-                    val effectiveLevel = targetQuality.level
-                    val key = playbackAudioCacheKey(host, trackId, effectiveLevel, scope)
-                    val effectiveUri = uri.buildUpon().clearQuery()
-                        .appendQueryParameter("quality", effectiveLevel)
-                        .build()
-                    if (key != null) {
-                        spec.buildUpon().setUri(effectiveUri).setKey(key)
-                            .setFlags(playbackAudioCacheFlags(spec.flags)).build()
-                    } else {
-                        spec.withUri(effectiveUri)
-                    }
-                } else spec
-            } else spec
+        val catalog = catalogPlaybackSource(app, http)
+        val cloudSource = androidx.media3.datasource.DataSource.Factory {
+            PlatformAudioSource(app, http, catalog, snippet = true)
         }
         val dataSource = DefaultDataSource.Factory(appContext, cloudSource)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSource, AuraExtractorsFactory())

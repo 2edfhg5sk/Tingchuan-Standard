@@ -153,7 +153,8 @@ class RearPlayerActivity : ComponentActivity() {
             MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
                 androidx.compose.runtime.CompositionLocalProvider(
                     LocalAppUiStyle provides uiStyle,
-                    btm.m.auraplayer.ui.LocalAdvancedMaterialEnabled provides !settings.disableAdvancedMaterial,
+                    btm.m.auraplayer.ui.LocalLowPower provides (application as AuraApplication).lowPower,
+                    btm.m.auraplayer.ui.LocalAdvancedMaterialEnabled provides (!settings.disableAdvancedMaterial && !(application as AuraApplication).lowPower),
                     btm.m.auraplayer.ui.LocalAppGlassMaterial provides settings.appGlassMaterial,
                     btm.m.auraplayer.ui.LocalLiquidGlassVersion provides settings.liquidGlassVersion,
                     btm.m.auraplayer.ui.LocalGlobalMaterialParameters provides btm.m.auraplayer.ui.rememberGlobalMaterialParameters(),

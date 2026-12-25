@@ -112,7 +112,7 @@ internal fun CloudPurchasedPage(
                     songsCount = songsCount,
                     isQq = isQq,
                     canPlayAll = showSongsTab && songs.isNotEmpty(),
-                    onPlayAll = { if (songs.isNotEmpty()) model.play(songs, 0) },
+                    onPlayAll = { if (songs.isNotEmpty()) model.play(songs) },
                 )
             }
             if (!showSongsTab) {

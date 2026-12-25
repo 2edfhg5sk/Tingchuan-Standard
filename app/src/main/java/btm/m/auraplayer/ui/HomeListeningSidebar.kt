@@ -827,7 +827,7 @@ private fun SidebarHeader(
                 .clickable(onClick = onOpenSettings),
             contentAlignment = Alignment.Center,
         ) {
-            Image(
+            if(!btm.m.auraplayer.ui.player.modImage("settings",Modifier.size(17.dp),tr("settings","设置")))Image(
                 imageVector = MiuixIcons.Symbol.Settings.toImageVector(),
                 contentDescription = tr("home_sidebar", "首页侧边栏"),
                 modifier = Modifier.size(17.dp),

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.ui
 
+import androidx.compose.ui.graphics.toArgb
+
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -512,6 +514,8 @@ internal fun Colors.withExpressiveColors(e: AuraExpressiveScheme): Colors = copy
     sliderBackground = e.secondaryContainer,
 )
 
+internal val LocalLowPower = androidx.compose.runtime.compositionLocalOf { false }
+
 @Composable
 internal fun ProvideAuraAppTheme(
     settings: Appearance,
@@ -522,7 +526,7 @@ internal fun ProvideAuraAppTheme(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val systemSeed = MonetTones.seedOf(context).takeIf { it != 0 }
-        ?: context.getColor(android.R.color.system_accent1_500)
+        ?: androidx.compose.ui.res.colorResource(android.R.color.system_accent1_500).toArgb()
     val coverSeed = if (settings.dynamicColorEnabled && settings.color == "cover") {
         rememberSmoothArtworkColorSeed(
             artwork = coverArtwork,
@@ -565,6 +569,8 @@ internal fun ProvideAuraAppTheme(
         AuraColorStyle(mode = settings.colorExtractionMode, palette = settings.palette)
     }
     val colorTransitionMs = if (previewColor != null) THEME_COLOR_PREVIEW_MS else THEME_COLOR_TRANSITION_MS
+    val lowPower = (context.applicationContext as? btm.m.auraplayer.AuraApplication)
+        ?.displayPower?.reduced(settings.powerMode) == true
     val systemDensity = LocalDensity.current
     val uiScale = settings.uiScale
     val density = remember(systemDensity, uiScale) {
@@ -572,7 +578,8 @@ internal fun ProvideAuraAppTheme(
     }
     CompositionLocalProvider(
         LocalDensity provides density,
-        LocalAdvancedMaterialEnabled provides !settings.disableAdvancedMaterial,
+        LocalLowPower provides lowPower,
+        LocalAdvancedMaterialEnabled provides (!settings.disableAdvancedMaterial && !lowPower),
         LocalAppGlassMaterial provides settings.appGlassMaterial,
         LocalLiquidGlassVersion provides settings.liquidGlassVersion,
         LocalGlobalMaterialParameters provides rememberGlobalMaterialParameters(),

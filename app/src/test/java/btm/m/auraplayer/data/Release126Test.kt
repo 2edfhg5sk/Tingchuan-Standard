@@ -9,7 +9,8 @@ class Release126Test {
         assertEquals("https://audio.example.org/track?a=b%2Bc",FusionScript.mediaLink("http://audio.example.org/track?a=b%2Bc").toString())
         assertNull(FusionScript.mediaLink("http://user@audio.example.org/track"))
         assertNull(FusionScript.mediaLink("http://audio.example.org:8000/track"))
-        assertNull(FusionScript.mediaLink("http://127.0.0.1/track"))
+        assertEquals("https://127.0.0.1/track",FusionScript.mediaLink("http://127.0.0.1/track").toString())
+        assertEquals("http://127.0.0.1/track",FusionScript.mediaLink("http://127.0.0.1/track",true).toString())
         assertNull(FusionScript.mediaLink("file:///tmp/file.mp3"))
         assertFalse(FusionScript.permitted("http://audio.example.org/track"))
     }

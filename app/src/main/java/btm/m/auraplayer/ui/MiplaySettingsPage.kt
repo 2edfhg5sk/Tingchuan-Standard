@@ -124,6 +124,7 @@ internal fun MiplaySettingsPage(padding: PaddingValues) {
                         "miplay_group_cast_summary",
                         "在妙播面板中同时勾选手机、音箱、电视等设备，实现多房间同步播放",
                     ),
+                    enabled = supported,
                 ) {
                     if (!openMiplayPanel(context)) {
                         Toast.makeText(
@@ -132,56 +133,6 @@ internal fun MiplaySettingsPage(padding: PaddingValues) {
                             Toast.LENGTH_SHORT,
                         ).show()
                     }
-                }
-            }
-        }
-        item(key = "miplay_adaptation") {
-            Group(tr("miplay_group_adaptation", "系统适配说明")) {
-                Preference(
-                    title = tr("miplay_adaptation_metadata_title", "媒体元数据适配"),
-                    summary = tr(
-                        "miplay_adaptation_metadata_summary",
-                        "听川 已通过标准 MediaSession 与 USAGE_MEDIA 发布歌曲元数据、封面与播放状态，妙播投送时可直接显示",
-                    ),
-                ) {
-                    Toast.makeText(
-                        context,
-                        tr(
-                            "miplay_adaptation_metadata_tip",
-                            "妙播依赖系统媒体会话读取歌曲信息，无需额外授权",
-                        ),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
-                Preference(
-                    title = tr("miplay_adaptation_state_title", "妙播状态监听"),
-                    summary = tr(
-                        "miplay_adaptation_state_summary",
-                        "通过系统 Global 设置项 miplay_audio_cast_state 实时读取投送状态，部分 ROM 不提供该状态时按未投送处理",
-                    ),
-                ) {
-                    app.miplayCastMonitor.refresh()
-                    Toast.makeText(
-                        context,
-                        tr("miplay_state_refreshed", "已刷新妙播状态"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
-                Preference(
-                    title = tr("miplay_adaptation_sdk_title", "官方妙播 SDK"),
-                    summary = tr(
-                        "miplay_adaptation_sdk_summary",
-                        "官方妙播控制 SDK 需要企业资质申请；当前使用系统妙播面板入口与状态监听，不依赖闭源 SDK",
-                    ),
-                ) {
-                    Toast.makeText(
-                        context,
-                        tr(
-                            "miplay_adaptation_sdk_tip",
-                            "官方 SDK 需企业资质，当前通过系统面板完成投送与控制",
-                        ),
-                        Toast.LENGTH_SHORT,
-                    ).show()
                 }
             }
         }

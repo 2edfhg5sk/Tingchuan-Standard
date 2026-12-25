@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package btm.m.auraplayer.ui
 
-import android.content.Context
-import android.content.Intent
-import android.os.PowerManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -12,7 +9,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -26,39 +22,69 @@ import java.io.File
 import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+internal val LocalWallpaperPicker = staticCompositionLocalOf<((Int) -> Unit)?> { null }
+
+// Register outside the scrolling preference cards, including when a card has been relocated.
 @Composable
-internal fun rememberMotionPicker(model: AuraViewModel): () -> Unit {
+internal fun rememberMotionPicker(model: AuraViewModel): (Int) -> Unit {
     val context = LocalContext.current
+    var pendingSlot by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(-1) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.chooseHomeMotion(uri)
+        val slot = pendingSlot
+        pendingSlot = -1
+        if (uri != null && (slot in HomeMotion.pageSlots || slot == HomeMotion.GLOBAL)) {
+            model.chooseHomeMotion(uri, slot)
+        }
     }
-    return {
-        try {
-            picker.launch(arrayOf("video/mp4","image/gif","image/webp"))
-        } catch (_: android.content.ActivityNotFoundException) {
-            Toast.makeText(context,"未找到系统文件选择器",Toast.LENGTH_SHORT).show()
+    return remember(context, model, picker) {
+        { slot ->
+            if (!model.importingMotion && pendingSlot == -1) {
+                pendingSlot = slot
+                try {
+                    picker.launch(arrayOf("image/*", "video/mp4"))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    pendingSlot = -1
+                    Toast.makeText(context, "未找到系统文件选择器", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 }
 
 @Composable
-internal fun MotionPreferences(model: AuraViewModel, choose: () -> Unit) {
+internal fun MotionPreferences(model: AuraViewModel, choose: (Int) -> Unit) {
     val value = model.settings.value
     val hasFile = HomeMotion.valid(value.motionKey)
     val ready = !model.importingMotion
-    SettingRows("home.motion") {
-        field("picker",if (!ready) "正在检查动态背景…" else if (hasFile) "更换首页动态背景" else "首页动态背景") { rowTitle ->
-            SettingsHighlightItem("home_motion") {
-                Preference(rowTitle,
-                    "从本机选择 MP4、GIF 或动态 WebP，最大 64 MB。自动裁切、静音循环，仅保存在本机。", ready, onClick = choose)
+    var index by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(0) }
+    val slot = HomeMotion.pageSlots.getOrNull(index) ?: 0
+    GlassDropdownPreference("应用页面", listOf("首页", "云端", "本地", "搜索", "设置"), index,
+        enabled = ready, backdrop = LocalToolbarBackdrop.current) { index = it }
+    if (slot != 0) {
+        val exists = HomeMotion.valid(value.motionAt(slot))
+        key(slot, exists, ready) {
+            Preference(if (!ready) "正在检查背景…" else if (exists) "更换背景" else "选择背景",
+                "静态图片、GIF、WebP 或 MP4，最大 64 MB", ready) { choose(slot) }
+            if (exists) {
+                PageOpacity(model, slot)
+                Preference("恢复默认背景", if (value.globalMotion.isNotEmpty()) "恢复跟随全局背景" else "恢复系统默认背景", ready) {
+                    model.clearMotion(slot)
+                }
             }
         }
-        if (hasFile) field("enabled","启用动态背景") { rowTitle ->
-            SwitchPreference(rowTitle, "适用于所有首页，省电模式下显示静态画面", value.motionEnabled, ready) { on ->
+        return
+    }
+    SettingRows("home.motion") {
+        field("picker",if (!ready) "正在检查背景…" else if (hasFile) "更换首页背景" else "首页背景") { rowTitle ->
+            Preference(rowTitle,
+                "支持图片、动图和 MP4，最大 64 MB。动图和视频静音循环。", ready) { choose(0) }
+        }
+        if (hasFile) field("enabled","启用背景") { rowTitle ->
+            SwitchPreference(rowTitle, "图片直接显示，省电模式下动图和视频显示静帧", value.motionEnabled, ready) { on ->
                 model.updateSettings { it.copy(motionEnabled = on) }
             }
         }
-        if (hasFile && value.motionEnabled) field("height","动态背景高度") { rowTitle ->
+        if (hasFile && value.motionEnabled) field("height","背景高度") { rowTitle ->
             EditableSliderPreference(
                 title = rowTitle,
                 value = value.motionHeightPercent.toFloat(),
@@ -74,13 +100,10 @@ internal fun MotionPreferences(model: AuraViewModel, choose: () -> Unit) {
             )
         }
         if (hasFile && value.motionEnabled) field("opacity","背景可见度") { rowTitle ->
-            SliderPreference(rowTitle, value.motionStrength.toFloat(), 10f..55f,
-                "${value.motionStrength}%", enabled = ready, defaultValue = 30f) { next ->
-                model.updateSettings { it.copy(motionStrength = next.roundToInt().coerceIn(10,55)) }
-            }
+            PageOpacity(model,0)
         }
-        if (hasFile) field("remove","移除动态背景") { rowTitle ->
-            Preference(rowTitle, "恢复原有首页背景，不影响手机中的原文件", ready) { model.removeHomeMotion() }
+        if (hasFile) field("remove","移除背景") { rowTitle ->
+            Preference(rowTitle, "恢复跟随全局设置，保留手机原文件", ready) { model.removeHomeMotion() }
         }
     }
 }
@@ -90,49 +113,48 @@ internal fun MotionWallpaper(fileKey: String, strength: Int, heightPercent: Int,
     val context = LocalContext.current
     val source = remember(context,fileKey) { HomeMotion.file(context,fileKey) } ?: return
     val owner = LocalLifecycleOwner.current
-    val power = remember(context) { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
+    val screen = (context.applicationContext as? btm.m.auraplayer.AuraApplication)?.displayPower
     var resumed by remember(owner) { mutableStateOf(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
-    var saver by remember(power) { mutableStateOf(power.isPowerSaveMode) }
-    val poster = remember(source) { File(source.path + ".jpg") }
-    DisposableEffect(context, owner) {
-        val receiver = object : android.content.BroadcastReceiver() {
-            override fun onReceive(c: Context, intent: Intent) { saver = power.isPowerSaveMode }
-        }
+    val poster = remember(source) { File(source.path + ".jpg").takeIf { it.isFile } ?: source }
+    DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, _ ->
             resumed = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-            if (resumed) saver = power.isPowerSaveMode
         }
-        context.registerReceiver(receiver, android.content.IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED), Context.RECEIVER_NOT_EXPORTED)
         owner.lifecycle.addObserver(observer)
-        onDispose {
-            owner.lifecycle.removeObserver(observer)
-            context.unregisterReceiver(receiver)
-        }
+        onDispose { owner.lifecycle.removeObserver(observer) }
     }
     val surface = MiuixTheme.colorScheme.surface
     Box(modifier.clipToBounds().background(surface)) {
         val fraction = heightPercent.coerceIn(20, 100) / 100f
         Box(Modifier.fillMaxWidth().fillMaxHeight(fraction).clipToBounds()) {
-            AsyncImage(model = poster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize())
-            if (visible && resumed && !saver) key(fileKey) {
-                if (source.extension == "mp4") {
-                    BannerExoMotionVideo(source.path, BannerMotionPlayMode.LOOP, true, modifier = Modifier.matchParentSize())
-                } else {
-                    BannerAnimatedRasterLayer(source.path, BannerMotionPlayMode.LOOP, true, modifier = Modifier.matchParentSize())
+            key(fileKey) {
+                AsyncImage(model = poster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize())
+                if (visible && resumed && screen?.interactive != false && screen?.saver != true && !LocalLowPower.current && source.extension !in setOf("jpg","png")) {
+                    if (source.extension == "mp4") {
+                        BannerExoMotionVideo(source.path, BannerMotionPlayMode.LOOP, true, modifier = Modifier.matchParentSize())
+                    } else {
+                        BannerAnimatedRasterLayer(source.path, BannerMotionPlayMode.LOOP, true, modifier = Modifier.matchParentSize())
+                    }
                 }
             }
             // Keep the toolbar legible; fade into the same surface used below the wallpaper.
             val opacity = HomeMotion.opacity(strength)
             val scrim = remember(surface, opacity, fraction) {
-                val dark = surface.luminance() < .5f
                 Brush.verticalGradient(
-                    0f to surface.copy(alpha = 1f - opacity * if (dark) .55f else .65f),
+                    0f to surface.copy(alpha = 1f - opacity),
                     .22f to surface.copy(alpha = 1f - opacity),
                     .68f to surface.copy(alpha = 1f - opacity),
-                    1f to surface.copy(alpha = if (fraction < 1f) 1f else 1f - opacity * .45f),
+                    1f to surface.copy(alpha = if (fraction < 1f) 1f else 1f - opacity),
                 )
             }
             Box(Modifier.matchParentSize().background(scrim))
         }
+    }
+}
+
+@Composable private fun PageOpacity(model:AuraViewModel, slot:Int) {
+    val n=model.settings.value.pageOpacity(slot)
+    SliderPreference("背景可见度",n.toFloat(),10f..100f,"$n%",defaultValue=30f) { next ->
+        model.updateSettings { it.withPageOpacity(slot, next.roundToInt()) }
     }
 }

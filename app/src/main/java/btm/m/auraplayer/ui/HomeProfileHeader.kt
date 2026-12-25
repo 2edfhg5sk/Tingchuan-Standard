@@ -9,6 +9,7 @@ import androidx.compose.foundation.OverscrollEffect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberOverscrollEffect
 import androidx.compose.foundation.shape.CircleShape
@@ -20,6 +21,10 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.BlurEffect
@@ -34,7 +39,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.platform.LocalDensity
@@ -46,7 +50,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import btm.m.auraplayer.AuraViewModel
 import btm.m.auraplayer.data.*
-import coil3.compose.AsyncImage
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -90,8 +93,17 @@ internal fun homeBannerProfile(model: AuraViewModel, source: HomeBannerTarget): 
             if (account == null) tr("account_manage", "管理账号与连接") else if(model.settings.value.cloudShowVipLevel) model.accountStatus("netease") else "",
         )
     }
-    HomeBannerTarget.KUGOU, HomeBannerTarget.SODA -> {
-        val id = if (source == HomeBannerTarget.SODA) btm.m.auraplayer.data.QS else btm.m.auraplayer.data.KG
+    HomeBannerTarget.MIXED -> HomeBannerProfile("","自由组合","")
+    HomeBannerTarget.WORKSHOP -> HomeBannerProfile("","工坊音源","")
+    HomeBannerTarget.KUGOU, HomeBannerTarget.KUGOU_MUSIC, HomeBannerTarget.SODA,
+    HomeBannerTarget.BODIAN, HomeBannerTarget.KUWO -> {
+        val id = when(source) {
+            HomeBannerTarget.SODA -> QS
+            HomeBannerTarget.KUGOU_MUSIC -> KG_APP
+            HomeBannerTarget.BODIAN -> BD
+            HomeBannerTarget.KUWO -> KW
+            else -> KG
+        }
         val profile = model.catalogAccount(id).profile.takeIf { model.cloudEnabled }
         HomeBannerProfile(profile?.avatar.orEmpty(), profile?.name ?: sourceLabel(id), "")
     }
@@ -119,24 +131,20 @@ internal fun HomeProfileHeader(
     pullState: ImmersiveHomePullState? = null,
     onClick: (() -> Unit)? = null,
 ) {
-    val motionInfo by produceState(MotionPhotoInfo(), bannerUri) {
-        value = MotionPhotoSupport.inspectAsync(bannerUri)
+    val motionInfo by key(bannerUri,bannerStyle) {
+        produceState(MotionPhotoInfo()) {
+            if (bannerStyle!=LocalBannerStyle.NONE) value=MotionPhotoSupport.inspectAsync(bannerUri)
+        }
     }
-    val supportsMotionBackdrop = bannerStyle == LocalBannerStyle.ROUNDED_CARD ||
-        bannerStyle == LocalBannerStyle.IMMERSIVE ||
-        bannerStyle == LocalBannerStyle.IMMERSIVE_GLASS ||
-        bannerStyle == LocalBannerStyle.GLASS_POSTER
-    val canReplayMotion = supportsMotionBackdrop &&
-        bannerUri.isNotBlank() &&
-        motionInfo.isDynamic &&
-        motionPlayMode != BannerMotionPlayMode.OFF
-    var replayNonce by remember(bannerUri, motionPlayMode) { mutableIntStateOf(0) }
-    val effectiveOnClick: (() -> Unit)? = if (canReplayMotion) {
-        { replayNonce++ }
-    } else {
-        onClick
+    val canReplayMotion=bannerStyle.playsMotion(motionInfo.isDynamic,motionPlayMode)
+    var replayNonce by remember(bannerUri, motionPlayMode, bannerStyle) { mutableIntStateOf(0) }
+    val clickModifier=when {
+        canReplayMotion && onClick!=null -> Modifier.combinedClickable(
+            onClick=onClick, onLongClickLabel="重播动态照片", onLongClick={ replayNonce++ })
+        canReplayMotion -> Modifier.clickable(onClickLabel="重播动态照片") { replayNonce++ }
+        onClick!=null -> Modifier.clickable(onClick=onClick)
+        else -> Modifier
     }
-    val clickModifier = if (effectiveOnClick != null) Modifier.clickable(onClick = effectiveOnClick) else Modifier
     val layout = LocalAuraLayout.current
     val bannerTheme = rememberHomeBannerTheme(bannerUri)
     val adaptiveTextColors = rememberAdaptiveBannerTextColors(
@@ -337,6 +345,8 @@ internal fun HomeProfileHeader(
             }
         }
         LocalBannerStyle.AURORA_AMBIENT -> {
+            // Reuse the same decoded frame for the soft wash and the sharp window on the right.
+            val frame = rememberGraphicsLayer()
             val surface = MiuixTheme.colorScheme.surfaceContainer
             val dark = MiuixTheme.colorScheme.surface.luminance() < .5f
             val auraStart = bannerTheme.auraStart
@@ -352,14 +362,18 @@ internal fun HomeProfileHeader(
                 contentAlignment = Alignment.Center,
             ) {
                 if (bannerUri.isNotBlank()) {
-                    AsyncImage(
-                        model = bannerUri,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
+                    HomeBannerBackdrop(
+                        bannerUri = bannerUri,
+                        motionPlayMode = motionPlayMode,
+                        replayNonce = replayNonce,
                         modifier = Modifier
                             .matchParentSize()
-                            .graphicsLayer { alpha = if (dark) 0.34f else 0.28f; scaleX = 1.12f; scaleY = 1.12f }
-                            .blur(28.dp),
+                            .graphicsLayer { alpha = if (dark) 0.56f else 0.48f; scaleX = 1.12f; scaleY = 1.12f }
+                            .blur(16.dp)
+                            .drawWithContent {
+                                frame.record { this@drawWithContent.drawContent() }
+                                drawLayer(frame)
+                            },
                     )
                 }
                 Box(
@@ -389,15 +403,22 @@ internal fun HomeProfileHeader(
                         modifier = Modifier.weight(1f),
                     )
                     if (bannerUri.isNotBlank()) {
-                        AsyncImage(
-                            model = bannerUri,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
+                        Box(
                             modifier = Modifier
                                 .padding(start = 12.dp)
                                 .size(56.dp)
                                 .clip(RoundedCornerShape(14.dp))
-                                .border(1.dp, MiuixTheme.colorScheme.onSurface.copy(alpha = 0.12f), RoundedCornerShape(14.dp)),
+                                .border(1.dp, MiuixTheme.colorScheme.onSurface.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+                                .drawBehind {
+                                    val src=frame.size
+                                    if(src.width>0 && src.height>0) {
+                                        val zoom=maxOf(size.width/src.width,size.height/src.height)
+                                        withTransform({
+                                            translate((size.width-src.width*zoom)/2f,(size.height-src.height*zoom)/2f)
+                                            scale(zoom,zoom,Offset.Zero)
+                                        }) { drawLayer(frame) }
+                                    }
+                                },
                         )
                     }
                 }

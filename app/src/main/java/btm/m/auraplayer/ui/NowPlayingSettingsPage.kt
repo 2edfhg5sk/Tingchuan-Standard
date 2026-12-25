@@ -93,7 +93,7 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
                         }
                     }
                     field("label_46f071447", "场景动效") { rowTitle ->
-                        GlassDropdownPreference(rowTitle,listOf("关闭","潮汐线","微光星尘"),
+                        GlassDropdownPreference(rowTitle,sceneMotionLabels(),
                             state.sceneMotion,backdrop=LocalToolbarBackdrop.current) { index ->
                             store.update { it.copy(sceneMotion=index) }
                         }
@@ -107,7 +107,7 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
                         ) { index ->
                             if (index < builtInThemes.size) {
                                 workshopStore.selectThemePlugin(null, restoreSnapshot = false)
-                                store.update { it.copy(theme = PlayerTheme.entries[index]) }
+                                store.update { it.copy(theme = PlayerTheme.entries[index], listeningScene = 0) }
                             } else {
                                 val plugin = enabledThemePlugins.getOrNull(index - builtInThemes.size) ?: return@GlassDropdownPreference
                                 workshopStore.selectThemePlugin(plugin.manifest.id)
@@ -176,6 +176,12 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
                                 tr("player_glow_off", "不开启"),
                                 tr("player_glow_hyper", "Hyper"),
                                 tr("player_glow_one", "One"),
+                                tr("player_glow_comet", "彗星尾迹"),
+                                tr("player_glow_scale", "唱机刻度"),
+                                tr("player_glow_tide", "双弦水波"),
+                                tr("player_glow_meter", "辉光电平"),
+                                tr("player_glow_transit", "沿途站点"),
+                                tr("player_glow_spectrum", "声谱极光"),
                             ),
                             state.glowProgress.ordinal,
                             backdrop = LocalToolbarBackdrop.current,
@@ -208,11 +214,7 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
                     field("player_cover_theme", tr("player_cover_theme", "封面主题")) { rowTitle ->
                         GlassDropdownPreference(
                             rowTitle,
-                            listOf(
-                                tr("player_cover_theme_square", "方形"),
-                                tr("player_cover_theme_coverflow", "Coverflow"),
-                                tr("player_cover_theme_tiled", "平铺"),
-                            ),
+                            coverThemeLabels(),
                             state.coverTheme.ordinal,
                             backdrop = LocalToolbarBackdrop.current,
                         ) { index ->
@@ -288,6 +290,7 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
                             summary = when (state.coverTheme) {
                                 CoverTheme.TILED -> "已选平铺，切换到方形后可自动进入 Coverflow"
                                 CoverTheme.COVERFLOW -> "已选 Coverflow，横竖屏都显示"
+                                CoverTheme.SLEEVE, CoverTheme.LENS, CoverTheme.PRINT, CoverTheme.CASSETTE, CoverTheme.FILM -> tr("player_cover_framed_hint", "当前封面适配横竖屏，切回方形后可自动进入 Coverflow")
                                 else -> tr("player_landscape_coverflow_summary", "横屏展开正在播放界面时自动切换为 3D Coverflow 视图")
                             },
                             enabled = state.coverTheme == CoverTheme.SQUARE,
@@ -318,6 +321,10 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
         item(key="player_group_2") {
             Group(tr("player_functions", "功能")) {
                 SettingRows("NowPlayingSettingsPage.player_functions") {
+                    field("lock_player","锁屏播放器") { title ->
+                        val cfg by app.surfaceSettings.screen.collectAsState()
+                        Preference(title,if(cfg.enabled) "${cfg.entry.title} · ${cfg.layout.title}" else "自定义锁屏时的播放器与歌词") { open("lock_player") }
+                    }
                     field("player_open_notification", tr("player_open_notification", "从媒体通知进入时显示正在播放界面")) { rowTitle ->
                         SwitchPreference(rowTitle, checked = state.openFromNotification) { value -> store.update { it.copy(openFromNotification = value) } }
                     }
@@ -393,31 +400,6 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
                                 store.update { it.copy(tokyoSceneLandmark = TokyoSceneLandmark.entries[index]) }
                             }
                         }
-                    }
-                    if (state.coverTheme == CoverTheme.COVERFLOW ||
-                        (state.coverTheme == CoverTheme.SQUARE && state.landscapeAutoCoverflow)) {
-                        field("coverflow_captions", "Coverflow 倒影文字") { rowTitle ->
-                            SwitchPreference(rowTitle, "同时显示中央歌词、跟唱光点和两侧歌名", state.coverflowCaptions) { value ->
-                                store.update { it.copy(coverflowCaptions = value) }
-                            }
-                        }
-                        if (state.coverflowCaptions) field("coverflow_title_theme", "两侧歌名主题") { rowTitle ->
-                            GlassDropdownPreference(
-                                rowTitle,
-                                listOf("跟随歌词主题") + lyricThemeItems,
-                                (state.coverflowTitleTheme?.ordinal ?: -1) + 1,
-                                backdrop = LocalToolbarBackdrop.current,
-                            ) { index ->
-                                store.update { it.copy(coverflowTitleTheme = LyricTheme.entries.getOrNull(index - 1)) }
-                            }
-                        }
-                    }
-                    field("player_flowing_lyrics", tr("player_flowing_lyrics", "错落流光")) { rowTitle ->
-                        SwitchPreference(
-                            rowTitle,
-                            tr("player_flowing_lyrics_summary", "模糊背景歌词：短句错落排布，光点随当前句移动。滑动浏览时恢复对齐。"),
-                            state.flowingLyrics, true,
-                        ) { value -> store.update { it.copy(flowingLyrics = value) } }
                     }
                     field("player_lyrics_awake", tr("player_lyrics_awake", "显示歌词时屏幕常亮")) { rowTitle ->
                         SwitchPreference(rowTitle, checked = state.keepLyricsAwake) { value -> store.update { it.copy(keepLyricsAwake = value) } }
@@ -526,7 +508,7 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
                                     title = tr("hardware_acceleration", "硬件加速"),
                                     summary = tr(
                                         "spatial_hw_accel_summary",
-                                        "优先调用高通骁龙 NPU / GPU 与 XNNPACK 多核加速空间计算（关闭则使用兼容 CPU 推理）",
+                                        "天玑支持系统 NNAPI，骁龙支持 QNN。自动比较多核 CPU 性能，关闭后仅使用 CPU。",
                                     ),
                                     checked = state.spatialCoverHardwareAcceleration,
                                 ) { enabled ->
@@ -592,6 +574,20 @@ fun NowPlayingSettingsPage(padding: PaddingValues, open: (String) -> Unit = {}, 
     )
 }
 
+internal fun coverThemeLabels() = listOf(
+    tr("player_cover_theme_square", "方形"), tr("player_cover_theme_coverflow", "Coverflow"),
+    tr("player_cover_theme_tiled", "平铺"), tr("player_cover_sleeve", "黑胶唱套"),
+    tr("player_cover_lens", "琉璃镜面"), tr("player_cover_print", "留白相纸"),
+    tr("player_cover_cassette", "透明磁带"), tr("player_cover_film", "电影取景器"),
+)
+
+internal fun sceneMotionLabels() = listOf(
+    tr("player_motion_off", "关闭"), tr("player_motion_tidelines", "潮汐线"),
+    tr("player_motion_dust", "微光星尘"), tr("player_motion_silk", "绸光漫流"),
+    tr("player_motion_orbit", "星环轨迹"), tr("player_motion_cloud", "云起远山"),
+    tr("player_motion_skyline", "不夜天际线"), tr("player_motion_canopy", "树隙日光"),
+)
+
 internal fun lyricThemeLabels(): List<String> = listOf(
     tr("player_theme_blur", "模糊"),
     tr("lyric_theme_deep_star_sea", "深潜星海"),
@@ -605,6 +601,12 @@ internal fun lyricThemeLabels(): List<String> = listOf(
     tr("lyric_theme_monet_garden", "莫奈花园"),
     tr("lyric_theme_faded_film", "褪色胶片"),
     tr("lyric_theme_tokyo_cityscape", "3D 东京"),
+    tr("player_flowing_lyrics", "错落流光"),
+    tr("lyric_theme_ink_river", "江月行舟"),
+    tr("lyric_theme_midnight_vinyl", "黑胶夜曲"),
+    tr("lyric_theme_coastal_rail", "海岸列车"),
+    tr("lyric_theme_jellyfish", "水母之森"),
+    tr("lyric_theme_eclipse", "日蚀沙海"),
 )
 
 internal fun tokyoSceneTimeLabels(): List<String> = listOf(
@@ -629,6 +631,11 @@ internal fun playerWeatherLabels(): List<String> = listOf(
     tr("player_effect_none", "不显示"),
     tr("player_effect_snow", "降雪"),
     tr("player_effect_rain", "降雨"),
+    tr("player_effect_fireflies", "流萤"),
+    tr("player_effect_petals", "落樱"),
+    tr("player_effect_bubbles", "浮泡"),
+    tr("player_effect_maple", "枫叶"),
+    tr("player_effect_meteors", "流星雨"),
 )
 
 internal fun lyricCopyModeLabels(): List<String> = listOf(

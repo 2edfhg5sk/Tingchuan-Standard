@@ -65,6 +65,7 @@ internal fun AppPage(
     floatingToolbarPosition: ToolbarPosition = ToolbarPosition.BottomCenter,
     floatingToolbar: @Composable () -> Unit = {},
     showLargeTitle: Boolean = true,
+    shareIntroTitle: Boolean = false,
     onLargeTitleClick: (() -> Unit)? = null,
     largeTitleEnd: (@Composable ()->Unit)? = null,
     pageBackground: (@Composable BoxScope.() -> Unit)? = null,
@@ -122,6 +123,7 @@ internal fun AppPage(
         floatingToolbarPosition = floatingToolbarPosition,
         topBar = {
             val collapsedFraction = toolbarCollapse()
+            val landing = shareIntroTitle && showLargeTitle && collapsedFraction == 0f
             // A shared recording needs no page-body update when the toolbar collapses.
             val topBarMaterialProgress by recordedBackdropProgress ?: animateFloatAsState(
                 collapsedFraction, tween(280, easing = FastOutSlowInEasing), label = "topBarMaterialProgress",
@@ -173,6 +175,7 @@ internal fun AppPage(
                     } else {
                         Box(Modifier.fillMaxWidth()) {
                             TopAppBar(
+                                modifier = Modifier.introBar(landing),
                                 title = "",
                                 largeTitle = if (showLargeTitle) title else "",
                                 color = ComposeColor.Transparent,
@@ -183,6 +186,7 @@ internal fun AppPage(
                                 actions = { actions() },
                             )
                             Box(Modifier.matchParentSize()) {
+                                IntroHomeAnchor(landing)
                                 if(showLargeTitle && largeTitleEnd!=null && collapsedFraction < 0.28f) {
                                     Box(Modifier.align(Alignment.BottomEnd).padding(end=20.dp,bottom=4.dp)) { largeTitleEnd() }
                                 }
@@ -246,6 +250,7 @@ internal fun AppPage(
                     } else {
                         Box(Modifier.fillMaxWidth()) {
                             TopAppBar(
+                                modifier = Modifier.introBar(landing),
                                 title = "",
                                 largeTitle = if (showLargeTitle) title else "",
                                 color = ComposeColor.Transparent,
@@ -259,6 +264,7 @@ internal fun AppPage(
                             )
                             // Overlay the collapsed title without contributing another row's height.
                             Box(Modifier.matchParentSize()) {
+                                IntroHomeAnchor(landing)
                                 if(showLargeTitle && largeTitleEnd!=null && collapsedFraction < 0.28f) {
                                     Box(Modifier.align(Alignment.BottomEnd).padding(end=20.dp,bottom=4.dp)) { largeTitleEnd() }
                                 }

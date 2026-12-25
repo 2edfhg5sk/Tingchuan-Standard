@@ -18,7 +18,7 @@ enum class CutoutRingContent {
 enum class CutoutRingColorMode {
     FOLLOW_THEME,
     FOLLOW_COVER,
-    CUSTOM,
+    CUSTOM, AURORA, COMET, SUNSET,
 }
 
 enum class CutoutRingAlignment {

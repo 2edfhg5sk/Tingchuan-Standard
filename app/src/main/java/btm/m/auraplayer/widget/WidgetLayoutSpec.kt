@@ -38,6 +38,11 @@ internal fun layoutResForTier(tier: WidgetLayoutTier): Int = when (tier) {
     WidgetLayoutTier.SIZE_4X4 -> R.layout.widget_player_4x4
 }
 
+internal fun persistedShuffleUpcoming(current:Int,count:Int,next:Int,second:Int):List<Int> {
+    if(current !in 0 until count || next !in 0 until count || next==current)return emptyList()
+    return if(second in 0 until count && second!=current && second!=next)listOf(next,second) else listOf(next)
+}
+
 internal fun resolveSequentialUpcomingIndices(
     currentIndex: Int,
     itemCount: Int,

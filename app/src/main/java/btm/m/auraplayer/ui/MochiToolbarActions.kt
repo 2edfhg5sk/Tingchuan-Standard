@@ -264,7 +264,7 @@ private fun ToolbarButtonFace(backdrop: Backdrop?, content: @Composable () -> Un
 
 @Composable
 private fun ToolbarIcon(icon: ImageVector, description: String?, tint: Color, size: Dp = 22.dp) {
-    Image(icon, description, Modifier.size(size), colorFilter = ColorFilter.tint(tint))
+    if(description!=tr("settings","设置") || !btm.m.auraplayer.ui.player.modImage("settings",Modifier.size(size),description)) Image(icon, description, Modifier.size(size), colorFilter = ColorFilter.tint(tint))
 }
 
 @Composable

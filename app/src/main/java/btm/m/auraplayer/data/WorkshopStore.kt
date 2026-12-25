@@ -33,8 +33,12 @@ data class WorkshopState(
 ) {
     // Keep the original installation on disk, but never enumerate it as a second provider.
     internal val standalonePlugins get() = installed.filterNot { it.manifest.id == SODA_PLUGIN_ID }
+    internal val kugouPluginEnabled get() = installed.any {
+        it.enabled && it.manifest.id == KUGOU_PLUGIN_ID &&
+            it.manifest.sourcePayload?.protocol == WorkshopSourceProtocol.KUGOU_BUILTIN
+    }
     internal val standaloneSources get() = standalonePlugins.filter {
-        it.enabled && it.manifest.category == WorkshopCategory.SOURCE && it.manifest.sourcePayload != null
+        it.enabled && it.manifest.id != KUGOU_PLUGIN_ID && it.manifest.category == WorkshopCategory.SOURCE && it.manifest.sourcePayload != null
     }
     val activeRepo: WorkshopRepoSource
         get() = repositories.firstOrNull { it.id == activeRepoId }
@@ -118,6 +122,9 @@ class WorkshopStore(private val context: Context) {
 
     suspend fun installFromCloud(entry: WorkshopCloudEntry): Result<InstalledWorkshopPlugin> {
         val current = mutable.value
+        if(entry.category==WorkshopCategory.UNKNOWN || entry.sizeBytes>WorkshopBundle.MAX)
+            return Result.failure(IllegalArgumentException("此插件需要新版听川或超过 8 MiB"))
+        if(entry.id in current.installingIds)return Result.failure(IllegalStateException("正在安装"))
         mutable.value = current.copy(installingIds = current.installingIds + entry.id)
         return runCatching {
             val raw = WorkshopClient.fetchPluginManifest(
@@ -125,29 +132,47 @@ class WorkshopStore(private val context: Context) {
                 activeRegistryUrl = current.activeRegistryUrl,
                 manifestPath = entry.manifestPath,
             )
-            installRawManifest(raw, sourceRepoId = current.activeRepo.id, autoEnable = true).getOrThrow()
+            installPackage(raw,current.activeRepo.id,entry).getOrThrow()
         }.also {
             mutable.value = mutable.value.copy(installingIds = mutable.value.installingIds - entry.id)
         }
     }
 
-    fun installRawManifest(
-        rawJson: String,
-        sourceRepoId: String = "local-import",
-        autoEnable: Boolean = false,
-    ): Result<InstalledWorkshopPlugin> = runCatching {
-        val manifest = WorkshopCodec.parseManifest(rawJson)
+    private fun unpack(bytes:ByteArray) = WorkshopBundle.unpack(bytes){ data,widget ->
+        val o=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
+        android.graphics.BitmapFactory.decodeByteArray(data,0,data.size,o)
+        require(o.outWidth in 1..4096 && o.outHeight in 1..4096)
+        if(widget)require(o.outWidth<=1024 && o.outHeight<=512)
+        o.outWidth.toLong()*o.outHeight
+    }
+    internal fun resource(plugin:InstalledWorkshopPlugin,path:String):ByteArray? {
+        if(path !in plugin.resources)return null
+        return runCatching {
+            java.util.zip.ZipFile(pluginFile(plugin.manifest.id)).use { zip->
+                val entry=zip.getEntry(path)?:return null
+                zip.getInputStream(entry).use { WorkshopBundle.read(it,WorkshopBundle.MAX/2) }
+            }
+        }.getOrNull()
+    }
+    suspend fun installPackage(bytes:ByteArray,sourceRepoId:String="local-import",expected:WorkshopCloudEntry?=null):Result<InstalledWorkshopPlugin> = runCatching {
+        val (rawJson,resources)=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){unpack(bytes)}
+        val manifest=WorkshopCodec.parseManifest(rawJson)
+        if(expected!=null)require(expected.id==manifest.id && expected.category==manifest.category &&
+            expected.versionCode==manifest.versionCode && expected.version==manifest.version){"清单与仓库不一致，请刷新仓库"}
         require(manifest.id != SODA_PLUGIN_ID) { "汽水音乐已内置，请在云端设置中管理" }
         val existing = mutable.value.installed.firstOrNull { it.manifest.id == manifest.id }
-        val shouldEnable = existing?.enabled ?: autoEnable
+        require(existing==null || existing.manifest.category==manifest.category && existing.manifest.versionCode<=manifest.versionCode){"分类变更或版本回退，请先检查插件来源"}
+        val shouldEnable = existing?.enabled ?: true
         val installed = InstalledWorkshopPlugin(
             manifest = manifest,
             enabled = shouldEnable,
             installedAt = System.currentTimeMillis(),
             sourceRepoId = sourceRepoId,
-            rawJson = rawJson,
+            rawJson = rawJson, resources = resources,
         )
-        writePluginFile(manifest.id, rawJson)
+        val file=android.util.AtomicFile(pluginFile(manifest.id))
+        val output=file.startWrite()
+        try {output.write(bytes);file.finishWrite(output)} catch(e:Exception){file.failWrite(output);throw e}
         val updated = mutable.value.installed.filterNot { it.manifest.id == manifest.id } + installed
         mutable.value = mutable.value.copy(installed = updated.sortedBy { it.manifest.name.lowercase() })
         persistIndex()
@@ -360,11 +385,24 @@ class WorkshopStore(private val context: Context) {
         return result.distinctBy { it.uri }
     }
 
+    internal fun syncKugouAvailability(force:Boolean=false) {
+        val settings=app?.settings ?: return
+        val available=mutable.value.kugouPluginEnabled
+        val current=settings.value
+        if (available && !force && prefs.getBoolean("regularKgRegistered",false)) return
+        val safe=if(!available && current.activePlatforms==listOf(KG_APP)) current.enablePlatform(KG,true) else current
+        val next=if(available && KG_APP in safe.activePlatforms && !force) safe else safe.enablePlatform(KG_APP,available)
+        if(next!=current) settings.update { next }
+        prefs.edit().putBoolean("regularKgRegistered",available).apply()
+    }
     private fun onPluginEnabled(plugin: InstalledWorkshopPlugin, isUpdate: Boolean) {
+        if(plugin.manifest.id==KUGOU_PLUGIN_ID) syncKugouAvailability(!isUpdate)
         // Enabling a plugin only registers it as a selectable option in Aura settings;
         // it never silently overwrites the user's current theme, lyrics, language, or home source.
         // Only re-apply if the user has already explicitly selected this plugin and it is being updated.
         when (plugin.manifest.category) {
+            WorkshopCategory.WIDGET -> btm.m.auraplayer.widget.WidgetUpdateCoordinator.requestUpdate(context)
+            WorkshopCategory.UNKNOWN -> Unit
             WorkshopCategory.AUDIO -> syncAudioPresets()
             WorkshopCategory.THEME -> {
                 if (isUpdate && mutable.value.selectedThemePluginId == plugin.manifest.id) {
@@ -390,7 +428,10 @@ class WorkshopStore(private val context: Context) {
     }
 
     private fun onPluginDisabled(plugin: InstalledWorkshopPlugin) {
+        if(plugin.manifest.id==KUGOU_PLUGIN_ID) syncKugouAvailability()
         when (plugin.manifest.category) {
+            WorkshopCategory.WIDGET -> btm.m.auraplayer.widget.WidgetUpdateCoordinator.requestUpdate(context)
+            WorkshopCategory.UNKNOWN -> Unit
             WorkshopCategory.AUDIO -> syncAudioPresets()
             WorkshopCategory.THEME -> {
                 if (mutable.value.selectedThemePluginId == plugin.manifest.id) {
@@ -568,15 +609,18 @@ class WorkshopStore(private val context: Context) {
                     if (id.isEmpty()) continue
                     val file = pluginFile(id)
                     if (!file.exists()) continue
-                    val rawJson = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                    val (rawJson,resources)=runCatching {
+                        android.util.AtomicFile(file).openRead().use { unpack(WorkshopBundle.read(it)) }
+                    }.getOrNull()?:continue
                     val manifest = runCatching { WorkshopCodec.parseManifest(rawJson) }.getOrNull() ?: continue
+                    if(manifest.id!=id)continue
                     add(
                         InstalledWorkshopPlugin(
                             manifest = manifest,
                             enabled = obj.optBoolean("enabled", false),
                             installedAt = obj.optLong("installedAt", 0L),
                             sourceRepoId = obj.optString("sourceRepoId", WORKSHOP_OFFICIAL_REPO_ID),
-                            rawJson = rawJson,
+                            rawJson = rawJson, resources = resources,
                         ),
                     )
                 }
@@ -708,7 +752,5 @@ class WorkshopStore(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    private fun writePluginFile(pluginId: String, rawJson: String) {
-        pluginFile(pluginId).writeText(rawJson, Charsets.UTF_8)
-    }
+
 }

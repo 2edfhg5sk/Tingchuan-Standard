@@ -5,7 +5,7 @@ import org.junit.Test
 class PlaylistShelfTest {
     private fun row(id:String, owner:String="u", key:String="1") = PlaylistTarget(PlaylistRef(id,owner,key),"同名","",null)
     private val rows = nativeSources.map { row(it) }
-    @Test fun sixProvidersDoNotCollide() {
+    @Test fun sevenProvidersDoNotCollide() {
         assertEquals(rows,playlistShelf(rows+rows,nativeSources,null,emptySet()))
         for (r in rows) assertEquals(listOf(r),playlistShelf(rows,nativeSources,r.ref.platform,emptySet()))
     }
@@ -18,7 +18,7 @@ class PlaylistShelfTest {
         val pin=cloudPinKey("kuwo","u","1")
         val many=List(90){row("qq",key=(it+2).toString())}
         val all=playlistShelf(rows+many,nativeSources,null,setOf(pin))
-        assertEquals(96,all.size)
+        assertEquals(many.size+rows.size,all.size)
         assertEquals("kuwo",all.first().ref.platform)
         assertNotEquals(pin,cloudPinKey("kuwo","other","1"))
     }

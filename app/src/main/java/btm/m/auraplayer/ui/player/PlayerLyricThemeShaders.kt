@@ -544,7 +544,194 @@ half4 main(float2 fragCoord) {
 }
 """
 
-internal fun agslShaderSourceForLyricTheme(theme: LyricTheme): String? = when (theme) {
+// Keep atmospheric light in a single pass. Silhouettes, the moving camera and fine
+// details are vector layers shared with the low-power path, including artwork export.
+private const val ILLUSTRATION_HEADER = AGSL_COMMON + """
+uniform float2 uResolution;
+uniform float uTime;
+uniform float2 uTilt;
+uniform float4 uTintA;
+uniform float4 uTintB;
+half4 main(float2 fragCoord) {
+    float2 uv = fragCoord / max(uResolution,float2(1.0));
+    float2 v = uv + 0.014 * uTilt;
+    float t = uTime * 0.104719755;
+    float2 ratio = uResolution / min(uResolution.x, uResolution.y);
+    float3 color;
+"""
+
+private const val ILLUSTRATION_FOOTER = """
+    float vignette = dot(uv-0.5,uv-0.5);
+    color *= 1.0 - 0.47 * vignette;
+    color += 0.018 * mix(uTintA.rgb,uTintB.rgb,uv.y) + filmDither(fragCoord);
+    return half4(clamp(color,0.0,1.0),1.0);
+}
+"""
+
+private const val SHADER_RIBBONS = ILLUSTRATION_HEADER + """
+    float2 q = v - float2(0.64,0.54);
+    color = mix(float3(0.019,0.046,0.119),float3(0.078,0.043,0.154),uv.y);
+    float curve = 0.22 * cos(q.x*4.6 + sin(3.0*t)) + 0.08*sin(t*4.0+q.x*5.5);
+    float d = q.y + curve - 0.12 + q.x*0.38;
+    float f = (1.0-smoothstep(0.0,0.46,abs(d)));
+    float g = (1.0-smoothstep(0.0,0.35,abs(q.y-0.06-curve*0.7)));
+    color += float3(0.006,0.31,0.43)*f*f*mix(0.44,1.06,uv.x);
+    color += float3(0.23,0.10,0.39)*g*g*(1.0-uv.x*0.59);
+    color += float3(0.018,0.077,0.16) * (0.6+0.4*cos(q.x*5.0-t*3.0));
+""" + ILLUSTRATION_FOOTER
+
+private const val SHADER_MOON = ILLUSTRATION_HEADER + """
+    float y = v.y;
+    float mist = vnoise(float2(v.x*3.6+sin(t),y*13.4+cos(2.0*t)));
+    float bank = smoothstep(0.05,0.71,y);
+    color = mix(float3(0.055,0.14,0.205),float3(0.37,0.59,0.60),bank);
+    color += (mist-0.5)*0.071;
+    float2 m = (v-float2(0.795,0.314))*ratio;
+    color += float3(0.41,0.29,0.14) * 0.66/(1.0+dot(m,m)*65.0);
+    color = mix(color,float3(0.028,0.089,0.132),smoothstep(0.63,1.01,y));
+""" + ILLUSTRATION_FOOTER
+
+private const val SHADER_TURNTABLE = ILLUSTRATION_HEADER + """
+    float2 q = (v-float2(0.82,0.44))*ratio;
+    float r = length(q);
+    float edge = abs(r-.535);
+    color = mix(float3(0.073,0.046,0.132),float3(0.18,0.054,0.14),uv.y);
+    color += float3(0.45,0.19,0.085)*(1.0-smoothstep(0.04,0.43,edge))*uv.x;
+    color += float3(0.21,0.105,0.42)*(1.0-smoothstep(0.0,0.62,length(v-float2(0.13,0.74+0.09*sin(t*3.0)))));
+""" + ILLUSTRATION_FOOTER
+
+private const val SHADER_COAST = ILLUSTRATION_HEADER + """
+    float dusk = 0.5+0.5*cos(t);
+    float2 sky = float2(3.7*v.x + 0.5*sin(t), v.y*10.0+cos(t)*0.29);
+    float cloud = vnoise(sky) * 0.75 + vnoise(sky*2.9)*0.25;
+    float horizon = smoothstep(0.0,0.535,v.y);
+    color = mix(mix(float3(0.061,0.23,0.42),float3(.12,.102,.267),dusk),
+                mix(float3(.35,.72,.77),float3(.943,.504,.34),dusk),horizon);
+    color += smoothstep(0.51,0.88,cloud)*float3(.34,.305,.29)*smoothstep(.09,.42,v.y);
+    float2 sun = (v-float2(.778,.363+0.052*dusk))*ratio;
+    color += float3(.84,.48,.2)/(1.0+dot(sun,sun)*32.0);
+    color *= 0.50 + 0.50*smoothstep(.14,.92,v.x);
+""" + ILLUSTRATION_FOOTER
+
+private const val SHADER_ABYSS = ILLUSTRATION_HEADER + """
+    float x = v.x + v.y * 0.32;
+    float ray = 0.48 + 0.21*sin(19.0*x+1.3*cos(2.0*t)+sin(43.0*x+3.0*t))+
+                0.18*cos(62.0*x-2.0*t+sin(36.0*x-t))+0.09*sin(x*92.0+4.0*t);
+    float lum = 1.0-smoothstep(0.0,0.75,length((v-float2(.78,-.06))*float2(.66,1.0)));
+    color = mix(float3(.007,.13,.225),float3(.033,.015,.111),uv.y);
+    color += float3(.034,.59,.72)*lum*(.21+.81*ray);
+    color += float3(.09,.015,.17)*(1.0-smoothstep(.01,.50,length(v-float2(.22,.75))));
+""" + ILLUSTRATION_FOOTER
+
+private const val SHADER_SAND = ILLUSTRATION_HEADER + """
+    float2 q = (v-float2(.766,.332))*ratio;
+    float dist = length(q);
+    float warm = 0.5+0.5*cos(t*2.0);
+    float y = smoothstep(0.08,.69,v.y);
+    color = mix(float3(.095,.045,.153),float3(.44,.185,.171),y);
+    color += float3(.18,.051,.018)*y*warm;
+    float radius = .123;
+    float corona = 1.0/(1.0+abs(dist-radius)*15.6);
+    float haze = vnoise(float2(v.x*5.0+sin(t),v.y*29.0+0.55*cos(t)));
+    color += float3(.94,.46,.19)*corona*(.54+.47*warm);
+    color += (haze-.5)*.042;
+""" + ILLUSTRATION_FOOTER
+
+// Sample the original painting once at fixed coordinates. Lighting travels over it while
+// the moon, boat, jellyfish, train and their shadows are independent foreground objects.
+private const val PAINTED = """
+uniform shader uScenery;
+uniform float4 uPixelPlacement;
+uniform float uPhotometric;
+""" + ILLUSTRATION_HEADER + """
+    float3 art = uScenery.eval((fragCoord+uPixelPlacement.xy)*uPixelPlacement.zw).rgb;
+    float light = dot(art,float3(.232,.687,.081));
+    float wide = step(1.04,uResolution.x/uResolution.y);
+    float x = uv.x;
+    float y = uv.y;
+    float3 ground;
+"""
+private const val FINISH_PAINTED = """
+    color = mix(ground,color,uPhotometric);
+""" + ILLUSTRATION_FOOTER
+
+private const val PAINTED_AURORA = PAINTED + """
+    float loop = 5.*t+4.*y;
+    float fold = x+.324*y+.026*sin(loop);
+    float veil = vnoise(float2(fold*24.,3.1*sin(2.*t+fold)));
+    float shimmer = smoothstep(.175,.65,light)*(1.-smoothstep(.48,.65,y));
+    float mist = vnoise(float2(x*6.+sin(t*3.),y*51.+.51*cos(3.*t)));
+    ground = mix(float3(.035,.045,.12),float3(.04,.195,.39),smoothstep(.03,.56,y));
+    color = art * (.84+.48*shimmer*(veil-.3));
+    color += float3(.054,.1,.25)*mist*smoothstep(.52,.63,y)*(1.-smoothstep(.64,.82,y));
+    color += float3(.14,.4,.43)*shimmer*.33*veil;
+""" + FINISH_PAINTED
+
+private const val PAINTED_WALNUT = PAINTED + """
+    float2 lamp = (v - float2(.805+.065*cos(2.*t),.415))*ratio;
+    float2 reflectedLamp = (v - float2(.134+.042*sin(t),.10))*ratio;
+    float grain = vnoise(float2(x*17.,y*258.));
+    ground = mix(float3(.052,.018,.069),float3(.195,.063,.082),y);
+    color = art*(1.07+.118*grain) + float3(.285,.073,.149)/(1.+dot(lamp,lamp)*9.);
+    color += float3(.168,.098,.062)/(1.+dot(reflectedLamp,reflectedLamp)*14.);
+    color += float3(.081,.06,.126)*(1.-smoothstep(.26,.92,x));
+""" + FINISH_PAINTED
+
+private const val PAINTED_RIVER = PAINTED + """
+    float2 lamp = (v-mix(float2(.807,.265),float2(.318,.15),wide))*ratio;
+    float haze = 1.0 / (1.0 + dot(lamp,lamp)*26.0);
+    float fog = vnoise(float2(x*5.0+.6*sin(2.0*t), y*44.0+cos(2.0*t)));
+    float vFog = (1.0-smoothstep(.012,.106,abs(y-.481)))*smoothstep(.07,.28,light);
+    float2 water = float2(x*17.0+1.3*sin(6.0*t), y*307.0+sin(2.0*t+x*15.0));
+    float glimmer = (vnoise(water)-.5)*smoothstep(.556,.591,y)*.19;
+    ground = mix(float3(.041,.122,.178),float3(.26,.464,.485),smoothstep(0.,.71,y));
+    color = art * (1.01 + glimmer) + float3(.405,.274,.145)*haze;
+    color += float3(.56,.843,.821)*vFog*(fog-.25)*.21;
+    color += float3(.76,.52,.255)*max(0.,glimmer)*smoothstep(.23,.64,light);
+""" + FINISH_PAINTED
+
+private const val PAINTED_COAST = PAINTED + """
+    float depth = smoothstep(.50,.54,y)*(1.-smoothstep(.62,.695,y));
+    float2 sky = float2(x*4.2+.6*sin(t*2.), y*16.+cos(t));
+    float cloud = vnoise(sky);
+    float hot = smoothstep(.16,.57,art.r-art.b);
+    float wave = vnoise(float2(x*47.+sin(t*12.), y*234.+2.*sin(t*9.+x*17.)));
+    float glint = max(wave-.51,0.)*depth*smoothstep(.20,.58,light);
+    float2 q = (v-float2(.83,.474))*ratio;
+    ground = mix(float3(.075,.133,.294),float3(.691,.327,.32),smoothstep(0.,.55,y));
+    color = art*(.98+.115*(cloud-.38)*(1.-smoothstep(.45,.51,y)));
+    color += float3(.85,.45,.21) * (hot*.083*(cloud+sin(t*3.)*.42)+glint*.57 + .19/(1.+dot(q,q)*33.));
+    color *= 1.-.1*smoothstep(.64,.79,y);
+""" + FINISH_PAINTED
+
+private const val PAINTED_REEF = PAINTED + """
+    float2 sun = v - float2(.91,-.183);
+    float k = sun.x/(sun.y+.12);
+    float v1 = vnoise(float2(k*7.+.7*sin(t*3.),sin(t*4.+k)*1.2));
+    float v2 = vnoise(float2(k*26.+cos(t*5.),1.5+cos(t*4.+k*9.)));
+    float ray = (v1*.74+v2*.26)*max(0.,1.-length(sun)*.87);
+    ground = mix(float3(.034,.216,.279),float3(.021,.03,.12),y);
+    color = art*(.93+.35*v2) + float3(.052,.405,.552)*ray*ray;
+    color += float3(.092,.032,.182)*smoothstep(.43,.97,y)*(.8+.2*cos(3.*t));
+""" + FINISH_PAINTED
+
+private const val PAINTED_SAND = PAINTED + """
+    float2 q = (v-mix(float2(.786,.285),float2(.306,.152),wide))*ratio;
+    float l = length(q);
+    float r = mix(.108,.084,wide);
+    float dust = vnoise(float2(x*6.4+sin(t*2.),y*34.+cos(t*3.)));
+    float corona = 1./(1.+abs(l-r)*28.);
+    float angle = atan(q.y, q.x+.00001);
+    float rays=.80+.13*cos(18.*angle+4.*t)+.065*sin(41.*angle+7.*t);
+    float bright=1.-.42*cos(t*2.);
+    ground = mix(float3(.112,.041,.115),float3(.51,.201,.147),smoothstep(0.,.56,y));
+    color = art*(.84+.18*bright);
+    color += float3(1.,.59,.184)*corona*corona*rays*.95;
+    color += float3(.41,.144,.045)*bright*corona*(dust+.39);
+    color += float3(.27,.12,.077)*(dust-.4)*smoothstep(.28,.70,art.r);
+""" + FINISH_PAINTED
+
+internal fun agslShaderSourceForLyricTheme(theme: LyricTheme, picture: Boolean=false): String? = when (theme) {
     LyricTheme.BLUR -> null
     LyricTheme.DEEP_STAR_SEA -> SHADER_DEEP_STAR_SEA
     LyricTheme.AFTERGLOW_SHORE -> SHADER_AFTERGLOW_SHORE
@@ -557,11 +744,19 @@ internal fun agslShaderSourceForLyricTheme(theme: LyricTheme): String? = when (t
     LyricTheme.MONET_GARDEN -> SHADER_MONET_GARDEN
     LyricTheme.FADED_FILM -> SHADER_FADED_FILM
     LyricTheme.TOKYO_CITYSCAPE -> SHADER_TOKYO_SKY
+    LyricTheme.LUMINOUS_DRIFT -> if (picture) PAINTED_AURORA else SHADER_RIBBONS
+    LyricTheme.INK_RIVER -> if (picture) PAINTED_RIVER else SHADER_MOON
+    LyricTheme.MIDNIGHT_VINYL -> if (picture) PAINTED_WALNUT else SHADER_TURNTABLE
+    LyricTheme.COASTAL_RAIL -> if (picture) PAINTED_COAST else SHADER_COAST
+    LyricTheme.JELLYFISH -> if (picture) PAINTED_REEF else SHADER_ABYSS
+    LyricTheme.ECLIPSE -> if (picture) PAINTED_SAND else SHADER_SAND
 }
 
-internal class LyricThemeShaderRenderer(source: String) {
+internal class LyricThemeShaderRenderer(source: String, private val picture: PaintedScenery? = null) {
     private val shader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        runCatching { RuntimeShader(source) }.getOrNull()
+        runCatching { RuntimeShader(source).apply {
+            if (picture != null) setInputShader("uScenery",picture.texture)
+        } }.onFailure { LyricMotionLog.event("fallback compile="+it.javaClass.simpleName+" "+it.message?.take(130)) }.getOrNull()
     } else {
         null
     }
@@ -569,7 +764,8 @@ internal class LyricThemeShaderRenderer(source: String) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = it }
     }
 
-    val isAvailable: Boolean get() = shader != null && paint != null
+    private var failed=false
+    val isAvailable: Boolean get() = !failed && shader != null && paint != null
 
     fun draw(
         scope: DrawScope,
@@ -577,9 +773,17 @@ internal class LyricThemeShaderRenderer(source: String) {
         tilt: Offset,
         tintA: Color,
         tintB: Color,
+        photoBlend: Float = 1f,
     ): Boolean {
+        if (failed || !scope.drawContext.canvas.nativeCanvas.isHardwareAccelerated) return false
         val activeShader = shader ?: return false
         val activePaint = paint ?: return false
+        try {
+        if (picture != null) {
+            val p = picture.placement(scope.size.width,scope.size.height)
+            activeShader.setFloatUniform("uPixelPlacement",p[0],p[1],p[2],p[3])
+            activeShader.setFloatUniform("uPhotometric",photoBlend)
+        }
         activeShader.setFloatUniform("uResolution", scope.size.width.coerceAtLeast(1f), scope.size.height.coerceAtLeast(1f))
         activeShader.setFloatUniform("uTime", time)
         activeShader.setFloatUniform("uTilt", tilt.x, tilt.y)
@@ -589,5 +793,10 @@ internal class LyricThemeShaderRenderer(source: String) {
             canvas.nativeCanvas.drawRect(0f, 0f, scope.size.width, scope.size.height, activePaint)
         }
         return true
+        }catch(e:RuntimeException){
+            failed=true
+            LyricMotionLog.event("fallback "+e.javaClass.simpleName)
+            return false
+        }
     }
 }

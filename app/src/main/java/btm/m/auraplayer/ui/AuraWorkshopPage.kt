@@ -44,6 +44,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -58,6 +59,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import btm.m.auraplayer.AuraApplication
 import btm.m.auraplayer.AuraViewModel
+import btm.m.auraplayer.data.KUGOU_PLUGIN_ID
+import btm.m.auraplayer.data.KG_APP
 import btm.m.auraplayer.data.InstalledWorkshopPlugin
 import btm.m.auraplayer.data.WorkshopCategory
 import btm.m.auraplayer.data.WorkshopClient
@@ -102,7 +105,7 @@ private enum class WorkshopFilter {
     THEME,
     AUDIO,
     LYRICS,
-    LANGUAGE,
+    LANGUAGE, WIDGET,
 }
 
 @Composable
@@ -137,31 +140,17 @@ internal fun AuraWorkshopPage(
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                ?: error("EMPTY_FILE")
-        }.onSuccess { raw ->
-            store.installRawManifest(raw, sourceRepoId = "local-import", autoEnable = true)
-                .onSuccess { installed ->
-                    Toast.makeText(
-                        context,
-                        tr("workshop_import_success", "已导入插件：%s").format(installed.manifest.localizedName(lang)),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+        scope.launch {
+            runCatching {
+                val bytes=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){
+                    requireNotNull(context.contentResolver.openInputStream(uri)).use { btm.m.auraplayer.data.WorkshopBundle.read(it) }
                 }
-                .onFailure { err ->
-                    Toast.makeText(
-                        context,
-                        tr("workshop_import_failed", "插件导入失败：%s").format(err.message ?: "Invalid JSON"),
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-        }.onFailure { err ->
-            Toast.makeText(
-                context,
-                tr("workshop_import_failed", "插件导入失败：%s").format(err.message ?: "IO Error"),
-                Toast.LENGTH_LONG,
-            ).show()
+                store.installPackage(bytes).getOrThrow()
+            }.onSuccess {
+                Toast.makeText(context,"已导入插件："+it.manifest.localizedName(lang),Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context,"插件导入失败："+it.message,Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -207,6 +196,7 @@ internal fun AuraWorkshopPage(
                 WorkshopFilter.THEME -> m.category == WorkshopCategory.THEME
                 WorkshopFilter.AUDIO -> m.category == WorkshopCategory.AUDIO
                 WorkshopFilter.LYRICS -> m.category == WorkshopCategory.LYRICS
+                WorkshopFilter.WIDGET -> m.category == WorkshopCategory.WIDGET
                 WorkshopFilter.LANGUAGE -> m.category == WorkshopCategory.LANGUAGE
             }
             val matchesQuery = normalizedQuery.isEmpty() ||
@@ -231,6 +221,7 @@ internal fun AuraWorkshopPage(
                 WorkshopFilter.THEME -> entry.category == WorkshopCategory.THEME
                 WorkshopFilter.AUDIO -> entry.category == WorkshopCategory.AUDIO
                 WorkshopFilter.LYRICS -> entry.category == WorkshopCategory.LYRICS
+                WorkshopFilter.WIDGET -> entry.category == WorkshopCategory.WIDGET
                 WorkshopFilter.LANGUAGE -> entry.category == WorkshopCategory.LANGUAGE
             }
             val matchesQuery = normalizedQuery.isEmpty() ||
@@ -244,6 +235,7 @@ internal fun AuraWorkshopPage(
     }
 
     val listState = rememberLazyListState()
+    val sourceViewport = remember(listState) { SourceViewport(listState) }
     val overscroll = rememberMochiOverscrollEffect()
     val onPullRefresh: suspend () -> Unit = remember(tab, store) {
         {
@@ -278,7 +270,7 @@ internal fun AuraWorkshopPage(
 
     Box(Modifier.fillMaxSize().clipToBounds()) {
     LazyColumn(
-        modifier = pageContentModifier().mochiRefreshHold(refresh),
+        modifier = pageContentModifier().mochiRefreshHold(refresh).onGloballyPositioned { sourceViewport.layout=it },
         state = listState,
         overscrollEffect = overscroll,
         contentPadding = PaddingValues(
@@ -315,7 +307,7 @@ internal fun AuraWorkshopPage(
         if (tab == 0) {
             val showScripts = filter == WorkshopFilter.ALL || filter == WorkshopFilter.SOURCE
             if (showScripts) {
-                item(key = "workshop_scripts") { ScriptPreferences(model, normalizedQuery) }
+                item(key = "workshop_scripts") { ScriptPreferences(model, normalizedQuery, sourceViewport) }
             }
             if (filteredLocal.isEmpty() && !(showScripts && normalizedQuery.isNotBlank())) {
                 item(key = "workshop_local_empty") {
@@ -378,7 +370,7 @@ internal fun AuraWorkshopPage(
                                     onToggle = { enabled -> store.setPluginEnabled(plugin.manifest.id, enabled) },
                                     onClick = { detailLocalPlugin = plugin },
                                     onBrowseSource = if (plugin.enabled && plugin.manifest.category == WorkshopCategory.SOURCE) {
-                                        { sourceExplorerPlugin = plugin }
+                                        { if (plugin.manifest.id == KUGOU_PLUGIN_ID) open("catalog:$KG_APP") else sourceExplorerPlugin = plugin }
                                     } else null,
                                 )
                                 if (index < items.lastIndex) {
@@ -581,11 +573,14 @@ internal fun AuraWorkshopPage(
                 onPrimaryTarget = {
                     detailLocalPlugin = null
                     when (plugin.manifest.category) {
-                        WorkshopCategory.SOURCE -> sourceExplorerPlugin = plugin
+                        WorkshopCategory.SOURCE -> if (plugin.manifest.id == KUGOU_PLUGIN_ID) {
+                            if (!plugin.enabled) store.setPluginEnabled(plugin.manifest.id, true)
+                            open("catalog_login:$KG_APP")
+                        } else sourceExplorerPlugin = plugin
                         WorkshopCategory.AUDIO -> open("audio_effects")
-                        WorkshopCategory.THEME -> open("cutout_ring")
+                        WorkshopCategory.THEME -> open("now_playing_settings")
                         WorkshopCategory.LYRICS -> open("lyrics_settings")
-                        WorkshopCategory.LANGUAGE -> Unit
+                        WorkshopCategory.WIDGET, WorkshopCategory.UNKNOWN, WorkshopCategory.LANGUAGE -> Unit
                     }
                 },
                 onUninstall = {
@@ -792,10 +787,11 @@ private fun WorkshopFilterChipsRow(
         } else {
             tr("workshop_filter_enabled", "已启用")
         },
-        WorkshopFilter.SOURCE to tr("workshop_cat_source", "音源导入"),
+        WorkshopFilter.SOURCE to tr("workshop_cat_source", "音源"),
         WorkshopFilter.THEME to tr("workshop_cat_theme", "界面主题"),
         WorkshopFilter.AUDIO to tr("workshop_cat_audio", "音效调校"),
         WorkshopFilter.LYRICS to tr("workshop_cat_lyrics", "歌词视觉"),
+        WorkshopFilter.WIDGET to "桌面组件",
         WorkshopFilter.LANGUAGE to tr("workshop_cat_language", "语言扩展"),
     )
     val pageMargin = LocalAuraLayout.current.pageMargin
@@ -1103,10 +1099,12 @@ private fun WorkshopPillButton(
 }
 
 internal fun workshopCategoryLabel(category: WorkshopCategory): String = when (category) {
-    WorkshopCategory.SOURCE -> tr("workshop_cat_source", "音源导入")
+    WorkshopCategory.SOURCE -> tr("workshop_cat_source", "音源")
     WorkshopCategory.THEME -> tr("workshop_cat_theme", "界面主题")
     WorkshopCategory.AUDIO -> tr("workshop_cat_audio", "音效调校")
     WorkshopCategory.LYRICS -> tr("workshop_cat_lyrics", "歌词视觉")
+    WorkshopCategory.WIDGET -> "桌面组件"
+    WorkshopCategory.UNKNOWN -> "需要新版听川"
     WorkshopCategory.LANGUAGE -> tr("workshop_cat_language", "语言扩展")
 }
 

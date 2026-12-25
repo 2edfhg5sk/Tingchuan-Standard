@@ -7,6 +7,7 @@ import android.provider.MediaStore
 import btm.m.auraplayer.data.Song
 import btm.m.auraplayer.data.isQq
 import btm.m.auraplayer.data.KG
+import btm.m.auraplayer.data.KG_APP
 import btm.m.auraplayer.data.KW
 import btm.m.auraplayer.data.workshopPluginId
 import btm.m.auraplayer.playback.LyricTranslationSource
@@ -48,8 +49,8 @@ internal fun sidecarLines(audio: File): List<LyricLine> {
 // Such hashes must never be treated as real lyric IDs.
 internal fun qqLyricId(song: Song): String? {
     if (!song.isQq || song.id <= 0 || !song.uri.startsWith("aura://qqmusic/")) return null
-    val mid = song.uri.substringAfterLast('/').substringBefore('?')
-    if (mid.isBlank() || song.id == (mid.hashCode().toLong() and 0x7fffffffL)) return null
+    val mid = song.uri.substringBefore('?').substringBefore('#').removePrefix("aura://qqmusic/")
+    if (mid.isBlank() || '/' in mid || song.id == (mid.hashCode().toLong() and 0x7fffffffL)) return null
     return song.id.toString()
 }
 
@@ -72,14 +73,23 @@ internal fun lyricFallback(song: Song): Song? {
 }
 
 internal fun bodianLyricId(song: Song): String? =
-    song.uri.removePrefix("aura://catalog/bodian/").takeIf {
+    song.uri.substringBefore('?').substringBefore('#').removePrefix("aura://catalog/bodian/").takeIf {
         song.cloud && song.provider == btm.m.auraplayer.data.BD &&
             song.uri.startsWith("aura://catalog/bodian/") && it.matches(Regex("[1-9][0-9]{0,18}"))
     }
 
+/** The recording's own Kugou hash (aura://catalog/kugou/<mixId>/<hash>), for an exact lyric lookup. */
+internal fun kugouLyricHash(song: Song): String? {
+    if (!song.cloud || song.provider !in setOf(KG, KG_APP)) return null
+    val parts = song.uri.substringBefore('?').substringBefore('#').split('/')
+    if (parts.size != 6 || parts[0] != "aura:" || parts[1].isNotEmpty() || parts[2] != "catalog" ||
+        parts[3] != song.provider) return null
+    return parts[5].lowercase().takeIf { it.matches(Regex("[0-9a-f]{32}")) }
+}
+
 internal fun lyricProviderPackage(song: Song): String = when {
     !song.cloud -> "btm.m.auraplayer"
-    song.provider == KG -> "com.kugou.android"
+    song.provider == KG || song.provider == KG_APP -> "com.kugou.android"
     song.provider == KW -> "cn.kuwo.player"
     song.provider.isEmpty() || song.provider == "netease" -> "com.netease.cloudmusic"
     else -> "btm.m.auraplayer"
@@ -139,8 +149,13 @@ class LyricsRepository(
     fun resolveLyrics(song: Song, alternative: Song? = null, retryMiss: Boolean = false): Flow<ResolvedLyrics> =
         pendingLyrics.resolve(song.key, alternative != null) { resolveUnshared(song, alternative, retryMiss) }
 
+    internal fun cachedResolved(song: Song): ResolvedLyrics? =
+        synchronized(cache) { cache[song.key] }?.takeIf {
+            !song.cloud || RecordingLyrics.usable(it.primaryLines, song.duration)
+        }
+
     private fun resolveUnshared(song: Song, alternative: Song?, retryMiss: Boolean): Flow<ResolvedLyrics> = flow {
-        synchronized(cache) { cache[song.key] }?.let { emit(it); return@flow }
+        cachedResolved(song)?.let { emit(it); return@flow }
         val preferLibrary = preferLyricLibraryProvider()
         suspend fun libraryMatch(): List<LyricLine> = withContext(Dispatchers.IO) {
             try {
@@ -169,7 +184,7 @@ class LyricsRepository(
                 if (song.cloud) readDiskLyrics(song.key) else local(song)
             }
         }
-        if (song.cloud && libraryLines.isEmpty() && RecordingLyrics.placeholder(own)) own = emptyList()
+        if (libraryLines.isEmpty() && (song.cloud || isWorkshop) && !RecordingLyrics.usable(own, song.duration)) own = emptyList()
         val fromLibrary = libraryLines.isNotEmpty()
         val preferEmbedded = !song.cloud && preferEmbeddedLyricsProvider()
         val fromCloudDiskCache = !fromLibrary && song.cloud && own.isNotEmpty()
@@ -192,7 +207,7 @@ class LyricsRepository(
             emit(resolved)
         }
         if (own.isNotEmpty()) publish()
-        if (fromLibrary || fromCloudDiskCache || sourceLyrics.isNotEmpty() || (preferEmbedded && own.isNotEmpty())) {
+        if (fromLibrary || fromCloudDiskCache || (isWorkshop && own.isNotEmpty()) || (preferEmbedded && own.isNotEmpty())) {
             val llmConfig = llmConfigProvider()
             val llmApiKey = llmApiKeyProvider()
             if (llmConfig.enabled && !LlmLyricLanguageSupport.isSameLanguage(llmConfig, own)) {
@@ -222,7 +237,7 @@ class LyricsRepository(
             fun request(rank: Int, delayMs: Long = 0, block: () -> List<LyricLine>) {
                 jobs += launch(Dispatchers.IO) {
                     if (delayMs > 0) delay(delayMs)
-                    val rows = try { runInterruptible { block() }.let { if (RecordingLyrics.placeholder(it)) emptyList() else it } } catch (e: CancellationException) { throw e }
+                    val rows = try { runInterruptible { block() }.takeIf { RecordingLyrics.usable(it, song.duration) }.orEmpty() } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { emptyList() }
                     if (rows.isNotEmpty()) hasRows.set(true)
                     answers.trySend(Answer(rank, rows))
@@ -262,7 +277,7 @@ class LyricsRepository(
             // Only reuse an ID from an independently matched recording. A Soda track ID
             // must never be treated as a NetEase song ID or a QQ MID.
             val same = alternative?.takeIf { it.cloud && it.key != song.key &&
-                btm.m.auraplayer.data.Recording.playbackScore(song, it) != null }
+                RecordingLyrics.score(song, it) != null }
             if (same != null && (same.provider.isEmpty() || same.provider == "netease") && same.id > 0) {
                 request(0) { NcmLyrics.lyricsOf(same.id.toString(), android.os.SystemClock.uptimeMillis())?.let {
                     LyricParse.withLineFallback(it.body, it.translation, it.roma, it.lineFallback)
@@ -270,9 +285,24 @@ class LyricsRepository(
             }
             val sodaTrack = if (soda) song else same?.takeIf { it.provider == btm.m.auraplayer.data.QS }
             if (sodaTrack != null) request(0) { btm.m.auraplayer.data.CatalogClient.publicSodaLines(sodaTrack) }
+            if (song.cloud && song.provider == btm.m.auraplayer.data.KW) request(0) {
+                RecordingLyrics.exact(context, song).takeIf { rows ->
+                    rows.all { it.start >= 0 && (song.duration <= 0 || it.start <= song.duration + 2500) }
+                }.orEmpty()
+            }
+            if (song.isQq && query.title.isBlank() && qqLyricId(song) != null) request(0) {
+                RecordingLyrics.exact(context, song)
+            }
             val bdId = bodianLyricId(song)
             if (bdId != null) request(0) {
                 btm.m.auraplayer.data.BodianClient.lyrics(context,bdId)?.let(LyricParse::parse).orEmpty()
+            }
+            // A Kugou catalogue song carries its own recording hash: ask for that
+            // recording's lyrics first instead of searching by name (covers, remixes and
+            // Live versions often find nothing by name, or find the wrong version).
+            val kgHash = kugouLyricHash(song)
+            if (kgHash != null) request(0) {
+                WebLyrics.byRecordingHash(kgHash, query)?.let { LyricParse.parse(it.body) }.orEmpty()
             }
             if (neteaseSong) {
                 request(1) { NcmLyrics.lyricsOf(song.id.toString(), android.os.SystemClock.uptimeMillis())?.let {
@@ -302,6 +332,7 @@ class LyricsRepository(
             }
             var rank = if (own.isEmpty() || !preferEmbedded) Int.MAX_VALUE else -1
             var grace: Answer? = null
+            var sodaGraceUntil = 0L
             val overallDeadline = android.os.SystemClock.uptimeMillis() + 8000L
             var deadline = overallDeadline
             var pending = jobs.size
@@ -317,8 +348,10 @@ class LyricsRepository(
                         rank = minOf(rank, ready.rank); grace = null
                         networkVersion = own.takeIf { lines -> lines.any { !it.translation.isNullOrBlank() } }
                         publish()
-                        if (soda && own.isNotEmpty()) break
-                        deadline = overallDeadline
+                        if (soda && rank == 0) break
+                        // A fast metadata match may be displayed while the same recording's ID is still loading.
+                        if (soda && sodaGraceUntil == 0L) sodaGraceUntil = android.os.SystemClock.uptimeMillis() + 1600L
+                        deadline = if (soda) minOf(overallDeadline, sodaGraceUntil) else overallDeadline
                         continue
                     }
                     pending--
@@ -340,7 +373,7 @@ class LyricsRepository(
                     } else LyricParse.borrow(own, rows, true, true).lines
                     networkVersion = own.takeIf { lines -> lines.any { !it.translation.isNullOrBlank() } }
                     publish()
-                    if (soda && own.isNotEmpty()) break
+                    if (soda && rank == 0 && own.isNotEmpty()) break
                 }
                 grace?.let { answer ->
                     val rows = LyricParse.splitInlineTranslations(answer.lines)
@@ -358,7 +391,7 @@ class LyricsRepository(
                         if (tried.add(terms.key())) {
                             for (source in OnlineLyrics.order(lyricProviderPackage(retry)).take(2)) {
                                 val found = lookup(source, terms)
-                                if (found.isEmpty() || RecordingLyrics.placeholder(found)) continue
+                                if (!RecordingLyrics.usable(found, song.duration)) continue
                                 own = LyricParse.splitInlineTranslations(found)
                                 if (own.isNotEmpty()) {
                                     networkVersion = own.takeIf { lines -> lines.any { !it.translation.isNullOrBlank() } }
@@ -385,7 +418,7 @@ class LyricsRepository(
                             if (!translations && !romas) break
                             currentCoroutineContext().ensureActive()
                             val other = lookup(source)
-                            if (other.isEmpty()) continue
+                            if (!RecordingLyrics.usable(other, song.duration)) continue
                             val loan = LyricParse.borrow(own, other, translations, romas)
                             if (loan.translations > 0 || loan.romas > 0) {
                                 own = loan.lines

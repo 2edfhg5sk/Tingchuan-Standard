@@ -15,8 +15,9 @@ import java.util.concurrent.TimeUnit
 internal class Receipt(val id:Long, val code:String, val label:String, val parent:Long=0) {
     fun valid() = id>0 && code.matches(Regex("[a-f0-9]{24}"))
 }
-internal data class DeveloperNote(val question:String,val answer:String,val time:String)
+internal data class DeveloperNote(val question:String,val answer:String,val time:String,val author:String="开发者",val role:String="dev",val id:Long=0L)
 internal data class Discussion(val question:String,val status:String,val replies:List<DeveloperNote>)
+internal data class ReplyPopup(val id:Long,val feedbackId:Long,val content:String,val author:String,val time:String)
 internal class FeedbackFailure(val hint:String):Exception()
 
 /** Blocking operations run on IO. Only opaque receipts and short local labels are retained. */
@@ -31,15 +32,15 @@ internal object FeedbackClient {
         return clean.codePointCount(0,clean.length) in 5..2000 &&
             clean.none { (it<' ' && it!='\n') || it.code==127 }
     }
-    fun body(type:String,text:String,attachment:String?):JSONObject {
+    fun body(type:String,text:String,attachment:ByteArray?,deviceId:String=""):JSONObject {
         require(type in categories && valid(text))
         val obj=JSONObject().put("source","app").put("platform","android")
             .put("appVersion",BuildConfig.VERSION_NAME).put("category",type).put("content",text.trim())
+        if(deviceId.isNotBlank()) obj.put("deviceId",deviceId)
         if(attachment!=null) {
-            val bytes=attachment.toByteArray()
-            require(bytes.size in 1..MAX_LOG_BYTES)
-            obj.put("log",JSONObject().put("name","Tingchuan-diagnostics.txt").put("contentType","text/plain")
-                .put("size",bytes.size).put("base64",Base64.getEncoder().encodeToString(bytes)))
+            require(attachment.size in 1..MAX_LOG_BYTES)
+            obj.put("log",JSONObject().put("name","Tingchuan-diagnostics.zip").put("contentType","application/zip")
+                .put("size",attachment.size).put("base64",Base64.getEncoder().encodeToString(attachment)))
         }
         return obj
     }
@@ -116,7 +117,7 @@ internal object FeedbackClient {
     }
     @Synchronized fun forget(c:Context){
         val store=prefs(c)
-        val edit=store.edit().remove("receipts").remove("lastContactReceipt")
+        val edit=store.edit().remove("receipts").remove("lastContactReceipt").remove("seenReplies").remove("lastReplyScan")
         store.all.keys.filter { it.startsWith("contact.") }.forEach { edit.remove(it) }
         edit.apply()
     }
@@ -126,13 +127,13 @@ internal object FeedbackClient {
         if(id<=0L || !valid(text))return null
         return ("补充反馈 #"+id+"\n"+text.trim()).takeIf(::valid)
     }
-    fun submit(c:Context,type:String,text:String,attachment:String?,parent:Long=0):Pair<Receipt?,String>{
+    fun submit(c:Context,type:String,text:String,attachment:ByteArray?,parent:Long=0):Pair<Receipt?,String>{
         val content=if(parent==0L)text else {
             require(history(c).any{it.id==parent})
             requireNotNull(followUp(parent,text))
         }
         val req=Request.Builder().url(TingUpdate.url("feedback",BuildConfig.VERSION_NAME))
-            .post(body(type,content,attachment).toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+            .post(body(type,content,attachment,TingDevice.id(c)).toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         val obj=request(req)
         val item=Receipt(obj.optLong("id"),obj.optString("queryToken"),categories.getValue(type),parent)
         if(!item.valid())return null to "反馈已提交，服务未返回可查询回执，请勿重复发送"
@@ -150,7 +151,8 @@ internal object FeedbackClient {
         return Discussion(feedback.getString("content"),feedback.optString("status"),
             (0 until replies.length()).map {
                 val r=replies.getJSONObject(it)
-                DeveloperNote("",r.getString("content"),r.optString("createdAt"))
+                DeveloperNote("",r.getString("content"),r.optString("createdAt"),
+                    r.optString("author").ifBlank{"开发者"},r.optString("role").ifBlank{"dev"},r.optLong("id",0L))
             }.sortedBy{it.time})
     }
     fun load(receipt:Receipt):Discussion {
@@ -158,6 +160,77 @@ internal object FeedbackClient {
         val url=TingUpdate.url("feedback/status",BuildConfig.VERSION_NAME).newBuilder()
             .addQueryParameter("id",receipt.id.toString()).addQueryParameter("token",receipt.code).build()
         return parse(receipt.id,request(Request.Builder().url(url).build()))
+    }
+
+    fun parseRepliesPopup(raw:String):List<ReplyPopup> {
+        val items=JSONObject(raw).optJSONArray("items") ?: return emptyList()
+        val out=ArrayList<ReplyPopup>(minOf(items.length(),10))
+        for (i in 0 until items.length()) {
+            if(out.size>=10) break
+            val o=items.optJSONObject(i) ?: continue
+            val id=o.optLong("id"); val fid=o.optLong("feedbackId")
+            val content=o.optString("content").trim().take(4000)
+            if(id<=0L || fid<=0L || content.isBlank()) continue
+            out.add(ReplyPopup(id,fid,content,o.optString("author").ifBlank{"开发者"},o.optString("createdAt").take(40)))
+        }
+        return out
+    }
+    fun popupReplies(c:Context):List<ReplyPopup> {
+        val url=TingUpdate.url("replies/popup",BuildConfig.VERSION_NAME).newBuilder()
+            .addQueryParameter("deviceId",TingDevice.id(c)).addQueryParameter("limit","5").build()
+        return parseRepliesPopup(request(Request.Builder().url(url).build()).toString())
+    }
+    private fun seenReplyIds(c:Context):Set<Long> =
+        prefs(c).getStringSet("seenReplies",emptySet()).orEmpty().mapNotNull { it.toLongOrNull() }.toSet()
+    @Synchronized fun markLocalRepliesSeen(c:Context,ids:List<Long>) {
+        if(ids.isEmpty()) return
+        val merged=(seenReplyIds(c)+ids).sorted().takeLast(500).toSet()
+        prefs(c).edit().putStringSet("seenReplies",merged.map { it.toString() }.toSet()).apply()
+    }
+    /**
+     * Fallback for feedback submitted before deviceId binding or by older app versions:
+     * use the locally stored receipt + query token to read the conversation timeline and
+     * surface developer replies that have not been shown on this install yet.
+     */
+    fun localPendingReplies(c:Context,throttleMs:Long=300_000L):List<ReplyPopup> {
+        val store=prefs(c)
+        val now=System.currentTimeMillis()
+        val last=store.getLong("lastReplyScan",0L)
+        if(last>0L && now>=last && now-last<throttleMs) return emptyList()
+        val receipts=history(c).take(10)
+        if(receipts.isEmpty()) return emptyList()
+        val seen=seenReplyIds(c)
+        val result=mutableListOf<ReplyPopup>()
+        var responded=false
+        for(ticket in receipts) {
+            val discussion=try { load(ticket) }
+            catch(e: FeedbackFailure) { continue }
+            catch(_: Exception) { if(!responded) return emptyList(); break }
+            responded=true
+            val newest=discussion.replies.filter { it.role!="user" && it.id>0L && it.id !in seen }.maxByOrNull { it.time } ?: continue
+            result.add(ReplyPopup(newest.id,ticket.id,newest.answer,newest.author.ifBlank{"开发者"},newest.time))
+        }
+        // Do not consume the throttle window when every status request failed offline.
+        if(responded) store.edit().putLong("lastReplyScan",now).apply()
+        return result.sortedByDescending { it.time }.take(5)
+    }
+    fun markRepliesSeen(c:Context,ids:List<Long>):Boolean {
+        if(ids.isEmpty()) return false
+        val arr=JSONArray(); ids.distinct().take(20).forEach(arr::put)
+        val body=JSONObject().put("ids",arr).put("platform","android").put("version",BuildConfig.VERSION_NAME)
+            .put("deviceId",TingDevice.id(c)).toString()
+        val req=Request.Builder().url(TingUpdate.url("replies/seen",BuildConfig.VERSION_NAME))
+            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+        request(req)
+        return true
+    }
+    fun sendFollowup(c:Context,ticket:Receipt,text:String) {
+        require(ticket.valid() && valid(text))
+        val payload=JSONObject().put("id",ticket.id).put("token",ticket.code)
+            .put("content",text.trim()).put("appVersion",BuildConfig.VERSION_NAME).toString()
+        val req=Request.Builder().url(TingUpdate.url("feedback/followup",BuildConfig.VERSION_NAME))
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+        request(req)
     }
     fun publicNotes():List<DeveloperNote>{
         val items=request(Request.Builder().url(TingUpdate.url("replies",BuildConfig.VERSION_NAME)).build())

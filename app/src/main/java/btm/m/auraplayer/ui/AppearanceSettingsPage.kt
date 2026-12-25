@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +52,7 @@ import btm.m.auraplayer.data.DEFAULT_UI_SCALE_PERCENT
 import btm.m.auraplayer.data.DEFAULT_HDR_PEAK_GAIN
 import btm.m.auraplayer.data.HDR_PEAK_GAIN_RANGE
 import btm.m.auraplayer.data.LauncherIconMode
+import btm.m.auraplayer.data.visibleIcon
 import btm.m.auraplayer.data.LiquidGlassVersion
 import btm.m.auraplayer.data.UI_SCALE_PERCENT_HUNDREDTHS_RANGE
 import btm.m.auraplayer.data.UiScalePreset
@@ -95,6 +97,11 @@ fun AppearanceSettingsPage(
     var materialSheetSession by rememberSaveable { mutableIntStateOf(0) }
     val materialNavigator = key(materialSheetSession) { rememberMochiNavigator(MaterialPage) }
     var showLauncherIconModes by rememberSaveable { mutableStateOf(false) }
+    val iconNight=value.launcherIconMode.usesDarkIcon(systemDark,value.theme)
+    LaunchedEffect(value.visibleIcon,iconNight) {
+        withFrameNanos { }
+        IconPreviews.warm(model.app,value.visibleIcon,iconNight)
+    }
     var confirmHdr by rememberSaveable { mutableStateOf(false) }
     var confirmHdrCover by rememberSaveable { mutableStateOf(false) }
     val highlightController = LocalSettingsHighlight.current
@@ -149,6 +156,15 @@ fun AppearanceSettingsPage(
                 }
             }
         }
+        item(key = "intro_style") { SettingsHighlightItem("intro_style") { Group("启动动画") { IntroChoices(model) } } }
+        item(key = "global_motion") { SettingsHighlightItem("global_motion") { Group("全局背景") {
+            GlobalChoices(model)
+            Preference("单独设置页面背景","首页、云端、本地、搜索和设置") {
+                highlightController?.request("home_motion")
+                open(SectionRoutes.searchRoute(screenEditor, "discovery_settings", "home_motion"))
+            }
+        } } }
+        item(key = "personal_font") { SettingsHighlightItem("personal_font") { Group("个性化字体") { FontChoices(model) } } }
         item(key = "appearance_theme_and_material") {
             Group(tr("appearance_theme_and_material", "主题与材质")) {
                 SettingRows("AppearanceSettingsPage.appearance_theme_and_material") {
@@ -167,11 +183,11 @@ fun AppearanceSettingsPage(
                     field("global_material_title", tr("global_material_title", "全局材质参数调整")) { rowTitle ->
                         Preference(rowTitle) { open("global_material") }
                     }
-                    field("app_icon_color_mode", tr("app_icon_color_mode", "应用图标颜色模式")) { rowTitle ->
+                    field("app_icon_color_mode", tr("app_icon_color_mode", "应用图标")) { rowTitle ->
                         SettingsHighlightItem("app_icon_color_mode") {
                             Preference(
                                 title = rowTitle,
-                                summary = launcherIconModeLabel(value.launcherIconMode),
+                                summary = value.visibleIcon.label + " · " + launcherIconModeLabel(value.launcherIconMode),
                             ) { showLauncherIconModes = true }
                         }
                     }
@@ -299,13 +315,7 @@ fun AppearanceSettingsPage(
         onMaterialSelect = { next -> model.updateSettings { it.copy(appGlassMaterial = next) } },
         onVersionSelect = { next -> model.updateSettings { it.copy(liquidGlassVersion = next) } },
     )
-    LauncherIconModeSheet(
-        show = showLauncherIconModes,
-        mode = value.launcherIconMode,
-        systemDark = systemDark,
-        onDismiss = { showLauncherIconModes = false },
-        onModeChange = model.app::setLauncherIconMode,
-    )
+    if (showLauncherIconModes) IconStudio(model) { showLauncherIconModes = false }
     HdrEnableConfirmation(
         show = confirmHdr,
         title = tr("hdr_highlights", "HDR 高亮效果"),
@@ -468,84 +478,8 @@ private fun LiquidGlassVersion.previewDrawable(): Int = when (this) {
     LiquidGlassVersion.V27 -> R.drawable.material_preview_liquid_27
 }
 
-@Composable
-private fun LauncherIconModeSheet(
-    show: Boolean,
-    mode: LauncherIconMode,
-    systemDark: Boolean,
-    onDismiss: () -> Unit,
-    onModeChange: (LauncherIconMode) -> Boolean,
-) {
-    AuraMochiSheet(show = show, onDismissRequest = onDismiss) {
-        val toast = rememberMochiToastState()
-        val selectMode: (LauncherIconMode) -> Unit = { next ->
-            if (mode != next) {
-                val switched = onModeChange(next)
-                toast.show(
-                    title = if (switched) {
-                        tr("app_icon_color_mode_changed", "图标颜色模式已切换")
-                    } else {
-                        tr("app_icon_color_mode_failed", "图标颜色模式切换失败")
-                    },
-                    icon = { tint ->
-                        MochiIonicon(
-                            if (switched) "checkmark-circle" else "alert-circle",
-                            style = MochiIconStyle.Filled,
-                            tint = tint,
-                        )
-                    },
-                )
-            }
-        }
-        AuraMochiSheetHeader(
-            title = tr("app_icon_color_mode", "应用图标颜色模式"),
-            onClose = onDismiss,
-            onConfirm = null,
-        )
-        AuraMochiSheetContent(
-            modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 360.dp),
-        ) {
-            val darkSelected = mode.usesDarkIcon(systemDark)
-            Row(
-                modifier = Modifier.fillMaxWidth().selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                AppearancePreviewTile(
-                    drawableRes = R.drawable.launcher_icon_preview_light,
-                    label = launcherIconModeLabel(LauncherIconMode.LIGHT),
-                    selected = !darkSelected,
-                    modifier = Modifier.weight(1f),
-                    previewBackground = Color(0xFFE8EDF5),
-                    imageFraction = 0.60f,
-                    onClick = { selectMode(LauncherIconMode.LIGHT) },
-                )
-                AppearancePreviewTile(
-                    drawableRes = R.drawable.tingchuan_dark,
-                    label = launcherIconModeLabel(LauncherIconMode.DARK),
-                    selected = darkSelected,
-                    modifier = Modifier.weight(1f),
-                    previewBackground = Color(0xFF242932),
-                    imageFraction = 0.60f,
-                    onClick = { selectMode(LauncherIconMode.DARK) },
-                )
-            }
-            AuraSheetListCard {
-                MochiSheetListRow(
-                    title = launcherIconModeLabel(LauncherIconMode.SYSTEM),
-                    trailing = {
-                        MochiSwitch(mode == LauncherIconMode.SYSTEM, { checked ->
-                            val manualMode = if (systemDark) LauncherIconMode.DARK else LauncherIconMode.LIGHT
-                            selectMode(if (checked) LauncherIconMode.SYSTEM else manualMode)
-                        })
-                    },
-                )
-            }
-        }
-        MochiToastHost(toast)
-    }
-}
-
 private fun launcherIconModeLabel(mode: LauncherIconMode): String = when (mode) {
+    LauncherIconMode.APP -> "跟随应用"
     LauncherIconMode.SYSTEM -> tr("follow_system", "跟随系统")
     LauncherIconMode.LIGHT -> tr("app_icon_color_mode_light", "浅色图标")
     LauncherIconMode.DARK -> tr("app_icon_color_mode_dark", "深色图标")

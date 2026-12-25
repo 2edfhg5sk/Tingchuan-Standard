@@ -3,6 +3,11 @@
 package btm.m.auraplayer.ui
 
 import android.os.Build
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -11,6 +16,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.luminance
@@ -53,6 +63,38 @@ private fun DeviceInfoItem(title: String, summary: String) {
 }
 
 @Composable
+private fun EditionAuthorPortrait(motion: Boolean) {
+    val angle = if (motion && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+        rememberInfiniteTransition(label = "authorRing").animateFloat(
+            initialValue = 0f, targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(12500, easing = LinearEasing)),
+            label = "authorLight",
+        )
+    } else null
+    Box(Modifier.padding(end = 12.dp).size(56.dp), contentAlignment = Alignment.Center) {
+        // Rotate just the rim. The supplied portrait stays upright and the rest of the list stays still.
+        Spacer(Modifier.matchParentSize().graphicsLayer { rotationZ = angle?.value ?: 0f }.drawWithCache {
+            val ring = Brush.sweepGradient(listOf(Color(0xFF87CABC), Color(0xFFDBECBF),
+                Color(0xFFF7BC75), Color(0xFFFFF3CD), Color(0xFFCCACED), Color(0xFF84BCE8), Color(0xFF87CABC)))
+            val radius = size.minDimension * .461f
+            val middle = Offset(size.width * .5f, size.height * .5f)
+            val stroke = Stroke(2.dp.toPx())
+            val glow = Brush.radialGradient(listOf(Color(0x005DE2DA), Color(0x498BD0DF), Color.Transparent),
+                center = middle, radius = size.minDimension / 2f)
+            val point = middle + Offset(.7071f * radius, -.7071f * radius)
+            onDrawBehind {
+                drawCircle(glow)
+                drawCircle(ring, radius, style = stroke)
+                drawCircle(Color(0x76FFF4CB), 3.4.dp.toPx(), point)
+                drawCircle(Color.White, 1.9.dp.toPx(), point)
+            }
+        })
+        Image(painterResource(R.drawable.tingchuan_edition_author), contentDescription = null,
+            contentScale = ContentScale.Crop, modifier = Modifier.size(46.dp).clip(CircleShape))
+    }
+}
+
+@Composable
 fun AboutPage(
     model: AuraViewModel,
     padding: PaddingValues,
@@ -69,6 +111,9 @@ fun AboutPage(
             item { AboutAdvancedMaterialHeader(model, {}, { taps++; if (taps >= 5) { taps = 0; confetti++ } }) }
             item {
                 SeamlessCard(Modifier.fillMaxWidth(), cornerRadius = 26.dp, colors = aboutCardColors()) {
+                    Preference("本版作者", "酷安 UID 26802284", startAction = { EditionAuthorPortrait(!model.app.lowPower) }) {
+                        openUrl(context, "https://www.coolapk.com/u/26802284")
+                    }
                     Preference("重看使用引导", "平台组合与个性化推荐") { onEnterOobe() }
                     Preference("版本与上游动态", "听川 与 AuraPlayer 独立发布") { open("software_update") }
                 }
@@ -87,7 +132,6 @@ fun AboutPage(
                     Preference("原作者 · btm_m", "coldp.github.io/OfficialSite") { openUrl(context, "https://coldp.github.io/OfficialSite") }
                     Preference("原版项目 · AuraPlayer", "btm_m / ColdP · 界面、播放核心与媒体库") { openUrl(context, "https://github.com/ColdP/AuraPlayer") }
                     Preference("开源许可", "AGPL-3.0-or-later") { open("license") }
-                    Preference("更改者 · 酷安 UID 26802284", "如有侵权，请联系本改版作者核实并整改。点击前往酷安。") { openUrl(context, "https://www.coolapk.com/u/26802284") }
                 }
             }
             item {
@@ -96,13 +140,12 @@ fun AboutPage(
                     Preference(tr("disclaimer", "免责声明")) { open("disclaimer") }
                     Preference(tr("privacy", "隐私政策")) { open("privacy") }
                     Preference(tr("rights_reporting", "知识产权与侵权反馈")) { open("copyright") }
-                    Preference("GitHub · Tingchuan-Standard", "2edfhg5sk/Tingchuan-Standard") {
-                        openUrl(context, "https://github.com/2edfhg5sk/Tingchuan-Standard")
-                    }
                     Preference(tr("open_source", "开源代码声明")) { open("opensource") }
                 }
             }
-            item { Text("改版维护 · 酷安 UID 26802284 · ${Year.now().value}", style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = .56f), modifier = Modifier.padding(start = 12.dp)) }
+            item { Text("如有侵权，请在酷安联系本版作者核实并整改。\n酷安 UID 26802284 · ${Year.now().value}", style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = .8f),
+                modifier = Modifier.padding(horizontal = 12.dp)) }
         }
         if (confetti > 0) CompletionConfetti(confetti, Modifier.fillMaxSize(), pieceCount = 200, restingCountRange = 3..7, durationMillis = 7000)
     }
@@ -111,7 +154,7 @@ fun AboutPage(
 @Composable
 private fun AboutAdvancedMaterialHeader(model: AuraViewModel, onLogoClick: () -> Unit, onVersionClick: () -> Unit) {
     val density = LocalDensity.current
-    val dark = model.settings.value.launcherIconMode.usesDarkIcon(androidx.compose.foundation.isSystemInDarkTheme())
+    val dark = model.settings.value.launcherIconMode.usesDarkIcon(androidx.compose.foundation.isSystemInDarkTheme(), model.settings.value.theme)
     val versionColor = MiuixTheme.colorScheme.onSurface.copy(alpha = .78f).toArgb()
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 18.dp), contentAlignment = Alignment.Center) {
         val width = (maxWidth - 18.dp).coerceAtMost(380.dp)

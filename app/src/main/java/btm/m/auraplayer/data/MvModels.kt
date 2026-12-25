@@ -48,7 +48,7 @@ internal fun mvProviderOf(song: Song): String? {
     return when {
         provider == PROVIDER_QQ -> PROVIDER_QQ
         provider.isEmpty() || provider == "netease" -> "netease"
-        provider == KG || provider == KW || provider == BD || provider == QS -> provider
+        provider == KG || provider == KG_APP || provider == KW || provider == BD || provider == QS -> provider
         else -> null
     }
 }
@@ -61,7 +61,7 @@ internal fun mvPlaybackHeaders(provider: String): Map<String, String> = when (pr
     "netease" -> mapOf("Referer" to "https://music.163.com/", "User-Agent" to MV_UA_DESKTOP)
     KW -> mapOf("Referer" to "https://www.kuwo.cn/", "User-Agent" to MV_UA_DESKTOP)
     BD -> mapOf("Referer" to "https://www.kuwo.cn/", "User-Agent" to MV_UA_DART)
-    KG -> mapOf("Referer" to "https://www.kugou.com/", "User-Agent" to MV_UA_KUGOU)
+    KG, KG_APP -> mapOf("Referer" to "https://www.kugou.com/", "User-Agent" to MV_UA_KUGOU)
     else -> emptyMap()
 }
 

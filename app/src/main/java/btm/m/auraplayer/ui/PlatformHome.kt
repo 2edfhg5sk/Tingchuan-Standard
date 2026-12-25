@@ -52,7 +52,7 @@ internal fun PlatformExplore(model: AuraViewModel, id: String, padding: PaddingV
         if (model.cloudEnabled) {
             if (soda && tab == 0) SodaListeningModesPage(model, PaddingValues(0.dp), open)
             else if (soda) SodaRanking(model)
-            else AnimatedMainTabs(tab) { page -> ConceptHome(model, page, open) }
+            else AnimatedMainTabs(tab) { page -> ConceptHome(model, page, open,id) }
         } else EmptyState("云端功能已关闭")
     }
     if (compact && LocalConfiguration.current.screenWidthDp >= 590) {
@@ -72,26 +72,44 @@ internal fun PlatformExplore(model: AuraViewModel, id: String, padding: PaddingV
 @Composable
 private fun SodaRanking(model: AuraViewModel) {
     var attempt by remember { mutableIntStateOf(0) }
-    var ranking by remember(attempt) { mutableStateOf<List<Song>?>(null) }
+    var chosen by rememberSaveable { mutableIntStateOf(0) }
+    var discovered by remember(attempt) { mutableStateOf<List<SodaLists.Chart>?>(null) }
     LaunchedEffect(attempt) {
-        ranking = loadSection {
-            withContext(Dispatchers.IO) {
-                val seed = CatalogClient.sodaDirectory("").firstOrNull()?.uri?.substringBefore('?')?.substringAfterLast('/')
-                if (seed.isNullOrBlank()) emptyList() else CatalogClient.sodaChart(seed).distinctBy { it.key }
+        discovered = loadSection { withContext(Dispatchers.IO) { SodaLists.charts(refresh = attempt > 0) } }
+    }
+    val charts = discovered.orEmpty()
+    val current = charts.getOrNull(chosen) ?: charts.firstOrNull()
+    var ranking by remember(attempt, current?.id) { mutableStateOf<SodaLists.Chart?>(null) }
+    LaunchedEffect(attempt, current?.id) {
+        if (current != null) ranking = try {
+            withContext(Dispatchers.IO) { SodaLists.full(current, refresh = attempt > 0) }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { current }
+    }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (charts.size > 1) AuraSegmentedControl(charts.map { it.title }, charts.indexOfFirst { it.id == current?.id }.coerceAtLeast(0),
+            Modifier.fillMaxWidth(), backdrop = null, scrollable = charts.size > 4) { chosen = it }
+        val chart = ranking
+        val rows = chart?.songs
+        if (chart != null && !rows.isNullOrEmpty()) {
+            if (chart.fromCache || !chart.complete) {
+                val status = when {
+                    chart.fromCache -> "刷新失败，正在显示上次的 ${rows.size} 首"
+                    chart.total == null -> "已加载 ${rows.size} 首，暂未确认总数"
+                    else -> "已加载 ${rows.size} / ${chart.total} 首"
+                }
+                Preference(status, "点按重新获取榜单") { attempt++ }
             }
-        }
-    }
-    val rows = ranking
-    if (!rows.isNullOrEmpty()) {
-        CollectionPage(model=model,padding=PaddingValues(0.dp),cloud=null,
-            collection=MusicCollection("soda:rank","汽水榜单","汽水音乐",rows,pickerCover("",rows)))
-        return
-    }
-    LazyColumn(pageContentModifier(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        when {
-            rows == null -> item { EmptyState("正在加载榜单…") }
-            rows.isEmpty() -> item { EmptyState("榜单暂不可用", "", "重试") { attempt++ } }
-            else -> Unit
+            key(chart.id) {
+                CollectionPage(model=model,padding=PaddingValues(0.dp),cloud=null,
+                    collection=MusicCollection("soda:rank:${chart.id}",chart.title,"汽水音乐",rows,pickerCover("",rows)))
+            }
+        } else {
+            LazyColumn(pageContentModifier(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when {
+                    discovered == null || current != null && ranking == null -> item { EmptyState("正在加载榜单…") }
+                    else -> item { EmptyState("榜单暂不可用", "", "重试") { attempt++ } }
+                }
+            }
         }
     }
 }
@@ -106,7 +124,7 @@ internal suspend fun <T> loadSection(block: suspend () -> List<T>): List<T> = tr
 internal fun conceptTabIndex(route: Int) = if (route == 2) 1 else 0
 
 @Composable
-private fun ConceptHome(model: AuraViewModel, tab: Int, open: (String) -> Unit) = key(tab) {
+private fun ConceptHome(model: AuraViewModel, tab: Int, open: (String) -> Unit, provider:String) = key(tab) {
     val service = model.app.concept
     val charts = tab == 1
     val section = if (charts) ConceptShelf.CHARTS else ConceptShelf.CHANNELS
@@ -119,10 +137,10 @@ private fun ConceptHome(model: AuraViewModel, tab: Int, open: (String) -> Unit) 
         loading = false
     }
     LazyColumn(pageContentModifier(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { Preference("搜索音乐", "歌曲、歌手") { open("catalog_search:$KG") } }
+        item { Preference("搜索音乐", "歌曲、歌手") { open("catalog_search:$provider") } }
         if (rows.isNotEmpty()) item { HomeSectionHeader(if (charts) "音乐榜单" else "歌单频道") }
         items(rows, key = { it.id }) { row ->
-            SeamlessCard(Modifier.fillMaxWidth(), cornerRadius = 20.dp, insideMargin = PaddingValues(12.dp), onClick = { model.openPlatformShelf(row) }) {
+            SeamlessCard(Modifier.fillMaxWidth(), cornerRadius = 20.dp, insideMargin = PaddingValues(12.dp), onClick = { model.openPlatformShelf(row,provider) }) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     Artwork(row.cover, Modifier.size(76.dp), cornerRadius = 12.dp)
                     Text(row.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -134,6 +152,6 @@ private fun ConceptHome(model: AuraViewModel, tab: Int, open: (String) -> Unit) 
             rows.isEmpty() -> Preference(if (charts) "重新加载榜单" else "重新加载频道", "部分内容暂不可用") { attempt++ }
             else -> Preference("刷新") { attempt++ }
         } }
-        if (!loading && rows.isEmpty()) item { Preference("浏览其他歌曲") { open("catalog:$KG") } }
+        if (!loading && rows.isEmpty()) item { Preference("浏览其他歌曲") { open("catalog:$provider") } }
     }
 }

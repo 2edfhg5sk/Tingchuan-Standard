@@ -21,14 +21,16 @@ class AuraAudioProcessor(
     private val trackGeneration: () -> Long = { 0L },
     private val onSmartConfig: (DspConfig) -> Unit = {},
     private val antiClipping: () -> Boolean = { false },
+    private val referenceKey: () -> String? = { null },
 ) : BaseAudioProcessor() {
     companion object {
         val encodings = setOf(C.ENCODING_PCM_8BIT, C.ENCODING_PCM_16BIT, C.ENCODING_PCM_24BIT, C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT,
             C.ENCODING_PCM_16BIT_BIG_ENDIAN, C.ENCODING_PCM_24BIT_BIG_ENDIAN, C.ENCODING_PCM_32BIT_BIG_ENDIAN)
     }
-    private var engine: DspEngine? = null
-    private var previous: DspEngine? = null
+    private var engine: AudioFrameProcessor? = null
+    private var previous: AudioFrameProcessor? = null
     private var applied: DspConfig? = null
+    private var appliedReference: String? = null
     private var analyzer: SmartTuningAnalyzer? = null
     private var lastTrackGen = -1L
     private var wasSmart = false
@@ -49,7 +51,7 @@ class AuraAudioProcessor(
         return inputAudioFormat
     }
     override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
-        applied = null; engine = null; previous = null; remaining = 0
+        applied = null; appliedReference = null; engine = null; previous = null; remaining = 0
         val chCount = inputAudioFormat.channelCount.coerceAtLeast(0)
         input = DoubleArray(chCount)
         output = DoubleArray(chCount); oldOutput = DoubleArray(chCount)
@@ -82,10 +84,20 @@ class AuraAudioProcessor(
         } else {
             config()
         }
-        if (desired != applied) {
-            previous = engine
+        val refKey = if (activeStyle == null) referenceKey()?.takeIf { ReferencePresets.tunedConfigJson(it) != null } else null
+        if (refKey != null) {
+            if (refKey != appliedReference) {
+                previous = engine
+                engine = ReferenceDspEngine(ReferencePresets.tunedConfigJson(refKey)!!, inputAudioFormat.sampleRate, input.size)
+                appliedReference = refKey
+                applied = desired
+                remaining = if (previous == null) 0 else transitionFrames
+            }
+        } else if (desired != applied || appliedReference != null) {
+            previous = if (appliedReference != null) engine else engine
             engine = DspEngine(desired, inputAudioFormat.sampleRate, input.size)
             applied = desired
+            appliedReference = null
             remaining = if (previous == null) 0 else transitionFrames
             if (activeStyle != null) onSmartConfig(desired)
         }
@@ -97,8 +109,8 @@ class AuraAudioProcessor(
         val sampleBytes = when (encoding) { C.ENCODING_PCM_8BIT -> 1; C.ENCODING_PCM_16BIT, C.ENCODING_PCM_16BIT_BIG_ENDIAN -> 2; C.ENCODING_PCM_24BIT, C.ENCODING_PCM_24BIT_BIG_ENDIAN -> 3; else -> 4 }
         require(bytes % (chCount * sampleBytes) == 0) { "PCM_FRAME_ALIGNMENT" }
         val buffer = replaceOutputBuffer(bytes).order(order)
-        val protectBypass = desired.bypass && remaining == 0 && activeStyle == null && antiClipping()
-        if (desired.bypass && remaining == 0 && activeStyle == null && !protectBypass) {
+        val protectBypass = desired.bypass && remaining == 0 && activeStyle == null && refKey == null && antiClipping()
+        if (desired.bypass && remaining == 0 && activeStyle == null && refKey == null && !protectBypass) {
             // Preserve every PCM byte, including -32768. No float conversion, gain or limiter.
             tpGain = 1.0
             tpPrev1.fill(0.0); tpPrev2.fill(0.0)
@@ -177,7 +189,7 @@ class AuraAudioProcessor(
     }
 
     override fun onReset() {
-        engine = null; previous = null; applied = null; analyzer = null; lastTrackGen = -1L; wasSmart = false
+        engine = null; previous = null; applied = null; appliedReference = null; analyzer = null; lastTrackGen = -1L; wasSmart = false
         tpGain = 1.0; input = DoubleArray(0); output = input; oldOutput = input; tpPrev1 = input; tpPrev2 = input
     }
 }

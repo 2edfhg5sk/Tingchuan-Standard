@@ -59,6 +59,19 @@ class TingUpdateTest {
         for(bad in listOf("standalone-wear","standard-standalone","../standalone","standalone/../file"))
             assertFalse(TingUpdate.matches("Tingchuan-1.4.42-$bad.apk","standalone","stable"))
     }
+    @Test fun parallelPackagesCannotCrossUpdate() {
+        val name = "Tingchuan-1.4.62-parallel.apk"
+        assertEquals(listOf("standalone"), TingUpdate.channels("parallel"))
+        assertTrue(TingUpdate.matches(name, "parallel", "standalone"))
+        for (source in listOf("wear", "stable", "standalone")) {
+            assertFalse(TingUpdate.matches(name, source, source))
+            assertFalse(TingUpdate.matches("Tingchuan-1.4.62-$source.apk", "parallel", "standalone"))
+        }
+        assertFalse(TingUpdate.matches("Tingchuan-1.4.62-standalone-parallel.apk", "parallel", "standalone"))
+        assertFalse(TingUpdate.matches("Tingchuan-1.4.62-standalone-parallel.apk", "standalone", "standalone"))
+        assertFalse(TingUpdate.matches(name, "parallel", "stable"))
+    }
+
     @Test fun edition() {
         for (watch in listOf(true,false)) {
             assertEquals(!watch,TingUpdate.accepts("Tingchuan-1.4.41-standard.apk",watch))

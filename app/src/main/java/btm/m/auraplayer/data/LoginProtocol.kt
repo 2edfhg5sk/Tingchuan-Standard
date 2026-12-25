@@ -17,7 +17,7 @@ internal fun loginPayload(body: String): JSONObject {
 internal fun loginError(stage: String, e: Exception): String = stage + "：" + when(e) {
     is LoginIssue -> e.reason
     is ProfileFailure -> when(e.stage) {
-        "verify_required" -> "酷狗要求安全验证，请打开酷狗概念版完成验证后重试"
+        "verify_required" -> "酷狗要求安全验证，请到扫码的酷狗客户端完成验证后重试"
         "provider_rejected" -> "账号服务暂时拒绝，请稍后重试"
         else -> "账号验证失败，请重试"
     }

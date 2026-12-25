@@ -1,3 +1,4 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package btm.m.auraplayer.data
 
 import androidx.media3.common.PlaybackException as E
@@ -19,6 +20,9 @@ internal fun Throwable.catalogFailure(): CatalogNoStream? =
 
 /** Only a rejected or unreadable stream can directly count against a source. */
 internal enum class PlaybackFault(val title: String, val advice: String, val canMatch: Boolean = false) {
+    SOURCE_ONLY("仅音源 · 暂无可播放音频", "当前只使用已启用的音源。请检查音源是否启用并支持这首歌，或更改调度策略后重试。"),
+    QUALITY("未找到符合要求的音质","当前来源低于目标档位或无法确认音质。可重试或调整音质偏好。",true),
+    LENGTH("音频时长与歌曲不符", "来源可能返回了试听片段或其他版本，请重试或更换音质。", true),
     OUTPUT("音频输出异常", "请检查耳机、蓝牙或系统音频输出后重试。"),
     STALLED("播放进度停滞", "播放器没有继续推进，请检查音频输出或重新连接设备。"),
     TIMEOUT("播放器响应超时", "当前播放已暂停，请稍后重试。"),
@@ -76,3 +80,23 @@ internal fun PlaybackFault.canChangeTransport(catalogMiss: Boolean) =
 internal fun shouldMatchPlayback(fault: PlaybackFault, catalogMiss: Boolean, cloud: Boolean,
     online: Boolean, requested: Boolean, enabled: Boolean, attempted: Int): Boolean =
     cloud && online && requested && enabled && attempted < 3 && fault.canChangeTransport(catalogMiss)
+
+internal fun terminalSourceError(text:String):Boolean =
+    listOf("HTTP 429","已限流","余额不足","接口维护中","授权校验失败","密钥无效","配额耗尽").any { it in text }
+
+internal fun explicitEmpty(text:String):Boolean =
+    text.trim().lowercase() in setOf("音源没有返回播放地址","无播放地址","暂无音源","没有音源","无可用音源","no url","no stream","no available source","未找到歌曲")
+
+/** A completed search (or even a returned address) is not proof of an openable candidate. */
+internal fun canCommitCandidate(opened:Boolean, current:Boolean, online:Boolean, localOnly:Boolean) =
+    opened && current && (online || localOnly)
+
+internal fun routeHealth(stamp:Long, now:Long):Int = when {
+    stamp<0 && now+stamp in 0L..90000L -> 1
+    stamp>0 && now-stamp in 0L..300000L -> -1
+    else -> 0
+}
+
+/** Ignore unknown lengths and small differences from encoder delay and alternate masters. */
+internal fun wrongRecordingLength(expected:Long, actual:Long):Boolean =
+    expected>=30000 && actual>0 && kotlin.math.abs(expected-actual)>maxOf(6000L,expected/20)
