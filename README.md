@@ -12,6 +12,8 @@
 | --- | --- | --- |
 | Android 13 及以上 · arm64-v8a | JDK 17+ · Gradle 9.6.1 · Android SDK 37.2 | [AGPL-3.0-or-later](LICENSE) |
 
+**听川 QQ 交流群**　1138571704
+
 [功能介绍](#可以从哪里开始) · [构建指南](BUILD-TINGCHUAN.md) · [验证记录](docs/verification.md) · [感谢支持](#感谢支持)
 
 ## 1.4.72 更新
