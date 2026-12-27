@@ -33,10 +33,10 @@ internal fun AuraViewModel.singlesSource(ids: List<String>, round: Int, mixed: B
             val kg = if (localEdition || ids.none { it == KG || it == KG_APP }) null
                 else async { withTimeoutOrNull(15_000L) { loadSection { app.concept.newSongs(next) } }.orEmpty() }
             ids.map { id -> async {
-                val spare = reserve.filter { MixRank.source(it) == id && it.key !in skip }
+                val spare = reserve.filter { MixRank.source(it) == id && it.key !in skip }.recommended(interests.marks)
                 val fresh = if (spare.size >= limit && !mixed) emptyList() else withTimeoutOrNull(15_000L) { loadSection {
                     when {
-                        localEdition -> candidatesFor(id, seeds.filter { MixRank.source(it) == id }, next)
+                        localEdition -> candidatesFor(id, seeds.filter { MixRank.source(it) == id }.recommended(interests.marks), next)
                         id == "local" -> songs
                         id == "netease" -> loadCloudRecommendedSingles(true, skip)
                         id == "qq" -> loadQqRecommendedSingles(next, skip) + qqDailySongs + qqNewSongs
@@ -50,15 +50,20 @@ internal fun AuraViewModel.singlesSource(ids: List<String>, round: Int, mixed: B
                     .distinctBy(Song::key).take(160).toList()
             } }.awaitAll()
         }
-        val taste = tasteForBatch(localEdition || (settings.value.localReorder && (mixed || ids.first() in listOf("qq", "netease"))))
+        val taste = tasteForBatch(localEdition || settings.value.localReorder)
         val marks = interests.marks
         withContext(Dispatchers.Default) {
+            val allowed = pools.map { it.recommended(marks) }
             when {
-                localEdition && taste != null -> orderEdition(HomeSingles.localEdition(pools, taste, next, excluded = seeds), marks, seeds)
+                localEdition && taste != null -> orderEdition(HomeSingles.localEdition(allowed, taste, next, excluded = seeds), marks, seeds.recommended(marks))
                 localEdition -> emptyList()
                 else -> {
-                    val rows = if (mixed) HomeSingles.mixed(pools, null, emptyList(), emptyList()) else pools.flatten()
-                    if (taste == null) rows else orderEdition(taste.rank(rows), marks)
+                    val rows = if (mixed) HomeSingles.mixed(allowed, taste, emptyList(), emptyList()) else allowed.flatten().distinctBy(HomeSingles::recording)
+                    when {
+                        taste == null -> rows
+                        mixed -> orderEdition(rows, marks)
+                        else -> orderEdition(taste.rank(rows), marks)
+                    }
                 }
             }
         }
@@ -79,9 +84,10 @@ internal fun AuraViewModel.poolSource(pool: List<Song>, count: Int, round: Int,
             val credentials = app.workshop.getSourceCredentials(plugin)
             WorkshopClient.fetchSourceHomeContent(payload, credentials).singleTracks.map { it.toSong(plugin) }
         } else emptyList()
+        val marks = interests.marks
         withContext(Dispatchers.Default) {
             val localKeys = library?.mapTo(hashSetOf(), Song::key)
-            val remaining = (pool + extra).filter { it.key !in skip && (localKeys == null || it.key in localKeys) }
+            val remaining = (pool + extra).recommended(marks).filter { it.key !in skip && (localKeys == null || it.key in localKeys) }
             if (plugin == null) remaining.take(count) else remaining.shuffled(kotlin.random.Random(next)).take(count)
         }
     }

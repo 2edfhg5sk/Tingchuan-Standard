@@ -737,7 +737,7 @@ internal fun PlayerHost(model: AuraViewModel, backdrop: Backdrop, miniVisible: B
                 Text("重试",Modifier.clip(RoundedCornerShape(14.dp)).clickable {
                     if(!model.retrySkipped(skipped)) {
                         model.dismissSkip(skipped)
-                        Toast.makeText(context,"队列已变化，请重新选择歌曲",Toast.LENGTH_SHORT).show()
+                        model.playbackHint("队列已变化，请重新选择歌曲")
                     }
                 }.padding(horizontal=14.dp,vertical=14.dp),
                     color=ink,fontSize=14.sp,fontWeight=FontWeight.Bold)
@@ -2270,7 +2270,23 @@ private fun FullPlayerChromeAndLyricsLayer(
                     translationY = ty
                 },
         ) {
-            if (locked!=null && (!locked.config.sweep || locked.config.textSize>0 || model.lyrics.isEmpty() && locked.frame.lines.isNotEmpty())) {
+            val plain = model.plainLyrics
+            if (plain.isNotEmpty() && (locked == null || locked.frame.lines.isEmpty())) {
+                key(model.current?.key, plain) {
+                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(lyricHorizontalPadDp.dp, 14.dp)) {
+                        item {
+                            Text("纯文本 · 上下滑动阅读", color = lyricInk.copy(alpha = .65f), fontSize = 13.sp,
+                                modifier = Modifier.padding(bottom = 12.dp))
+                        }
+                        items(plain) { line ->
+                            Text(line, color = lyricInk, fontWeight = FontWeight.SemiBold,
+                                fontSize = (23f * mainLyricScale).sp, lineHeight = (32f * mainLyricScale).sp,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                style = androidx.compose.ui.text.TextStyle(fontFamily = btm.m.auraplayer.ui.LocalInterfaceFace.current))
+                        }
+                    }
+                }
+            } else if (locked!=null && (!locked.config.sweep || locked.config.textSize>0 || model.lyrics.isEmpty() && locked.frame.lines.isNotEmpty())) {
                 LockLyricsBlock(locked.frame,locked.config,lyricInk.copy(.86f),lyricInk,true,appearance,Modifier.fillMaxSize().padding(horizontal=lyricHorizontalPadDp.dp))
             } else if (model.lyrics.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2952,7 +2968,7 @@ internal fun PlayerProgressSection(
                     header = { PlayingQualityHeader(model, song.isQq) },
                     backdrop = backdrop,
                     modifier = Modifier.align(Alignment.Center).padding(horizontal = 46.dp),
-                    enabled = !queueOpen && model.playbackIssue == null && model.qualityPrompt == null,
+                    enabled = !queueOpen && model.playbackPrompt == null && model.qualityPrompt == null,
                     onExpandedChange = onQualityMenuExpanded,
                     trigger = { toggle, enabled ->
                         val badgeShape = RoundedCornerShape(if (expressive != null || oneUi != null) 50.dp else 8.dp)
@@ -4031,7 +4047,7 @@ private fun PlayerQueue(
                         else {
                             val result = model.editQueue(model.queue, model.queueIndex, index)
                             if (result != null) undo = result
-                            else Toast.makeText(context, tr("queue_changed", "队列已变化，请重新操作"), Toast.LENGTH_SHORT).show()
+                            else model.playbackHint(tr("queue_changed", "队列已变化，请重新操作"))
                         }
                     },
                     model = model,

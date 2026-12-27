@@ -323,7 +323,7 @@ internal fun demoSurfaceFrame(long:Boolean=false):SurfaceFrame {
                         if(options.enabled && options.allowQuality && !options.privateMode && model!=null && model.current?.key==key &&
                             service?.currentFloatingLyricsPlayback()?.song?.key==key && choice in model.playbackLevels) {
                             model.selectQuality(choice.quality,choice.require24Bit,choice.sourceOption)
-                            if(model.qualityPrompt!=null) android.widget.Toast.makeText(context,"请解锁后在播放器确认音源",android.widget.Toast.LENGTH_SHORT).show()
+                            if(model.qualityPrompt!=null) model.playbackHint("请解锁后在播放器确认音源")
                         }
                         close()
                     }.padding(vertical=14.dp))

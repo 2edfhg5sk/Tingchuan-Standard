@@ -31,25 +31,53 @@ internal object RecordingLyrics {
             .sortedWith(compareByDescending<Pair<Song,Int>> { MixRank.source(it.first) == MixRank.source(original) }
                 .thenByDescending { it.second }).map { it.first }.distinctBy { it.key }.toList()
 
-    internal fun exact(c: Context, song: Song): List<LyricLine> {
+    private val meta = Regex("""(?i)^\[(?:ti|ar|al|by|offset|re|ve|length|au|la):.*]$""")
+    private val structured = Regex("""(?i)^(?:[<{]|https?://|\[\s*\d|\[\s*["{]|(?:error|forbidden|access denied)\b|请求失败|系统错误|暂无版权|应版权方要求)""")
+
+    internal fun plainText(body: String): List<String> {
+        if (body.length > 120_000) return emptyList()
+        val lines = body.lineSequence().map { it.trim().trim(0xFEFF.toChar(), 0x200B.toChar()).trim() }
+            .filterNot { it.isBlank() || meta.matches(it) }.take(2001).toList()
+        if (lines.size !in 2..2000 || lines.any { it.length > 1000 || structured.containsMatchIn(it) }) return emptyList()
+        return lines.takeIf { rows -> rows.count { !missing.matches(it) && it.any(Char::isLetterOrDigit) } >= 2 }.orEmpty()
+    }
+
+    internal fun parseVersion(duration: Long, body: String, translation: String? = null,
+                              roma: String? = null, fallback: String? = null): ResolvedLyrics {
+        var plain = emptyList<String>()
+        for (text in listOfNotNull(body, fallback).distinct()) {
+            val lines = LyricParse.splitInlineTranslations(LyricParse.parse(text, translation, roma))
+            if (usable(lines, duration)) return ResolvedLyrics(lines)
+            if (lines.isEmpty() && plain.isEmpty()) plain = plainText(text)
+        }
+        return ResolvedLyrics(emptyList(), plainLines = plain)
+    }
+
+    internal fun exact(c: Context, song: Song): List<LyricLine> = version(c, song, preview = false).primaryLines
+
+    internal fun version(c: Context, song: Song, preview: Boolean = true): ResolvedLyrics {
+        fun read(body: String, translation: String? = null, roma: String? = null, fallback: String? = null) =
+            if (preview) parseVersion(song.duration, body, translation, roma, fallback)
+            else ResolvedLyrics(LyricParse.withLineFallback(body, translation, roma, fallback))
         val id = song.uri.substringBefore('?').substringBefore('#').substringAfterLast('/')
         return when {
             song.netease && song.id > 0 -> NcmLyrics.lyricsOf(song.id.toString(), android.os.SystemClock.uptimeMillis())
-                ?.let { LyricParse.withLineFallback(it.body,it.translation,it.roma,it.lineFallback) }
+                ?.let { read(it.body,it.translation,it.roma,it.lineFallback) }
             song.isQq -> qqLyricId(song)?.let {
                 QqLyrics.lyrics(LyricMatch.Candidate(it,song.title,song.artist,song.album,song.duration,null))
-            }?.let { LyricParse.parse(it.body,it.translation,it.roma) }
+            }?.let { read(it.body,it.translation,it.roma) }
             song.provider == KW && song.uri.startsWith("aura://catalog/kuwo/") ->
                 id.toLongOrNull()?.takeIf { it>0 }?.let { KuwoLyrics.parse(id,KuwoLyrics.lyrics(it)) }
-                    ?.let { LyricParse.parse(it.body,it.translation,it.roma) }
+                    ?.let { read(it.body,it.translation,it.roma) }
             song.provider == KG || song.provider == KG_APP ->
                 kugouLyricHash(song)?.let {
                     WebLyrics.byRecordingHash(it,NcmLyrics.Query(song.title,song.artist,song.album,song.duration))
-                }?.let { LyricParse.parse(it.body) }
-            song.provider == BD -> bodianLyricId(song)?.let { BodianClient.lyrics(c,it) }?.let(LyricParse::parse)
-            song.provider == QS -> CatalogClient.publicSodaLines(song)
+                }?.let { read(it.body) }
+            song.provider == BD -> bodianLyricId(song)?.let { BodianClient.lyrics(c,it) }?.let { read(it) }
+            song.provider == QS -> CatalogClient.publicSodaLines(song).takeIf { !preview || usable(it,song.duration) }
+                ?.let { ResolvedLyrics(if (preview) LyricParse.splitInlineTranslations(it) else it) }
             else -> null
-        }.orEmpty()
+        } ?: ResolvedLyrics(emptyList())
     }
 
     suspend fun recover(m:AuraViewModel, song:Song, alternate:Song?, preferred:String?):ResolvedLyrics? = supervisorScope {

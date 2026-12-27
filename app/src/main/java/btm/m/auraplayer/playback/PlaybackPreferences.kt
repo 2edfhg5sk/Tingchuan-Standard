@@ -99,6 +99,14 @@ class PlaybackPreferences(context: Context) {
     internal var bluetoothLyricsEnabled: Boolean
         get() = prefs.getBoolean("bluetooth_lyrics_enabled", false)
         set(value) { prefs.edit().putBoolean("bluetooth_lyrics_enabled", value).apply() }
+
+    internal fun stableBluetoothTitle(config: btm.m.auraplayer.data.HyperIslandLyricsConfig): Boolean =
+        prefs.getBoolean("bluetooth_stable_title", defaultStableBluetoothTitle(
+            btm.m.auraplayer.data.DeviceProfile.isHyperOs, config.enabled, config.lyricon.enabled))
+
+    internal fun setStableBluetoothTitle(value: Boolean) {
+        prefs.edit().putBoolean("bluetooth_stable_title", value).apply()
+    }
     val speed: Float
         get() = prefs.getFloat("speed", DEFAULT_PLAYBACK_SPEED)
             .takeIf { it in PLAYBACK_SPEED_RANGE } ?: DEFAULT_PLAYBACK_SPEED

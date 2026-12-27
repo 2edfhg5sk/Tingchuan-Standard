@@ -15,6 +15,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.ceil
 
+// AVRCP and the phone's media controls read the same session title. External
+// lyric displays can treat each new title as a track transition.
+internal fun defaultStableBluetoothTitle(hyperOs: Boolean, island: Boolean, lyricon: Boolean) =
+    hyperOs || island || lyricon
+
 internal fun bluetoothTitle(text:String?):String? =
     text?.replace(Regex("[\\p{Cntrl}\\s]+")," ")?.trim()?.take(240)?.trimEnd()
         ?.dropLastWhile { it.isHighSurrogate() }?.takeIf(String::isNotBlank)
@@ -49,9 +54,10 @@ internal fun bluetoothMediaRoute(audio: AudioManager): Boolean? = runCatching {
 internal class BluetoothLyrics(
     private val player: Player,
     private val sessionPlayer: SessionLyricsPlayer,
-    private val audioManager: AudioManager,
+    private val mediaRoute: () -> Boolean?,
     private val scope: CoroutineScope,
     private val isEnabled: () -> Boolean,
+    private val isTitleStable: () -> Boolean,
     private val isUsbExclusiveActive: () -> Boolean,
 ) {
     private var lines: List<LyricLine> = emptyList()
@@ -93,8 +99,15 @@ internal class BluetoothLyrics(
         job?.cancel()
         job = null
         val mediaId = player.currentMediaItem?.mediaId
-        if (!isEnabled() || !player.isPlaying || lines.isEmpty() || mediaId == null || lineOwner!=mediaId) {
-            state(when { !isEnabled()->AppEvent.BT_DISABLED; !player.isPlaying->AppEvent.BT_PAUSED;else->AppEvent.BT_WAITING })
+        val enabled = isEnabled()
+        val stable = enabled && isTitleStable()
+        if (!enabled || stable || !player.isPlaying || lines.isEmpty() || mediaId == null || lineOwner!=mediaId) {
+            state(when {
+                !enabled -> AppEvent.BT_DISABLED
+                stable -> AppEvent.BT_STABLE_TITLE
+                !player.isPlaying -> AppEvent.BT_PAUSED
+                else -> AppEvent.BT_WAITING
+            })
             if(lastLine>=0)AppJournal.record(AppEvent.BT_RESET)
             lastLine=-2
             lastRoute=null
@@ -110,7 +123,7 @@ internal class BluetoothLyrics(
                     sessionPlayer.publishBluetoothLyric(null, null)
                     break
                 }
-                val route=if(isUsbExclusiveActive())-2 else when(bluetoothMediaRoute(audioManager)) {
+                val route=if(isUsbExclusiveActive())-2 else when(mediaRoute()) {
                     true->1;false->0;null->-1
                 }
                 if(route!=lastRoute) { AppJournal.record(AppEvent.BT_ROUTE,number=route);lastRoute=route }

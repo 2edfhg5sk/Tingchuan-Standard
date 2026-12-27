@@ -257,7 +257,7 @@ internal class ServiceInputs(
                 player.prepare()
                 transport.play()
                 AppJournal.activity("SKIP_SERVICE","from=${slot.index} to=${candidate.slot.index} skipped=${rows.size}")
-                if(options.notify)android.widget.Toast.makeText(app,"已跳过 ${rows.size} 首暂时无法播放的歌曲",
+                if(app.settings.value.showPlaybackHints && options.notify)android.widget.Toast.makeText(app,"已跳过 ${rows.size} 首暂时无法播放的歌曲",
                     android.widget.Toast.LENGTH_SHORT).show()
             }
             if(!advanced)finish()

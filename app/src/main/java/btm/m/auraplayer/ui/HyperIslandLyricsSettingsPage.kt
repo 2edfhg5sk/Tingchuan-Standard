@@ -159,8 +159,9 @@ fun HyperIslandLyricsSettingsPage(padding: PaddingValues) {
     )
     val expandedStyleLabels = listOf(
         tr("island_lyrics_expanded_progress", "封面歌词与进度条"),
-        tr("island_lyrics_expanded_actions", "图文与快捷播放按钮"),
+        "下一首与歌词换源",
         tr("island_lyrics_expanded_compact", "简洁图文卡片"),
+        "播放 / 暂停与下一首",
     )
     val colorModeLabels = listOf(
         tr("cutout_ring_color_follow_cover", "跟随封面取色"),

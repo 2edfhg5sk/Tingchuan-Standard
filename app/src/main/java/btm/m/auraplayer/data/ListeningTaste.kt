@@ -7,7 +7,8 @@ import kotlinx.coroutines.withContext
 import kotlin.math.sqrt
 
 /** Ephemeral local profile. Build once per log revision, score only new recommendation batches. */
-internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, favorites: List<Song> = emptyList()) {
+internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, favorites: List<Song> = emptyList(),
+                              marks: Map<String, Int> = emptyMap()) {
     private val saved = hashSetOf<String>()
     private val artists = hashMapOf<String, Double>()
     private val albums = hashMapOf<String, Double>()
@@ -15,7 +16,7 @@ internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, 
     private val tracks = hashMapOf<String, Double>()
     private val days = hashMapOf<String, MutableSet<Long>>()
     private val partial = hashMapOf<String, Int>()
-    private val separator = Regex("""\s*(?:[、,，;；]|\s[/&×]\s|\bfeat\.?\s+)\s*""", RegexOption.IGNORE_CASE)
+    private val separator = Regex("""\s*(?:[、,，;；/&×]|\bfeat\.?\s+)\s*""", RegexOption.IGNORE_CASE)
     private fun norm(text: String) = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC).trim().lowercase()
     private fun credits(name: String) = name.split(separator).map(::norm).filterNot { it in unknown }.distinct().take(6)
     private fun key(artist: String, title: String) = "$artist\u0000${norm(title)}"
@@ -23,7 +24,7 @@ internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, 
     init {
         // A saved recording is one positive signal even when mirrored in several libraries.
         // Do not turn it into a simulated listen: recency, skips and day counts stay independent.
-        for (song in favorites) {
+        for (song in favorites.recommended(marks)) {
             val artist = norm(song.artist)
             if (artist in unknown || song.title.isBlank() || !saved.add(HomeSingles.recording(song))) continue
             for (credit in (credits(artist) + artist).distinct()) {
@@ -34,17 +35,28 @@ internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, 
                 albums[album] = (albums[album] ?: 0.0) + .5
             }
         }
-        for (r in records.takeLast(4000)) {
+        val dailyWeight = hashMapOf<Pair<String,Long>,Double>()
+        val exclusions = marks.containsValue(-1)
+        for (r in records.takeLast(4000).asReversed()) {
             val age = (now - r.timestampMs) / 86400000.0
             if (age !in 0.0..120.0 || r.playedSec < 5) continue
+            if (exclusions && marks.voteFor(r.toSong()) < 0) continue
             val artist = norm(r.artist)
             if (artist in unknown) continue
-            val fraction = (r.playedSec.toDouble() / r.durationSec.coerceAtLeast(30)).coerceAtMost(1.0)
+            val fraction = (r.playedSec.toDouble() / (if (r.durationSec <= 0) 210 else r.durationSec.coerceAtLeast(30))).coerceAtMost(1.0)
             val weight = (0.65 * fraction + 0.35 * r.playedSec.coerceAtMost(150) / 150.0) / (1.0 + age / 14.0)
             val song = key(artist, r.title)
-            // A short partial listen is a weak signal. Only penalize the same recording after repeats.
-            if (fraction < .3 && age < 14) partial[song] = (partial[song] ?: 0) + 1
-            val interest = weight * when { fraction >= .9 -> 1.4; fraction < .3 -> .25; else -> 1.0 }
+            // A brief preview never trains artist or album affinity. Repeated short plays
+            // are weak negative evidence for this recording only, not the entire artist.
+            if (fraction < .3 && r.playedSec < 45) {
+                if (age < 14) partial[song] = (partial[song] ?: 0) + 1
+                continue
+            }
+            val bucket = song to (r.timestampMs / 86400000L)
+            val used = dailyWeight[bucket] ?: 0.0
+            val interest = (weight * if (fraction >= .9) 1.4 else 1.0).coerceAtMost(2.2 - used)
+            if (interest <= 0.0) continue
+            dailyWeight[bucket] = used + interest
             tracks[song] = (tracks[song] ?: 0.0) + interest
             for (credit in (credits(artist) + artist).distinct()) {
                 val value = if (credit == artist) interest else interest * .55
@@ -62,7 +74,7 @@ internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, 
     private data class Pick(val song: Song, val artist: String, val score: Double, val explore: Boolean)
 
     fun rank(input: List<Song>): List<Song> {
-        if (artists.isEmpty() || input.size < 2) return input
+        if ((artists.isEmpty() && partial.isEmpty()) || input.size < 2) return input
         // Bound displacement and CPU even for large libraries. Preserve provider order on ties.
         val result = ArrayList<Song>(input.size)
         var last = ""
@@ -77,12 +89,12 @@ internal class ListeningTaste(records: List<ListeningProfileRecord>, now: Long, 
                 val familiarity = (days[artist]?.size ?: 0).coerceAtMost(6)
                 val id = key(artist, song.title)
                 val replay = sqrt(tracks[id] ?: 0.0).coerceAtMost(2.0)
-                val shortPenalty = if ((partial[id] ?: 0) >= 2 && replay < 1) 9 else 0
+                val shortPenalty = if (replay < 1) ((partial[id] ?: 0) - 1).coerceIn(0, 3) * 9 else 0
                 val album = sqrt(albums[key(artist, song.album)] ?: 0.0).coerceAtMost(2.0)
                 val repeat = id in recent
                 val favorite = saved.isNotEmpty() && HomeSingles.recording(song) in saved
                 val score = (if (favorite) 4.0 else 0.0) + affinity * 8 + album * 3 + familiarity + replay * 3 - index * .65 - shortPenalty
-                Pick(song, artist, score - (if (repeat) 44 else 0), affinity == 0.0 && !repeat)
+                Pick(song, artist, score - (if (repeat) 44 else 0), affinity == 0.0 && !repeat && shortPenalty == 0)
             }.sortedByDescending { it.score }.toMutableList()
             while (choices.isNotEmpty()) {
                 val explore = result.size % 5 == 4
@@ -164,11 +176,13 @@ internal class TasteCache {
     private var revision = -1
     private var hour = -1L
     private var favorites = emptyList<Song>()
-    @Synchronized fun get(store: ListeningProfileStore, likes: List<Song> = emptyList()): ListeningTaste {
+    private var votes = emptyMap<String, Int>()
+    @Synchronized fun get(store: ListeningProfileStore, likes: List<Song> = emptyList(), marks: Map<String, Int> = emptyMap()): ListeningTaste {
         val now = System.currentTimeMillis()
         val current = store.revision
-        if (revision != current || hour != now / 3600000 || snapshot == null || favorites != likes) {
-            snapshot = ListeningTaste(store.allRecords(), now, likes)
+        if (revision != current || hour != now / 3600000 || snapshot == null || favorites != likes || votes != marks) {
+            snapshot = ListeningTaste(store.allRecords(), now, likes, marks)
+            votes = marks
             favorites = likes
             revision = current
             hour = now / 3600000
@@ -180,11 +194,12 @@ internal class TasteCache {
 internal suspend fun AuraViewModel.tasteForBatch(enabled: Boolean): ListeningTaste? {
     if (!enabled || !settings.value.localTaste) return null
     val input = withContext(Dispatchers.Main.immediate) { favoriteTasteInput() }
+    val marks = interests.marks
     val result = withContext(Dispatchers.IO) {
         val local = input.library.filter { it.key in input.savedKeys }
         val restored = savedWorkshopSongs(input.savedKeys.filterNot { it.startsWith("local:") })
             .filter { !it.cloud || it.provider.ifBlank { "netease" } in input.enabled }
-        tasteCache.get(app.listeningProfileStore, local + restored + input.cloud)
+        tasteCache.get(app.listeningProfileStore, local + restored + input.cloud, marks)
     }
-    return result.takeIf { settings.value.localTaste && input.owners == tasteOwners() }
+    return result.takeIf { settings.value.localTaste && input.owners == tasteOwners() && marks == interests.marks }
 }

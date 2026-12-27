@@ -350,12 +350,13 @@ internal fun CastPanel(model:btm.m.auraplayer.AuraViewModel,colors:PlayerExpress
                     SheetActionRow(MiuixIcons.Symbol.SearchDevice.toImageVector(), "打开蓝牙设置",
                         "未看到选择器？在这里连接设备", true, colors) { settings() }
                 }
+                val islandConfig by model.app.hyperIslandLyrics.state.collectAsState()
                 val lyricHint = when {
-                    !lyrics -> "在车机或音响的标题栏显示歌词"
+                    !lyrics -> "使用蓝牙歌词网页或车机标题栏同步歌词"
                     routed == false -> "等待蓝牙音频连接"
                     !model.playing -> "播放有歌词的歌曲时生效"
                     model.lyrics.isEmpty() -> "等待当前歌曲的定时歌词"
-                    else -> "随标题逐行更新，需车机或音响支持动态标题"
+                    else -> "可打开歌词网页，车机标题显示方式见下方设置"
                 }
                 SwitchPreference("蓝牙歌词",lyricHint,lyrics,true) {
                     lyrics=it
@@ -363,6 +364,7 @@ internal fun CastPanel(model:btm.m.auraplayer.AuraViewModel,colors:PlayerExpress
                     service?.refreshBluetoothLyrics()
                     if (it) model.current?.let { song -> service?.supplyBluetoothLyrics(song.key, model.lyrics) }
                 }
+                if (lyrics) btm.m.auraplayer.ui.BluetoothTitlePreference(model.playbackPreferences, islandConfig)
                 if (service!=null && (lyrics || service.lyricAddress.value.isNotEmpty())) {
                     val address=service.lyricAddress.value
                     SheetActionRow(MiuixIcons.Symbol.SearchDevice.toImageVector(),

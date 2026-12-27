@@ -59,7 +59,7 @@ internal fun LyricOptionsMenu(
     val expandDown = expandDownTo != null
     val availableWidth = if (expandDown) anchorX + buttonSize - expandLeftTo else screenWidth - anchorX - 16.dp
     val menuWidth = (minOf(260.dp, availableWidth) * .9f).coerceAtLeast(buttonSize)
-    val baseMenuHeight = (if (showLyricSize) 348.dp else 92.dp) +
+    val baseMenuHeight = (if (showLyricSize) 392.dp else 136.dp) +
         (if (model.hasDualTranslationSources) 120.dp else 0.dp)
     val availableHeight = if (expandDownTo != null) expandDownTo - anchorY else anchorY + buttonSize - topInset
     val menuHeight = minOf(baseMenuHeight, availableHeight.coerceAtLeast(buttonSize))
@@ -69,6 +69,14 @@ internal fun LyricOptionsMenu(
     val menuY = if (expandDown) anchorY else anchorY + buttonSize - height
     val shape = RoundedCornerShape(22.dp + 4.dp * p)
     Box(Modifier.fillMaxSize().then(modifier)) {
+        if (!expandDown && p < .01f && anchorX + buttonSize + 130.dp <= screenWidth) {
+            Box(Modifier.offset(anchorX + buttonSize + 8.dp, anchorY).size(64.dp, buttonSize)
+                .playerMenuMaterial(backdrop, tint, 22.dp).clip(RoundedCornerShape(22.dp))
+                .clickable { model.openLyricVersions() }.semantics { contentDescription = "搜索与切换歌词" },
+                contentAlignment = Alignment.Center) {
+                Text("搜词", color = menuInk, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            }
+        }
         if (expanded || p > 0f) Box(Modifier.fillMaxSize()
             .clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                 indication = null) { expanded = false })
@@ -86,6 +94,10 @@ internal fun LyricOptionsMenu(
                     .graphicsLayer { alpha = ((p - .2f) / .8f).coerceIn(0f, 1f) }
                     .blur(((1f - p) * 12).dp)
                     .verticalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 0.dp)) {
+                    OptionRow("搜索与切换歌词", false, enabled = expanded, inkColor = menuInk) {
+                        expanded = false
+                        model.openLyricVersions()
+                    }
                     OptionRow(
                         if (model.showPronunciation) tr("hide_pronunciation", "隐藏发音") else tr("show_pronunciation", "显示发音"),
                         model.showPronunciation, enabled = expanded, inkColor = menuInk,

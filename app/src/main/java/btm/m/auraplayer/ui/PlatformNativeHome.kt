@@ -198,7 +198,8 @@ internal fun PlatformHome(model: AuraViewModel, id: String, padding: PaddingValu
                     Column(Modifier.padding(horizontal = inset), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val usedCovers=mutableSetOf<String>()
                         val cards = buildList<CloudSpotlightCard> {
-                            fun tracksCard(key: String, title: String, batch: List<Song>, random: Boolean = false, feedOverride: CloudPlaylistContent? = null) {
+                            fun tracksCard(key: String, title: String, input: List<Song>, random: Boolean = false, feedOverride: CloudPlaylistContent? = null) {
+                                val batch = if (key == "recent" || key == "charts") input else input.recommended(model.interests.marks)
                                 if(batch.isEmpty()) return
                                 val cover = batch.firstOrNull { it.artwork.isNotBlank() && usedCovers.add(it.artwork.substringBefore('?')) }?.artwork
                                     ?: batch.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty()

@@ -20,6 +20,7 @@ internal data class LyriconFrame(
     val speed: Float,
     val at: Long,
     val options: LyriconOptions,
+    val hyperLyrics: Boolean = false,
 ) {
     val duration get() = durationMs.takeIf { it > 0L } ?: song?.duration?.coerceAtLeast(0L) ?: 0L
     fun position(now: Long): Long {
@@ -47,6 +48,7 @@ internal data class LyriconFrame(
 /** Only one IO coroutine owns this cursor. A fresh connection starts with a fresh cursor. */
 internal class LyriconPublisher(private val player: RemotePlayer) {
     private var last: LyriconFrame? = null
+    private var legacySong: LyriconSong? = null
     private var sentAt = 0L
     var lineCount = 0
         private set
@@ -58,7 +60,26 @@ internal class LyriconPublisher(private val player: RemotePlayer) {
             last = frame
             return
         }
-        val changed = previous == null || !frame.samePayload(previous)
+        // The pre-1.4.69 HyperLyrics provider receives an already interpolated position.
+        // Compare actual content before resetting the song, even when the list was rebuilt.
+        if (frame.hyperLyrics) {
+            if (previous == null || !previous.hyperLyrics || !frame.samePayload(previous)) {
+                val payload = frame.payload()
+                if (previous?.hyperLyrics != true || payload != legacySong) {
+                    check(player.setSong(payload))
+                    legacySong = payload
+                    lineCount = payload?.lyrics?.size ?: 0
+                }
+                player.setDisplayTranslation(frame.options.translation)
+                player.setDisplayRoma(frame.options.roma)
+            }
+            check(player.setPlaybackState(frame.playing))
+            check(player.setPosition(frame.options.position(frame.positionMs, frame.duration)))
+            last = frame
+            return
+        }
+        legacySong = null
+        val changed = previous == null || previous.hyperLyrics || !frame.samePayload(previous)
         val position = frame.position(now)
         val jump = !changed && (frame.options.offsetMs != previous.options.offsetMs ||
             abs(position - previous.position(now)) > if (previous.playing) 450L else 0L)
@@ -82,6 +103,7 @@ internal class LyriconPublisher(private val player: RemotePlayer) {
     }
 
     fun clear() {
+        legacySong = null
         player.setPlaybackState(false)
         player.setSong(null)
         lineCount = 0

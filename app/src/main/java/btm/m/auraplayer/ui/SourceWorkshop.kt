@@ -190,7 +190,9 @@ internal fun SourcePlaybackOptions(model:AuraViewModel, busy:Boolean) {
             WorkshopChoice("连续跳过上限",listOf("1 首","2 首","3 首"),options.limit-1){ save(options.copy(limit=it+1)) }
             SwitchPreference("手动点歌也允许跳过","主动重试、手动切音质和单曲循环始终保留当前歌曲。",options.allowPick){save(options.copy(allowPick=it))}
             SwitchPreference("投放时同步跳过","投放设备失联时保留歌曲",options.onCast){save(options.copy(onCast=it))}
-            SwitchPreference("跳过时显示提示",checked=options.notify){save(options.copy(notify=it))}
+            val hints = model.settings.value.showPlaybackHints
+            SwitchPreference("跳过时显示提示", if (hints) null else "已关闭播放提示，原有选择会保留。",
+                checked=hints && options.notify, enabled=hints){save(options.copy(notify=it))}
             SwitchPreference("暂时避开失败曲目","网络异常暂避 30 秒，音频异常 2 分钟，其余最长 30 分钟。手动点歌仍可重试。关闭后清除记录。",options.remember){save(options.copy(remember=it))}
         }
         Preference("最近跳过的歌曲","${model.skippedSongs.size} 首 · 点击可重试",model.skippedSongs.isNotEmpty()){limits=false;records=true}

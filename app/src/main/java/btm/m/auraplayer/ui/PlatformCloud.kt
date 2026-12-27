@@ -196,10 +196,11 @@ internal fun PlatformCloud(model: AuraViewModel, id: String, padding: PaddingVal
                             { model.playFeed(todayFeed) }))
                     }
                     val dailyTitle = if (id == BD) "潮趣日推" else "每日推荐"
-                    if (dailySongs.isNotEmpty()) add(CloudQuickCardData("daily:$id", dailyTitle, dailySongs.size,
-                        dailySongs.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
-                        MiuixIcons.Symbol.Music1.toImageVector(), true, { model.openPlatformSongs(id, dailyTitle, dailySongs) },
-                        { model.playInOrder(dailySongs) }))
+                    val daily = dailySongs.recommended(model.interests.marks)
+                    if (daily.isNotEmpty()) add(CloudQuickCardData("daily:$id", dailyTitle, daily.size,
+                        daily.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
+                        MiuixIcons.Symbol.Music1.toImageVector(), true, { model.openPlatformSongs(id, dailyTitle, daily) },
+                        { model.playInOrder(daily) }))
                     if (station != null && station.songs.isNotEmpty()) add(CloudQuickCardData(
                         "radio:$id", station.playlist.name, null, station.songs.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
                         MiuixIcons.Symbol.Music1.toImageVector(), true, { model.openFeed(station) }, { model.playFeed(station) }))

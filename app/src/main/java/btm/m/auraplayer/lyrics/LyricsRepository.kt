@@ -95,11 +95,16 @@ internal fun lyricProviderPackage(song: Song): String = when {
     else -> "btm.m.auraplayer"
 }
 
+internal data class LyricChoice(val label: String, val lyrics: ResolvedLyrics)
+
 data class ResolvedLyrics(
     val primaryLines: List<LyricLine>,
     val llmLines: List<LyricLine>? = null,
     val networkLines: List<LyricLine>? = null,
+    // Untimed text is for reading only. Never expose it as a timeline to playback sinks.
+    val plainLines: List<String> = emptyList(),
 ) {
+    internal val readable get() = primaryLines.isNotEmpty() || plainLines.isNotEmpty()
     val hasDualTranslationSources: Boolean
         get() = llmLines != null &&
             networkLines != null &&
@@ -129,6 +134,55 @@ class LyricsRepository(
     }
     private val diskCacheDir by lazy { context.cacheDir.resolve("cloud-lyrics") }
     private val pendingLyrics = LyricFlights()
+    private val choices = object : LinkedHashMap<String, LyricChoice>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LyricChoice>) = size > 16
+    }
+    private fun selected(key: String) = synchronized(cache) { choices[key] }
+    private val choiceRevision = java.util.concurrent.atomic.AtomicLong()
+    private fun choiceFile(key: String) = context.getSharedPreferences(
+        "lyric-version-" + diskCacheFile(key).nameWithoutExtension, Context.MODE_PRIVATE)
+
+    internal suspend fun choice(key: String): LyricChoice? = withContext(Dispatchers.IO) {
+        selected(key)?.let { return@withContext it }
+        val epoch = choiceRevision.get()
+        if (!context.getSharedPreferences("lyric-choice-index", Context.MODE_PRIVATE).contains(key)) return@withContext null
+        val json = choiceFile(key).getString("choice", null) ?: return@withContext null
+        val saved = runCatching {
+            val o = org.json.JSONObject(json)
+            val lines = o.getJSONArray("lines")
+            val plain = o.optJSONArray("plain")
+            LyricChoice(o.getString("label"), ResolvedLyrics(
+                List(lines.length()) { decodeLine(lines.getJSONObject(it)) },
+                plainLines = if (plain != null && lines.length() == 0) List(plain.length()) { plain.getString(it) } else emptyList(),
+            ))
+        }.getOrNull()?.takeIf { it.lyrics.readable } ?: return@withContext null
+        synchronized(cache) {
+            if (epoch == choiceRevision.get()) choices.putIfAbsent(key, saved)
+            choices[key]
+        }
+    }
+
+    internal suspend fun prepareChoice(key: String, choice: LyricChoice?): () -> Unit = withContext(Dispatchers.IO) {
+        val prefs = choiceFile(key)
+        val text = choice?.let {
+            require(it.lyrics.readable)
+            org.json.JSONObject().put("label", it.label).put("plain", org.json.JSONArray(it.lyrics.plainLines)).put("lines", org.json.JSONArray().apply {
+                it.lyrics.primaryLines.forEach { line -> put(encodeLine(line)) }
+            }).toString().also { value -> require(value.length <= 2_000_000) }
+        }
+        val commit: () -> Unit = {
+            synchronized(cache) {
+                prefs.edit().putString("choice", text).apply()
+                val index = context.getSharedPreferences("lyric-choice-index", Context.MODE_PRIVATE).edit()
+                if (choice == null) index.remove(key) else index.putBoolean(key, true)
+                index.apply()
+                choiceRevision.incrementAndGet()
+                cache.remove(key)
+                if (choice == null) choices.remove(key) else choices[key] = choice
+            }
+        }
+        commit
+    }
     private data class Answer(val rank: Int, val lines: List<LyricLine>)
 
     internal fun updateResolvedLyrics(songKey: String, resolved: ResolvedLyrics) {
@@ -146,11 +200,14 @@ class LyricsRepository(
 
     fun lyrics(song: Song): Flow<List<LyricLine>> = resolveLyrics(song).map { it.select(LyricTranslationSource.LLM) }
 
-    fun resolveLyrics(song: Song, alternative: Song? = null, retryMiss: Boolean = false): Flow<ResolvedLyrics> =
+    fun resolveLyrics(song: Song, alternative: Song? = null, retryMiss: Boolean = false): Flow<ResolvedLyrics> = flow {
+        choice(song.key)?.let { emit(it.lyrics); return@flow }
         pendingLyrics.resolve(song.key, alternative != null) { resolveUnshared(song, alternative, retryMiss) }
+            .collect { emit(selected(song.key)?.lyrics ?: it) }
+    }
 
     internal fun cachedResolved(song: Song): ResolvedLyrics? =
-        synchronized(cache) { cache[song.key] }?.takeIf {
+        selected(song.key)?.lyrics ?: synchronized(cache) { cache[song.key] }?.takeIf {
             !song.cloud || RecordingLyrics.usable(it.primaryLines, song.duration)
         }
 

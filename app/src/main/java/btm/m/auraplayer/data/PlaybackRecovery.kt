@@ -57,6 +57,13 @@ internal fun playbackFault(code: Int, stuck: Int?, cloud: Boolean, offline: Bool
     else -> PlaybackFault.PLAYER
 }
 
+// A silent failure still needs its recovery information when Play is pressed.
+// Capture visibility at the time of failure so enabling hints cannot replay old dialogs.
+internal data class PlaybackFailureState(val issue: PlaybackIssue? = null, val notifyUser: Boolean = false) {
+    val prompt: PlaybackIssue? get() = if (notifyUser) issue else null
+    fun silence() = copy(notifyUser = false)
+}
+
 /** A delayed result belongs to one occurrence of one song and one error, even in duplicate queues. */
 internal data class PlaybackIssue(val key: String, val index: Int, val timestamp: Long, val fault: PlaybackFault) {
     fun matches(id: String?, slot: Int, occurred: Long?) = key == id && index == slot && timestamp == occurred

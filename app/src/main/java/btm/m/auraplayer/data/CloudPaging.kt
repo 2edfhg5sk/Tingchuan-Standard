@@ -39,7 +39,7 @@ class CloudPlaylistContent(val playlist: CloudPlaylist, val source: String = "pl
     // Re-ranking after an interest change must preserve the longest snapshot
     // and its own provider cursor, without mutating an existing play queue.
     internal fun homeSeed(): CloudPlaylistContent =
-        homeEdition?.second?.takeIf { it.songs.size > songs.size } ?: this
+        homeEdition?.second ?: this
     internal var continuationAt by mutableIntStateOf(-1)
     internal var continuationCursor = 0
     var songs by mutableStateOf<List<Song>>(emptyList()); internal set
@@ -84,6 +84,10 @@ data class CloudCatalogPage(val title: String, val artwork: String, val page: Cl
 /** Each detail route retains its own content and scroll composition while another route covers it. */
 class CollectionDestination(val id: Long, initial: MusicCollection, initialCloud: CloudPlaylistContent?) {
     internal var recommendationSource: RecommendationSource? = null
+    internal var manageSelection: Set<String>? = null
+    internal var recommendationRound = 0
+    internal var previousRecommendations: List<Song> = emptyList()
+    internal var replacing by mutableStateOf(false)
     var collection by mutableStateOf(initial); internal set
     var cloud by mutableStateOf(initialCloud); internal set
 }

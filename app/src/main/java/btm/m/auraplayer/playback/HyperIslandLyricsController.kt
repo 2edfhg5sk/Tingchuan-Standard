@@ -114,8 +114,6 @@ class HyperIslandLyricsController(
         private const val NOTIFICATION_ID = 9008
         private const val PAUSE_HIDE_GRACE_MS = 2_400L
         private const val LIVE_UPDATE_TEST_DURATION_MS = 15_000L
-        // Limit orphan lifetime if the ROM kills the process without a task-removal callback.
-        private const val LYRIC_NOTICE_TIMEOUT_MS = 60_000L
         private const val COVER_ICON_SIZE_PX = 224
         private const val COVER_RETRY_DELAY_MS = 4_000L
         private const val APP_ICON_SIZE_PX = 192
@@ -286,7 +284,13 @@ class HyperIslandLyricsController(
         }
         scope.launch {
             app.lyriconProviderController.connection.collect {
-                if (hasOutput || receiversRegistered) reconcileRunningState(forceImmediate = true)
+                // A provider reconnect is not a new island or a playback change.
+                val settings = store.state.value
+                if (settings.lyriconOutput() != null) {
+                    if (settings.wantsNotification() && !visibility.removed && notificationsAllowed && channelAllowed) {
+                        publishLyricon(settings, PlaybackService.activeInstance?.currentFloatingLyricsPlayback())
+                    } else reconcileRunningState(forceImmediate = false)
+                }
             }
         }
         scope.launch {
@@ -557,7 +561,8 @@ class HyperIslandLyricsController(
         val config = store.state.value
         val wantsNotice = !visibility.removed && config.wantsNotification()
         if (wantsNotice) refreshPermission()
-        val sendLyrics = config.lyriconOutput() != null && lyriconConnected
+        val sendLyrics = config.lyriconOutput() != null && (lyriconConnected ||
+            (config.enabled && config.effectiveProvider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED))
         val mode=IslandDelivery.choose(wantsNotice,notificationsAllowed,channelAllowed,promoteAllowed,true)
         val stateKey = "${config.enabled}|${config.effectiveProvider.name}|$mode"
         if (stateKey != lastIslandStateLog) {
@@ -579,8 +584,9 @@ class HyperIslandLyricsController(
     }
 
     private fun ensureTickLoopIfNeeded() {
-        val shouldPoll = hasOutput && screenInteractive &&
-            (!visibility.removed && store.state.value.wantsNotification() || PlaybackService.activeInstance?.currentFloatingLyricsPlayback()?.isPlaying == true)
+        val config = store.state.value
+        val shouldPoll = screenInteractive && ((!visibility.removed && config.enabled) ||
+            (config.lyriconOutput() != null && lyriconConnected && PlaybackService.activeInstance?.currentFloatingLyricsPlayback()?.isPlaying == true))
         if (!shouldPoll) {
             stopTickLoop()
             return
@@ -591,7 +597,7 @@ class HyperIslandLyricsController(
                 refreshIslandNotification(forceImmediate = false)
                 val playback = currentPlaybackSnapshot()
                 val isPlaying = playback?.isPlaying == true
-                if (!isPlaying && (visibility.removed || !store.state.value.wantsNotification())) break
+                if (!isPlaying && (visibility.removed || !store.state.value.enabled)) break
                 val delayMs = when {
                     !hasOutput || !screenInteractive -> 800L
                     isPlaying -> 250L
@@ -623,33 +629,39 @@ class HyperIslandLyricsController(
         receiversRegistered = false
     }
 
-    private fun refreshIslandNotification(forceImmediate: Boolean) {
-        val config = store.state.value
-        val provider = config.effectiveProvider
-        val output = config.lyriconOutput(provider)?.takeIf { lyriconConnected }
-        val wantsNotice = !visibility.removed && config.wantsNotification(provider)
-        if (!wantsNotice && output == null) {
-            if (!manualTestActive) dismissCurrentIsland()
-            return
-        }
-        // One lyric resolution for both sinks. Never publish a stale UI snapshot to another app.
-        val servicePlayback = PlaybackService.activeInstance?.currentFloatingLyricsPlayback()
-        val playback = servicePlayback ?: uiPlaybackFallback.takeIf { wantsNotice && mainActivityForeground }
+    private fun publishLyricon(settings: HyperIslandLyricsConfig, playback: FloatingLyricsPlaybackSnapshot?) {
+        val output = settings.lyriconOutput()?.takeIf { lyriconConnected } ?: return
+        val legacy = settings.enabled && settings.effectiveProvider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED
         val song = playback?.song
-        ensureLyricsLoaded(song)
-        if (output != null) {
-            app.lyriconProviderController.updatePlayback(LyriconFrame(
-                song = servicePlayback?.song, lyrics = if (servicePlayback == null) emptyList() else currentLyrics,
-                positionMs = servicePlayback?.positionMs ?: 0L, durationMs = servicePlayback?.durationMs ?: 0L,
-                playing = servicePlayback?.isPlaying == true, speed = servicePlayback?.playbackSpeed ?: 1f,
-                at = servicePlayback?.capturedElapsedMs ?: SystemClock.elapsedRealtime(), options = output,
-            ))
+        app.lyriconProviderController.updatePlayback(LyriconFrame(
+            song = song, lyrics = if (song != null && song.key == currentLyricSongKey) currentLyrics else emptyList(),
+            positionMs = playback?.let { if (legacy) interpolatedPositionMs(it) else it.positionMs } ?: 0L,
+            durationMs = playback?.durationMs ?: 0L, playing = playback?.isPlaying == true,
+            speed = playback?.playbackSpeed ?: 1f,
+            at = playback?.capturedElapsedMs ?: SystemClock.elapsedRealtime(), options = output,
+            hyperLyrics = legacy,
+        ))
+    }
+
+    private fun refreshIslandNotification(forceImmediate: Boolean) {
+        val settings = store.state.value
+        val config = settings.notificationConfig()
+        val provider = config.effectiveProvider
+        val enabled = config.enabled && !visibility.removed
+        val servicePlayback = PlaybackService.activeInstance?.currentFloatingLyricsPlayback()
+        // As in 1.4.68, keep the snapshot through a service handoff, including in background.
+        val playback = servicePlayback ?: uiPlaybackFallback.takeIf { enabled }
+        val song = playback?.song
+        if (enabled || (settings.lyriconOutput() != null && lyriconConnected)) ensureLyricsLoaded(song)
+        if (settings.lyriconOutput() != null) {
+            // Standalone Lyricon never receives a stale UI snapshot.
+            publishLyricon(settings, if (enabled && provider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED) playback else servicePlayback)
+        }
+        if (!enabled || provider == HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED) {
+            if (!manualTestActive && (mutableIslandPosted.value || lastSignature != null || postJob?.isActive == true)) dismissCurrentIsland()
+            return
         }
         if (manualTestActive && provider == HyperIslandLyricsProvider.LIVE_UPDATE) return
-        if (!wantsNotice) {
-            if (mutableIslandPosted.value || lastSignature != null || postJob?.isActive == true) dismissCurrentIsland()
-            return
-        }
         refreshPermission()
         if (!notificationsAllowed || !channelAllowed) {
             dismissCurrentIsland()
@@ -737,8 +749,7 @@ class HyperIslandLyricsController(
         )
 
         val prev = lastSignature
-        if(prev==nextSignature && lastPostedSongKey==song.key &&
-            nowElapsed-lastPostElapsedMs < LYRIC_NOTICE_TIMEOUT_MS/2)return
+        if(prev==nextSignature && lastPostedSongKey==song.key)return
         if(lastPostFailure>=0 && nowElapsed-lastPostFailure<4000L)return
 
         val onlyProgressChanged = prev != null &&
@@ -832,7 +843,6 @@ class HyperIslandLyricsController(
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .setTimeoutAfter(if (preview) LIVE_UPDATE_TEST_DURATION_MS else LYRIC_NOTICE_TIMEOUT_MS)
             .setAutoCancel(false)
             .setCategory(Notification.CATEGORY_STATUS)
         if (provider == HyperIslandLyricsProvider.LIVE_UPDATE) {
@@ -841,9 +851,12 @@ class HyperIslandLyricsController(
                 Notification.BigTextStyle().setBigContentTitle(input.shortTrackTitle).bigText(expandedText),
             )
             if (coverIcon != null) builder.setLargeIcon(coverIcon)
-            if (!preview) {
+            if (preview) {
+                builder.setTimeoutAfter(LIVE_UPDATE_TEST_DURATION_MS)
+            } else {
                 builder.addAction(playPauseAction(input, isPlaying))
                 builder.addAction(nextTrackAction(input))
+                builder.addAction(lyricVersionsAction())
             }
             val mode=IslandDelivery.choose(config.enabled,notificationsAllowed,channelAllowed,promoteAllowed,isPlaying,preview)
             if(mode==IslandDelivery.OFF || mode==IslandDelivery.CHANNEL_BLOCKED)return false
@@ -896,6 +909,7 @@ class HyperIslandLyricsController(
         val actions = Bundle().apply {
             putParcelable(HYPER_ISLAND_ACTION_PLAY_PAUSE, playPauseAction(input, isPlaying))
             putParcelable(HYPER_ISLAND_ACTION_NEXT, nextTrackAction(input))
+            putParcelable(HYPER_ISLAND_ACTION_LYRICS, lyricVersionsAction())
         }
 
         return Bundle().apply {
@@ -915,6 +929,15 @@ class HyperIslandLyricsController(
             if (isPlaying) R.drawable.ic_player_pause else R.drawable.ic_player_play,
             input.playPauseLabel,
         )
+
+    private fun lyricVersionsAction(): Notification.Action {
+        val open = Intent(app, MainActivity::class.java)
+            .setAction(MainActivity.ACTION_LYRIC_VERSIONS)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val pending = PendingIntent.getActivity(app, 9103, open,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Action.Builder(Icon.createWithResource(app, R.drawable.ic_player_lyrics), "换源", pending).build()
+    }
 
     private fun nextTrackAction(input: HyperIslandLyricsRenderInput) = playbackAction(
         HyperIslandLyricsActionReceiver.ACTION_NEXT, 9102, R.drawable.ic_player_next, input.nextLabel,

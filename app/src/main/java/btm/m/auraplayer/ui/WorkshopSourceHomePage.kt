@@ -544,11 +544,7 @@ internal fun WorkshopSourceHomePage(
             onEnqueueAll = { tracks ->
                 val songs = tracks.map { it.toSong(plugin.manifest.id) }
                 if (model.enqueueAll(songs)) {
-                    Toast.makeText(
-                        context,
-                        tr("added_to_queue_count", "已添加 %d 首歌曲到播放队列").format(songs.size),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    model.playbackHint(tr("added_to_queue_count", "已添加 %d 首歌曲到播放队列").format(songs.size))
                 }
             },
             onClose = { showExplorerSheet = false },

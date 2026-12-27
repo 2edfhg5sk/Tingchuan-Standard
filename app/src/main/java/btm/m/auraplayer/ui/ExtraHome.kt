@@ -193,13 +193,14 @@ internal suspend fun extraDiscovery(model:AuraViewModel,id:String,round:Int):Lis
                     item("spotlight") {
                         Column(Modifier.padding(horizontal=inset),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                             val tiles=buildList<CloudSpotlightCard> {
-                                if (kwDaily.isNotEmpty()) run {
+                                val kwVisible = kwDaily.recommended(model.interests.marks)
+                                if (kwVisible.isNotEmpty()) run {
                                     add(CloudSpotlightCard("kw-daily","酷我","每日推荐",
-                                        kwDaily.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
-                                        { model.openPlatformSongs(KW, "每日推荐", kwDaily) }, { model.playInOrder(kwDaily) }))
+                                        kwVisible.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty(),
+                                        { model.openPlatformSongs(KW, "每日推荐", kwVisible) }, { model.playInOrder(kwVisible) }))
                                 }
                                 groups.forEach { group ->
-                                    val songs = details[group] ?: return@forEach
+                                    val songs = details[group]?.recommended(model.interests.marks)?.takeIf { it.isNotEmpty() } ?: return@forEach
                                     run {
                                         val feed = rolling[group.slot]
                                         add(CloudSpotlightCard("personal:${group.index}", if (feed == null) "波点" else "波点 · 续播", group.title,
@@ -428,7 +429,7 @@ internal fun AutoLoadOnPageEnd(state: LazyListState, key: Any?, enabled: Boolean
 
 @Composable
 internal fun RadioSection(model: AuraViewModel, content: CloudPlaylistContent, inset: Dp, pageState: LazyListState? = null) {
-    val songs = content.songs
+    val songs = remember(content.songs, model.interests.marks) { model.visiblePlaylist(content) }
     // A five-song first batch fits exactly one column: there is no scroll gesture to trigger more.
     val layout = LocalAuraLayout.current
     val available = layout.width - 2 * layout.pageMargin.value
@@ -455,7 +456,7 @@ internal fun RadioSection(model: AuraViewModel, content: CloudPlaylistContent, i
         if (songs.isNotEmpty()) {
             PopularSongStrip(songs, model, margin = inset, subtitle = { it.artist },
                 onNearEnd = if (content.hasMore && !content.failed) more else null) { index ->
-                if (songs.getOrNull(index)?.key == content.songs.getOrNull(index)?.key) model.playFeed(content, index)
+                if (songs.getOrNull(index)?.key == model.visiblePlaylist(content).getOrNull(index)?.key) model.playFeed(content, index)
             }
         }
         if (content.failed || !content.hasMore || songs.isEmpty()) Box(Modifier.padding(horizontal = inset)) {

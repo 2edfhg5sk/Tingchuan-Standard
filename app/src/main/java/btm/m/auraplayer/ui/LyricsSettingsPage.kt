@@ -25,6 +25,21 @@ import btm.m.auraplayer.playback.PlaybackPreferences
 import btm.m.auraplayer.playback.PlaybackService
 
 @Composable
+internal fun BluetoothTitlePreference(prefs: PlaybackPreferences, config: btm.m.auraplayer.data.HyperIslandLyricsConfig) {
+    var stable by remember(prefs, config.enabled, config.lyricon.enabled) {
+        mutableStateOf(prefs.stableBluetoothTitle(config))
+    }
+    SwitchPreference("蓝牙歌词防跳动",
+        if (stable) "手机和车机保留歌名，避免灵动岛把换行当成换歌。歌词网页照常同步。"
+        else "车机标题逐行显示歌词，手机媒体标题也会变化，可能引起灵动岛跳动。",
+        stable) { enabled ->
+        prefs.setStableBluetoothTitle(enabled)
+        stable = enabled
+        PlaybackService.activeInstance?.refreshBluetoothLyrics()
+    }
+}
+
+@Composable
 fun LyricsSettingsPage(
     padding: PaddingValues,
     open: (String) -> Unit = {},
@@ -255,13 +270,18 @@ fun LyricsSettingsPage(
                         SettingsHighlightItem("bluetooth_lyrics") {
                             SwitchPreference(
                                 title = rowTitle,
-                                summary = tr("bluetooth_lyrics_summary", "在支持的蓝牙车机或音响上，通过歌曲标题栏同步显示当前歌词"),
+                                summary = "开启后可在投放面板打开歌词网页，或将歌词同步到车机标题栏。",
                                 checked = bluetoothLyricsEnabled,
                             ) { enabled ->
                                 playbackPreferences.bluetoothLyricsEnabled = enabled
                                 bluetoothLyricsEnabled = enabled
                                 PlaybackService.activeInstance?.refreshBluetoothLyrics()
                             }
+                        }
+                    }
+                    if (bluetoothLyricsEnabled) {
+                        field("bluetooth_lyrics_stable", "蓝牙歌词防跳动") { _ ->
+                            BluetoothTitlePreference(playbackPreferences, islandConfig)
                         }
                     }
                     field("customize", "悬浮歌词与灵动胶囊") { rowTitle ->

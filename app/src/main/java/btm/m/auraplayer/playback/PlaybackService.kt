@@ -406,6 +406,9 @@ class PlaybackService : MediaLibraryService() {
             getSystemService(AudioManager::class.java)?.let { bluetoothMediaRoute(it) }==true
         if (bluetoothProtected==routed) return
         bluetoothProtected=routed
+        val cfg = (application as AuraApplication).hyperIslandLyrics.state.value
+        AppJournal.activity("CAST_OUTPUT", "active=$routed btLyrics=${playbackPreferences.bluetoothLyricsEnabled} " +
+            "stableTitle=${playbackPreferences.stableBluetoothTitle(cfg)} island=${cfg.enabled} lyricon=${cfg.lyricon.enabled}")
         if(routed) CastNetworkService.open(this,"bluetooth","output")
         else CastNetworkService.close("output","route_or_playback_ended")
     }
@@ -913,12 +916,23 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         val audioManager = getSystemService(AudioManager::class.java)
-        bluetoothLyrics = audioManager?.let {
+        bluetoothLyrics = audioManager?.let { manager ->
             BluetoothLyrics(
-                player, sessionPlayer, it, serviceScope,
+                player, sessionPlayer, { bluetoothMediaRoute(manager) }, serviceScope,
                 isEnabled = { playbackPreferences.bluetoothLyricsEnabled },
+                isTitleStable = { playbackPreferences.stableBluetoothTitle(app.hyperIslandLyrics.state.value) },
                 isUsbExclusiveActive = { app.effects.isUsbExclusiveActive },
             )
+        }
+        serviceScope.launch {
+            var stable = playbackPreferences.stableBluetoothTitle(app.hyperIslandLyrics.state.value)
+            app.hyperIslandLyrics.state.collect { config ->
+                val next = playbackPreferences.stableBluetoothTitle(config)
+                if (next != stable) {
+                    stable = next
+                    bluetoothLyrics?.refresh()
+                }
+            }
         }
         updateSessionLyrics(player)
         app.floatingLyricsController.notifyPlaybackChanged()
@@ -1623,6 +1637,15 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         }
+    }
+
+    internal fun showLyricVersion(song: btm.m.auraplayer.data.Song, lines: List<btm.m.auraplayer.lyrics.LyricLine>) {
+        if (playerInstance?.currentMediaItem?.mediaId != song.key) return
+        sessionLyricsGeneration++
+        sessionLyricsJob?.cancel()
+        sessionLyricsPlayer?.publishColorOsLyrics(song.key, ColorOsLyrics.payload(song, lines))
+        casting?.supplyLines(song.key, lines)
+        bluetoothLyrics?.setLines(lines)
     }
 
     internal fun refreshBluetoothLyrics() {

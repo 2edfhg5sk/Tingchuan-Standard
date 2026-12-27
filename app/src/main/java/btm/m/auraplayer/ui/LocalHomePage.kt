@@ -43,6 +43,8 @@ import btm.m.auraplayer.data.LocalBannerStyle
 import btm.m.auraplayer.data.MusicCollection
 import btm.m.auraplayer.data.MusicDirectory
 import btm.m.auraplayer.data.Song
+import btm.m.auraplayer.data.recommended
+import btm.m.auraplayer.data.orderEdition
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -130,12 +132,13 @@ internal fun LocalHomePage(
     val mixSeed = rememberSaveable { Random.nextInt() }
     var mixStart by rememberSaveable { mutableIntStateOf(0) }
     val personalized = model.settings.value.localTaste
-    val mixedPool by produceState(emptyList<Song>(), songs, mixSeed, personalized, library.suggestionPool.isEmpty()) {
+    val marks = model.interests.marks
+    val mixedPool by produceState(emptyList<Song>(), songs, mixSeed, personalized, library.suggestionPool.isEmpty(), marks) {
         val candidates = library.suggestionPool
         val taste = model.tasteForBatch(personalized)
         value = withContext(Dispatchers.Default) {
-            val shuffled = candidates.shuffled(Random(mixSeed))
-            taste?.rank(shuffled) ?: shuffled
+            val shuffled = candidates.recommended(marks).shuffled(Random(mixSeed))
+            if (taste == null) shuffled else orderEdition(taste.rank(shuffled), marks)
         }
     }
     val mix = remember(mixedPool, mixStart) {

@@ -14,11 +14,14 @@ import kotlinx.coroutines.*
 internal val LocalDownloads=staticCompositionLocalOf<()->Unit> { {} }
 internal data class FileTransfer(val song:Song,val quality:String?,val stage:String,val failed:Boolean=false)
 
-internal fun AuraViewModel.startAudioFile(song:Song,url:String?,quality:String?,menu:List<Song> = emptyList()) {
-    fun notify(message:String)=Toast.makeText(app,message,Toast.LENGTH_LONG).show()
+internal fun AuraViewModel.startAudioFile(song:Song,url:String?,quality:String?,menu:List<Song> = emptyList(),
+                                         batchGrants:Set<String>? = null): Boolean {
+    fun notify(message:String) {
+        if (batchGrants == null) Toast.makeText(app,message,Toast.LENGTH_LONG).show()
+    }
     val key=song.key
     if(!cloudEnabled || key in fileJobs || (song.netease && downloadBusy)) {
-        notify(if(!cloudEnabled) "请启用云端功能" else "已有任务正在准备，请稍后重试"); return
+        notify(if(!cloudEnabled) "请启用云端功能" else "已有任务正在准备，请稍后重试"); return false
     }
     fun allowed(track: Song): Boolean {
         if (!cloudEnabled || MixRank.source(song) !in settings.value.activePlatforms ||
@@ -26,8 +29,10 @@ internal fun AuraViewModel.startAudioFile(song:Song,url:String?,quality:String?,
         return track.key == song.key || (FusionSearch.matching(this,song) &&
             FusionSearch.downloadRows(song,listOf(track),settings.value.activePlatforms).isNotEmpty())
     }
-    if (!allowed(song)) { notify("平台或音源已停用"); return }
-    val grants=if (url == null) FusionScript.sources(app).filter { it.ready }.mapTo(hashSetOf()) { it.key } else emptySet()
+    val grants=batchGrants ?: if (url == null) FusionScript.sources(app).filter { it.ready }.mapTo(hashSetOf()) { it.key } else emptySet()
+    if (MixRank.source(song) !in settings.value.activePlatforms || (url == null && grants.isEmpty())) {
+        notify("平台或音源已停用"); return false
+    }
     var actual=quality
     AppJournal.record(AppEvent.DOWNLOAD_START,MixRank.source(song))
     val row=FileTransfer(song,quality,"排队中")
@@ -87,6 +92,17 @@ internal fun AuraViewModel.startAudioFile(song:Song,url:String?,quality:String?,
     }
     fileJobs[key]=work
     work.start()
+    return true
+}
+
+// Capture the enabled sources once at confirmation. AuthorizedAudio rechecks
+// availability when a queued song gets a transfer slot.
+internal fun AuraViewModel.queueAudioBatch(tracks: List<Song>, quality: String): Int {
+    val grants = FusionScript.sources(app).filter { it.ready }.mapTo(hashSetOf()) { it.key }
+    if (grants.isEmpty() || !cloudEnabled || downloadBusy) return 0
+    return tracks.distinctBy(Song::key).count { song ->
+        song.cloud && startAudioFile(song, null, quality, batchGrants = grants)
+    }
 }
 
 @Composable internal fun TransferPanel(model:AuraViewModel) {
@@ -113,7 +129,10 @@ internal fun AuraViewModel.startAudioFile(song:Song,url:String?,quality:String?,
     if(rows.isNotEmpty() || platform.isNotEmpty() || model.downloadBusy) Group("下载任务") {
         if (waiting > 0) Preference("$waiting 项排队中", "音源和直链最多同时下载 2 首，点按对应任务可取消", false) {}
         if (retryable.size > 1 && model.cloudEnabled) Preference("重试 ${retryable.size} 项音源下载", "保留原音质，重新匹配可用音源") {
-            retryable.forEach { item -> model.startAudioFile(item.song, null, item.quality) }
+            val accepted = retryable.groupBy { it.quality }.entries.sumOf { (quality, group) ->
+                model.queueAudioBatch(group.map { it.song }, checkNotNull(quality))
+            }
+            Toast.makeText(model.app, if (accepted > 0) "已重新排队 $accepted 首" else "未加入队列，请检查音源和平台设置", Toast.LENGTH_SHORT).show()
         }
         if(model.downloadBusy) Preference("正在请求平台下载许可",enabled=false) {}
         for(item in platform) Preference(item.title,item.detail+if(item.cancellable) " · 点击取消" else "",item.cancellable) {

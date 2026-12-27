@@ -23,6 +23,7 @@ enum class HyperIslandExpandedStyle {
     PROGRESS_CARD,
     MEDIA_ACTIONS,
     COMPACT_TEXT,
+    PLAYBACK_CONTROLS,
 }
 
 enum class HyperIslandColorMode {
@@ -77,6 +78,8 @@ data class LyriconOptions(
             .coerceIn(0L, duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
 }
 
+private val noLyricon = LyriconOptions()
+
 data class HyperIslandLyricsConfig(
     val enabled: Boolean = false,
     val provider: HyperIslandLyricsProvider = HyperIslandLyricsProvider.AURA_PLAYER,
@@ -113,6 +116,9 @@ data class HyperIslandLyricsConfig(
 
     internal fun wantsNotification(mode: HyperIslandLyricsProvider = effectiveProvider): Boolean =
         enabled && mode != HyperIslandLyricsProvider.HYPERLYRICS_ENHANCED
+
+    // External lyric preferences are not part of the system card's identity.
+    internal fun notificationConfig() = if (lyricon == noLyricon) this else copy(lyricon = noLyricon)
 
     fun normalized(): HyperIslandLyricsConfig = copy(
         lyricon = lyricon.safe(),

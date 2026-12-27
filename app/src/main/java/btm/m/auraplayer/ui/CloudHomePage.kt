@@ -62,6 +62,7 @@ import btm.m.auraplayer.data.HomeSectionTarget
 import btm.m.auraplayer.data.LocalBannerStyle
 import btm.m.auraplayer.data.MusicCollection
 import btm.m.auraplayer.data.Song
+import btm.m.auraplayer.data.recommended
 import btm.m.auraplayer.data.cloudSection
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -373,8 +374,10 @@ internal fun CloudSinglesSection(
     personalize: Boolean = true,
     sectionTitle: String = tr("recommended_singles", "为你推荐的单曲"),
 ) {
-    val tracks = if (personalize) key(state) { homeOrder(model, displayTracks, retainBatch=true) } else displayTracks
-    val loading = state.loading || (displayTracks.isNotEmpty() && tracks.isEmpty())
+    val marks = model.interests.marks
+    val allowed = remember(displayTracks, marks) { displayTracks.recommended(marks) }
+    val tracks = if (personalize) key(state) { homeOrder(model, allowed, retainBatch=true) } else allowed
+    val loading = state.loading || (allowed.isNotEmpty() && tracks.isEmpty())
     val refreshTint = accentOverride ?: MiuixTheme.colorScheme.primary
     val refreshAction: () -> Unit = {
         if (!loading && state.requestRefresh()) {
@@ -386,7 +389,7 @@ internal fun CloudSinglesSection(
         val commit = state.onRefreshed ?: return@LaunchedEffect
         if (loading) return@LaunchedEffect
         // homeOrder can still be displaying the previous order while scoring the new page.
-        if (tracks.map(Song::key).toSet() != displayTracks.map(Song::key).toSet()) return@LaunchedEffect
+        if (tracks.map(Song::key).toSet() != allowed.map(Song::key).toSet()) return@LaunchedEffect
         state.onRefreshed = null
         if (displayTracks.isNotEmpty() && displayTracks != state.beforeRefresh) commit(tracks, state.refresh)
         state.beforeRefresh = emptyList()
@@ -733,7 +736,7 @@ private fun qqSpotlightCards(model: AuraViewModel, login: () -> Unit): List<Clou
         tr("qq_popular_collections", "热门收藏")
     } else millionTitle
     return listOf(
-        trackCard("daily", tr("daily_recommendation", "每日推荐"), model.qqDailySongs, requiresLogin = true),
+        trackCard("daily", tr("daily_recommendation", "每日推荐"), model.qqDailySongs.recommended(model.interests.marks), requiresLogin = true),
         CloudSpotlightCard(
             "collected", collectedPlaylist?.name ?: if (model.qqSpotlightLoading) loading else retry,
             collectedTitle, collectedPlaylist?.artwork.orEmpty(),
@@ -756,7 +759,7 @@ private fun rememberSpotlightCards(
     val featuredLabel = tr("featured_playlist", "精选歌单")
     val todayLabel = tr("today_for_you", "今日精选")
     val neteaseLabel = tr("netease", "网易云音乐")
-    val dailySongs = model.cloudDailySongs
+    val dailySongs = model.cloudDailySongs.recommended(model.interests.marks)
     val hasDailyFeature = feature.any { it.section == "daily" }
 
     return buildList {

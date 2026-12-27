@@ -16,6 +16,7 @@ internal const val HYPER_ISLAND_PIC_APP = "miui.focus.pic_aura_app"
 internal const val HYPER_ISLAND_PIC_COVER = "miui.focus.pic_aura_cover"
 internal const val HYPER_ISLAND_PIC_SUMMARY = "miui.focus.pic_aura_summary"
 internal const val HYPER_ISLAND_ACTION_PLAY_PAUSE = "miui.focus.action_aura_play_pause"
+internal const val HYPER_ISLAND_ACTION_LYRICS = "miui.focus.action_aura_lyrics"
 internal const val HYPER_ISLAND_ACTION_NEXT = "miui.focus.action_aura_next"
 internal const val HYPER_ISLAND_OUTER_GLOW_EFFECT = "outer_glow"
 internal const val HYPER_ISLAND_BIG_GLOW_EXTRA = "miui.bigIsland.effect.src"
@@ -157,7 +158,7 @@ private fun buildRawPayload(
             param.put("picInfo", pic(HYPER_ISLAND_PIC_APP, type = 1))
             param.put("progressInfo", bar())
         }
-        HyperIslandExpandedStyle.MEDIA_ACTIONS -> {
+        HyperIslandExpandedStyle.MEDIA_ACTIONS, HyperIslandExpandedStyle.PLAYBACK_CONTROLS -> {
             param.put(
                 "iconTextInfo",
                 JSONObject()
@@ -174,8 +175,10 @@ private fun buildRawPayload(
             param.put("picInfo", pic(HYPER_ISLAND_PIC_APP, type = 1))
             param.put(
                 "textButton",
-                JSONArray()
-                    .put(action(HYPER_ISLAND_ACTION_PLAY_PAUSE, playPauseLabel))
+                if (config.expandedStyle == HyperIslandExpandedStyle.MEDIA_ACTIONS) JSONArray()
+                    .put(action(HYPER_ISLAND_ACTION_NEXT, nextLabel))
+                    .put(action(HYPER_ISLAND_ACTION_LYRICS, "换源"))
+                else JSONArray().put(action(HYPER_ISLAND_ACTION_PLAY_PAUSE, playPauseLabel))
                     .put(action(HYPER_ISLAND_ACTION_NEXT, nextLabel)),
             )
         }

@@ -22,12 +22,14 @@ import btm.m.auraplayer.ui.ProvideHdrHighlights
 class MainActivity : ComponentActivity() {
     companion object {
         internal const val ACTION_CAPSULE_PLAYER = "btm.m.auraplayer.CAPSULE_PLAYER"
+        internal const val ACTION_LYRIC_VERSIONS = "btm.m.auraplayer.LYRIC_VERSIONS"
         const val ACTION_MEDIA_PLAYER = "btm.m.auraplayer.OPEN_PLAYER"
         const val ACTION_FLOATING_LYRICS_SETTINGS = "btm.m.auraplayer.OPEN_FLOATING_LYRICS_SETTINGS"
     }
     internal var playerPanelVisible = false
     internal var capsulePage = false
     internal var forcePlayerRequest by mutableIntStateOf(0); private set
+    internal var lyricVersionsRequest by mutableIntStateOf(0); private set
     var mediaPlayerRequest by mutableIntStateOf(0); private set
     var floatingLyricsSettingsRequest by mutableIntStateOf(0); private set
     private val model by viewModels<AuraViewModel>()
@@ -166,6 +168,7 @@ class MainActivity : ComponentActivity() {
     private fun acceptMediaIntent(intent: Intent?) {
         EntryGuard.opened(this,intent)
         when (intent?.action) {
+            ACTION_LYRIC_VERSIONS -> lyricVersionsRequest++
             ACTION_MEDIA_PLAYER -> mediaPlayerRequest++
             ACTION_CAPSULE_PLAYER -> forcePlayerRequest++
             ACTION_FLOATING_LYRICS_SETTINGS -> floatingLyricsSettingsRequest++

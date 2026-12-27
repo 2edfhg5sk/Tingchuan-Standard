@@ -91,6 +91,22 @@ class Lyricon69Test {
         assertEquals(250L, frame.positionMs)
     }
 
+    @Test fun hyperLyricsUsesOriginalClockAndDoesNotRepublishIdenticalLyrics() {
+        val calls = mutableListOf<Pair<String, Any?>>()
+        val fake = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(RemotePlayer::class.java)) { _, method, args ->
+            calls += method.name to args?.firstOrNull()
+            true
+        } as RemotePlayer
+        val remote = LyriconPublisher(fake)
+        val first = frame.copy(hyperLyrics = true, positionMs = 500L, options = opts.copy(offsetMs = 0))
+        remote.publish(first, 5000L)
+        remote.publish(first.copy(positionMs = 750L, lyrics = ArrayList(first.lyrics)), 5250L)
+        assertEquals(1, calls.count { it.first == "setSong" })
+        assertEquals(listOf(500L, 750L), calls.filter { it.first == "setPosition" }.map { it.second })
+        assertEquals(listOf("setPlaybackState", "setPosition"), calls.takeLast(2).map { it.first })
+        assertFalse(calls.any { it.first == "seekTo" })
+    }
+
     @Test fun failedSendIsNotCachedAsASuccess() {
         var calls = 0
         val fake = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(RemotePlayer::class.java)) { _, method, _ ->

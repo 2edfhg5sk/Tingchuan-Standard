@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +63,8 @@ import btm.m.auraplayer.ui.player.cloudDownloadText
 import btm.m.auraplayer.ui.player.qualityName
 import btm.m.auraplayer.ui.player.sheetForeground
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
@@ -255,6 +258,143 @@ internal fun BatchDownloadQualitySheet(
     show: Boolean,
     dismiss: () -> Unit,
     onDismissFinished: () -> Unit,
+    onQueued: () -> Unit = {},
+    scopeLabel: String = "已选择",
+    pages: CloudPlaylistContent? = null,
+) {
+    val app = model.app
+    val foreground = sheetForeground()
+    val active = model.settings.value.activePlatforms
+    val candidates = remember(songs, active) {
+        songs.filter { it.cloud && MixRank.source(it) in active }.distinctBy(Song::key)
+    }
+    val targets by remember(candidates, model) {
+        derivedStateOf { candidates.filterNot { it.key in model.fileJobs } }
+    }
+    val official = remember(targets) { targets.filter { it.netease && it.id > 0 } }
+    var platformSelection by remember { mutableStateOf<List<Song>?>(null) }
+    var loadingPages by remember { mutableStateOf(false) }
+    var interrupted by remember { mutableStateOf(false) }
+    var ready by remember { mutableStateOf<Boolean?>(null) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var submitted by remember { mutableStateOf(false) }
+    val preferred = remember { app.getSharedPreferences("fusion.tools", 0).getString("download.preferred", "flac") ?: "flac" }
+    val levels = remember(preferred) {
+        listOf("128k", "192k", "320k", "flac", "flac24bit", "hires", "master", "atmos", "atmos_plus", "wav", "ape", "low")
+            .sortedByDescending { AudioQuality.sameTier(it, preferred) }
+    }
+    LaunchedEffect(show, refresh) {
+        if (show) ready = withContext(Dispatchers.IO) { FusionScript.sources(app).any { it.ready } }
+    }
+    // Only the whole-list entry may expand its selection. Never expand an explicit multi-select.
+    LaunchedEffect(show, loadingPages, pages) {
+        if (!show || !loadingPages || pages == null) return@LaunchedEffect
+        interrupted = false
+        while (pages.hasMore && model.cloudEnabled) {
+            val cursor = pages.offset
+            val count = pages.songs.size
+            if (!pages.loading) model.loadMoreCloudSongsFor(pages)
+            val request = pages.job ?: break
+            request.join()
+            if (pages.failed || request.isCancelled || (pages.offset == cursor && pages.songs.size == count)) break
+            kotlinx.coroutines.yield()
+        }
+        interrupted = pages.failed || pages.hasMore
+        loadingPages = false
+    }
+    fun notice(message: String) = Toast.makeText(app, message, Toast.LENGTH_SHORT).show()
+    val platformTracks = platformSelection
+    if (platformTracks != null) {
+        NeteaseBatchQualitySheet(model, platformTracks, show, dismiss, onDismissFinished) { ok, failed ->
+            notice(when {
+                ok == 0 -> "未能开始下载，请检查平台授权和所选音质"
+                failed > 0 -> "已加入平台下载 $ok 首，$failed 首未能加入"
+                else -> "已加入平台下载 $ok 首"
+            })
+            if (ok > 0) onQueued()
+        }
+        return
+    }
+    val canSubmit = show && !submitted && !model.downloadBusy && !loadingPages && model.cloudEnabled
+    val more = pages?.hasMore == true
+    val icon = MiuixIcons.Symbol.Download.toImageVector()
+    val manage = LocalDownloads.current
+    AuraActionSheet(
+        show = show, title = "批量下载", initiallyExpanded = true, showCloseButton = true,
+        onDismissRequest = dismiss, onDismissFinished = onDismissFinished,
+        contentPadding = PaddingValues(top = 20.dp, bottom = 12.dp),
+    ) {
+        val summary = when {
+            !model.cloudEnabled -> "请先在设置中开启云端功能"
+            loadingPages -> "正在加载歌单，已读取 ${pages?.songs?.size ?: 0} 首"
+            targets.isEmpty() -> "暂无可加入的歌曲，请检查平台设置或下载队列"
+            else -> "$scopeLabel ${songs.size} 首 · 可加入 ${targets.size} 首" +
+                if (targets.size < songs.size) "\n已排除本地、重复、平台已停用或正在下载的歌曲" else ""
+        }
+        Text(summary, color = foreground.copy(alpha = .72f), fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+        if ((more || loadingPages) && model.cloudEnabled) {
+            SheetActionCard {
+                SheetActionRow(MiuixIcons.Symbol.Refresh.toImageVector(),
+                    if (loadingPages) "停止加载" else if (interrupted) "继续加载剩余歌曲" else "加载剩余歌曲",
+                    if (loadingPages) "停止后可下载已加载的歌曲" else "当前仅包含已加载的歌曲，加载后再选音质") {
+                    loadingPages = !loadingPages
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        if (official.isNotEmpty() && model.cloudEnabled) {
+            SheetActionCard {
+                SheetActionRow(icon, "网易云平台下载 · ${official.size} 首", "仅下载网易云歌曲，按账号授权选择音质", canSubmit) {
+                    platformSelection = official
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        if (targets.isNotEmpty() && model.cloudEnabled) {
+            if (ready == true) {
+                Text("音源下载 · ${targets.size} 首", color = foreground, fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp))
+                Text("选择音质后加入下载队列。仅使用已启用的授权音源，无损及以上不会降为有损。",
+                    color = foreground.copy(alpha = .72f), fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp))
+                SheetActionCard {
+                    levels.forEach { level ->
+                        SheetActionRow(icon, AudioQuality.labels.getValue(level),
+                            if (AudioQuality.sameTier(level, preferred)) "首选下载音质" else null, canSubmit) {
+                            if (!submitted) {
+                                submitted = true
+                                val count = model.queueAudioBatch(targets, level)
+                                if (count > 0) {
+                                    notice("已加入下载队列 $count 首，可在下载管理查看进度")
+                                    dismiss()
+                                    onQueued()
+                                } else {
+                                    submitted = false
+                                    notice("未加入队列，请检查音源、平台和进行中的任务")
+                                    refresh++
+                                }
+                            }
+                        }
+                    }
+                }
+            } else SheetActionCard {
+                SheetActionRow(MiuixIcons.Symbol.Refresh.toImageVector(),
+                    if (ready == null) "正在检查音源…" else "暂无可用音源",
+                    "请到工坊启用已授权音源，再点此刷新", ready != null) { refresh++ }
+            }
+        }
+        SheetActionRow(icon, "下载管理", "查看进度、取消任务或重试失败歌曲") { dismiss(); manage() }
+    }
+}
+
+@Composable
+private fun NeteaseBatchQualitySheet(
+    model: AuraViewModel,
+    songs: List<Song>,
+    show: Boolean,
+    dismiss: () -> Unit,
+    onDismissFinished: () -> Unit,
     onComplete: (succeeded: Int, failed: Int) -> Unit,
 ) {
     val context = LocalContext.current
@@ -294,7 +434,7 @@ internal fun BatchDownloadQualitySheet(
         initiallyExpanded = true,
         contentPadding = PaddingValues(top = 20.dp, bottom = 12.dp),
         spaceShortContent = true,
-        title = tr("select_quality", "选择音质"),
+        title = "网易云平台下载 · 选择音质",
         onDismissRequest = { if (!model.downloadBusy) dismiss() },
         onDismissFinished = onDismissFinished,
         containerColor = expressive?.surfaceContainerLow ?: Color.Unspecified,
@@ -638,6 +778,8 @@ internal fun PlaylistToolbarMenu(
     sortOrder: SongSort,
     companion: ToolbarAction?,
     onAddSongs: () -> Unit,
+    onBatchDownload: () -> Unit,
+    refreshByPull: Boolean,
     onEnterMultiSelect: () -> Unit,
     onSelectSort: (SongSort) -> Unit,
 ) {
@@ -653,12 +795,13 @@ internal fun PlaylistToolbarMenu(
         }
     }
     SongSortToolbarMenu(
-        actions = listOf(
-            firstAction,
+        actions = listOfNotNull(
+            ToolbarMenuItem("批量管理", MiuixIcons.Symbol.SelectAll.toImageVector(), onClick = onEnterMultiSelect),
+            if (tracks.any { it.cloud }) ToolbarMenuItem("批量下载", MiuixIcons.Symbol.Download.toImageVector(), onClick = onBatchDownload) else null,
+            if (!refreshByPull) firstAction else null,
             ToolbarMenuItem(tr("shuffle", "随机播放"), MiuixIcons.Symbol.ConvertFile.toImageVector()) {
                 if (tracks.isNotEmpty()) model.playCollection(tracks, shuffle = true, content = cloud)
             },
-            ToolbarMenuItem(tr("multi_select", "多选"), MiuixIcons.Symbol.SelectAll.toImageVector(), onClick = onEnterMultiSelect),
         ),
         sortOrder = sortOrder,
         onSelectSort = onSelectSort,

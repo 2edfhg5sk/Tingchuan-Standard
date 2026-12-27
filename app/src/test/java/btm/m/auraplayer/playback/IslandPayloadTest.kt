@@ -23,6 +23,42 @@ class IslandPayloadTest {
     )
 
     @Test
+    fun eachLineUsesTheCompletePreLyriconNotificationAndKeepsThePicker() {
+        val config = HyperIslandLyricsConfig(expandedStyle = HyperIslandExpandedStyle.MEDIA_ACTIONS, firstFloat = true)
+        val initial = JSONObject(buildHyperIslandLyricsPayload(config, input)).getJSONObject("param_v2")
+        assertTrue(initial.getBoolean("islandFirstFloat"))
+        repeat(12) { n ->
+            val text = "第" + n + "行"
+            val update = JSONObject(buildHyperIslandLyricsPayload(config, input.copy(summaryText=text))).getJSONObject("param_v2")
+            assertTrue(update.getBoolean("updatable"))
+            assertEquals("reopen", update.getString("reopen"))
+            assertEquals(text, update.getString("ticker"))
+            assertEquals(text, update.getString("aodTitle"))
+            assertEquals(HYPER_ISLAND_PIC_SUMMARY, update.getString("tickerPic"))
+            assertTrue(update.getBoolean("islandFirstFloat"))
+            assertTrue(update.getJSONObject("param_island").toString().contains(text))
+            val buttons = update.getJSONArray("textButton")
+            assertEquals(HYPER_ISLAND_ACTION_NEXT,buttons.getJSONObject(0).getString("action"))
+            assertEquals(HYPER_ISLAND_ACTION_LYRICS,buttons.getJSONObject(1).getString("action"))
+            assertEquals("换源",buttons.getJSONObject(1).getString("actionTitle"))
+        }
+    }
+
+    @Test
+    fun externalLyricChangesDoNotInvalidateTheIsland() {
+        val config = HyperIslandLyricsConfig(enabled = true)
+        val withOutput = config.copy(lyricon = config.lyricon.copy(enabled = true, offsetMs = 500))
+        assertEquals(config, withOutput.notificationConfig())
+        assertTrue(withOutput.lyricon.enabled)
+        for (style in HyperIslandExpandedStyle.entries) {
+            val p = JSONObject(buildHyperIslandLyricsPayload(config.copy(expandedStyle = style), input)).getJSONObject("param_v2")
+            assertFalse(p.getBoolean("islandFirstFloat"))
+            assertEquals(input.summaryText, p.getString("ticker"))
+            assertEquals(720, p.getInt("timeout"))
+        }
+    }
+
+    @Test
     fun payloadKeepsNotificationFallbackWhenFocusPermissionMissing() {
         val payload = JSONObject(buildHyperIslandLyricsPayload(HyperIslandLyricsConfig(), input))
         val param = payload.getJSONObject("param_v2")

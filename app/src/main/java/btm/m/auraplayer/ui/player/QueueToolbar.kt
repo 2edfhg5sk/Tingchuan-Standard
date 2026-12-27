@@ -79,7 +79,7 @@ internal fun QueueToolbar(
     }
     val dynamic = model.playbackMode == ROAMING_PLAYBACK_MODE || model.playbackMode == HEARTBEAT_PLAYBACK_MODE
     fun message(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
-    fun changed() = message(tr("queue_changed", "队列已变化，请重新操作"))
+    fun changed() = model.playbackHint(tr("queue_changed", "队列已变化，请重新操作"))
     fun closeSearch() { focus.clearFocus(); onQuery(null) }
     BackHandler(enabled = query != null) { closeSearch() }
     Row(modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -163,7 +163,7 @@ internal fun QueueToolbar(
         val result = model.editQueue(snapshot, selected, null)
         if (result == null) changed() else {
             onEdit(result)
-            message(tr("queue_removed_n", "已移除 %d 首，可撤销").format(result.removed))
+            model.playbackHint(tr("queue_removed_n", "已移除 %d 首，可撤销").format(result.removed))
         }
     }
     PlaylistNameSheet(naming, name, { name = it.take(80) }, { naming = false }) {

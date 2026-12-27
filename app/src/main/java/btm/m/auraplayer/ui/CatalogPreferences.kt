@@ -555,6 +555,12 @@ internal fun batchSourceRows(
         var choosePolicy by remember { mutableStateOf(false) }
         Preference("匹配与高级设置",
             if(match)"同曲匹配已开启" else "同曲匹配已关闭",!busy){showRoutes=!showRoutes}
+        SettingsHighlightItem("show_playback_hints") {
+            SwitchPreference("播放提示", "关闭后不再弹出匹配、音质、试听、跳过和播放失败等提示。需要确认的操作仍会询问。",
+                model.settings.value.showPlaybackHints, !busy) { enabled ->
+                model.updateSettings { it.copy(showPlaybackHints = enabled) }
+            }
+        }
         if(choosePolicy) CompactActionPanel(true,{choosePolicy=false},"调度策略"){
             RoutePolicy.entries.forEach { option ->
                 Preference(option.label,option.detail,option!=policy,

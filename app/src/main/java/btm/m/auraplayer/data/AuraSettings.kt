@@ -563,6 +563,7 @@ data class Appearance(
     val qqShowVipBadge: Boolean = false,
     val catalogVipBadges: Set<String> = emptySet(),
     val askSourceQuality: Boolean = true,
+    val showPlaybackHints: Boolean = true,
     val localTaste: Boolean = false,
     val localReorder: Boolean = false,
     val mvDefaultQuality: String = "auto",
@@ -908,6 +909,7 @@ class AuraSettings(context: Context) {
             qqShowVipBadge = prefs.getBoolean("qqShowVipBadge", false),
             catalogVipBadges = prefs.getStringSet("catalogVipBadges",emptySet()).orEmpty().toSet(),
             askSourceQuality = prefs.getBoolean("askSourceQuality", true),
+            showPlaybackHints = prefs.getBoolean("showPlaybackHints", prefs.getBoolean("showMatchHint", true)),
             localTaste = prefs.getBoolean("localTaste", false),
             localReorder = prefs.getBoolean("localReorder", false),
             mvDefaultQuality = prefs.getString("mvDefaultQuality", "auto")?.takeIf { it == "auto" || it == "high" || it == "low" } ?: "auto",
@@ -1068,6 +1070,7 @@ class AuraSettings(context: Context) {
             .putBoolean("sodaCloudWriteEnabled", v.sodaCloudWriteEnabled)
             .putBoolean("qqShowVipBadge", v.qqShowVipBadge).putStringSet("catalogVipBadges",v.catalogVipBadges)
             .putBoolean("askSourceQuality", v.askSourceQuality)
+            .putBoolean("showPlaybackHints", v.showPlaybackHints)
             .putBoolean("localTaste", v.localTaste)
             .putBoolean("localReorder", v.localReorder)
             .putString("mvDefaultQuality", v.mvDefaultQuality)

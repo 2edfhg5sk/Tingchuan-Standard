@@ -325,6 +325,16 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
             playerOpen = true
         }
     }
+    val lyricRequest = mainActivity.lyricVersionsRequest
+    var handledLyrics by remember { mutableIntStateOf(0) }
+    LaunchedEffect(lyricRequest, model.current?.key) {
+        if (lyricRequest > handledLyrics && model.current != null) {
+            handledLyrics = lyricRequest
+            playerOpen = true
+            restoreLyricsRequest++
+            model.openLyricVersions()
+        }
+    }
     val mediaPlayerRequest = mainActivity.mediaPlayerRequest
     var handledMediaPlayerRequest by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(mediaPlayerRequest, model.current) {
@@ -917,11 +927,7 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
                                         onDelete = { localConfirmDelete = true },
                                         onAddToQueue = {
                                             if (model.enqueueAll(selectedLocalSongs)) {
-                                                Toast.makeText(
-                                                    context,
-                                                    tr("added_to_queue_count", "已添加 %d 首歌曲到播放队列").format(selectedLocalSongs.size),
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
+                                                model.playbackHint(tr("added_to_queue_count", "已添加 %d 首歌曲到播放队列").format(selectedLocalSongs.size))
                                                 localSelectionMode = false
                                                 localSelectedKeys = emptySet()
                                             }
@@ -1158,6 +1164,7 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
                         },
                     )
                 }
+                btm.m.auraplayer.ui.player.LyricVersionsSheet(model)
                 PresetChangeGuard(model.app.effects)
                 UpdateAvailableDialog(
                     show = pendingUpdate != null,
@@ -1176,7 +1183,7 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
                 AuraNoticeDialog(model.error != null, tr("notice", "提示"), model.error, model::dismissError)
                 ConceptVerifyDialogHost(model)
                 TagReviewHost(model)
-                val issue = model.playbackIssue
+                val issue = model.playbackPrompt
                 AuraConfirmationDialog(
                     show = issue != null && model.error == null && model.qualityPrompt == null,
                     title = issue?.fault?.title.orEmpty(),
@@ -1409,7 +1416,13 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
         needArtwork = nowPlayingConfig.appleMusicArtistArtwork,
         needMotionVideo = page in setOf("collection", "artistInfo") && nowPlayingConfig.artistAnimatedCover,
     )
-    val effectiveCollection = if (collection != null && page in setOf("collection", "artistInfo") && collection.isArtist() &&
+    val recommendationMarks = model.interests.marks
+    val effectiveCollection = if (collection != null && (destination?.recommendationSource != null ||
+        collection.key == "cloud:daily" || collection.key == "cloud:qq:daily" ||
+        (collection.key.endsWith(":batch") || collection.key.startsWith("mix:batch:")) &&
+        listOf("日推", "推荐", "猜你", "私人 FM").any(collection.title::contains))) {
+        remember(collection, recommendationMarks) { collection.copy(songs = collection.songs.recommended(recommendationMarks)) }
+    } else if (collection != null && page in setOf("collection", "artistInfo") && collection.isArtist() &&
         nowPlayingConfig.appleMusicArtistArtwork && !artistCatalogMedia.artworkUrl.isNullOrBlank()
     ) {
         collection.copy(artwork = artistCatalogMedia.artworkUrl)
@@ -1616,7 +1629,7 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
     val cloudTab = cloudKeys.indexOf(btm.m.auraplayer.data.canonicalSource(cloudTabKey) ?: "general").coerceAtLeast(0)
     val playlistVisibleByKey = remember(model.songs) { model.songs.associateBy { it.key } }
     val playlistRawTracks = remember(
-        playlistRevision, playlistPage,
+        playlistRevision, playlistPage, recommendationMarks,
         localPlaylist,
         model.songs,
         playlistCloud?.songs, playlistCloud?.trackScope, editableRef, editableRef?.let { model.isLikes(it) },
@@ -1649,8 +1662,10 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
     val playlistDisplayedTracks = remember(playlistSortedTracks, playlistSearchQuery) {
         filterPlaylistSongs(playlistSortedTracks, playlistSearchQuery)
     }
-    var playlistSelectionMode by remember(effectiveCollection?.key) { mutableStateOf(false) }
-    var playlistSelectedKeys by remember(effectiveCollection?.key) { mutableStateOf<Set<String>>(emptySet()) }
+    var playlistSelectionMode by remember(destination, effectiveCollection?.key) { mutableStateOf(destination?.manageSelection != null) }
+    var playlistSelectedKeys by remember(destination, effectiveCollection?.key) { mutableStateOf(destination?.manageSelection.orEmpty()) }
+    LaunchedEffect(destination) { destination?.manageSelection = null }
+    var downloadSelectionOnly by remember(destination) { mutableStateOf(false) }
     var playlistConfirmDelete by remember(effectiveCollection?.key) { mutableStateOf(false) }
     var playlistDeleting by remember(effectiveCollection?.key) { mutableStateOf(false) }
     var playlistDownloadSheetOpen by remember(effectiveCollection?.key) { mutableStateOf(false) }
@@ -1754,6 +1769,12 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
                     sortOrder = playlistSortOrder,
                     companion = cloudUploadAction,
                     onAddSongs = { playlistAddSongs = true },
+                    onBatchDownload = {
+                        downloadSelectionOnly = playlistSelectionMode && playlistSelectedKeys.isNotEmpty()
+                        playlistDownloadSheetMounted = true
+                        playlistDownloadSheetOpen = true
+                    },
+                    refreshByPull = destination?.recommendationSource != null || playlistCloud?.platformPage is btm.m.auraplayer.data.PlatformPage.Feed,
                     onEnterMultiSelect = {
                         playlistSelectionMode = true
                         playlistSelectedKeys = emptySet()
@@ -1768,9 +1789,8 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
         floatingToolbarPosition = ToolbarPosition.BottomCenter,
         floatingToolbar = {
             if (playlistPage && effectiveCollection != null) {
-                val showDownload = playlistCloud?.playlist?.provider != PROVIDER_QQ &&
-                    (playlistCloud != null || playlistDisplayedTracks.any { it.netease })
-                val downloadEnabled = selectedPlaylistSongs.any { it.netease }
+                val showDownload = remember(playlistDisplayedTracks) { playlistDisplayedTracks.any { it.cloud } }
+                val downloadEnabled = selectedPlaylistSongs.any { it.cloud }
                 val showDelete = playHistoryPage || isLocalUserPlaylist || isOwnedCloudPlaylist
                 SongMultiSelectFloatingToolbar(
                     visible = playlistSelectionMode,
@@ -1787,17 +1807,14 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
                         playlistSelectedKeys = if (allSelected) emptySet() else allKeys
                     },
                     onDownload = {
+                        downloadSelectionOnly = true
                         playlistDownloadSheetMounted = true
                         playlistDownloadSheetOpen = true
                     },
                     onDelete = { playlistConfirmDelete = true },
                     onAddToQueue = {
                         if (model.enqueueAll(selectedPlaylistSongs)) {
-                            Toast.makeText(
-                                detailContext,
-                                tr("added_to_queue_count", "已添加 %d 首歌曲到播放队列").format(selectedPlaylistSongs.size),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            model.playbackHint(tr("added_to_queue_count", "已添加 %d 首歌曲到播放队列").format(selectedPlaylistSongs.size))
                             closePlaylistSelection()
                         }
                     },
@@ -1947,19 +1964,18 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
                 if (playlistDownloadSheetMounted) {
                     BatchDownloadQualitySheet(
                         model = model,
-                        songs = selectedPlaylistSongs,
+                        songs = if (downloadSelectionOnly) selectedPlaylistSongs else playlistDisplayedTracks,
+                        scopeLabel = when {
+                            downloadSelectionOnly -> "已选择"
+                            playlistSearchQuery.isNotBlank() -> "筛选结果"
+                            else -> "当前歌单"
+                        },
+                        pages = playlistCloud?.takeIf { !downloadSelectionOnly && it.trackScope != btm.m.auraplayer.data.TrackScope.DEVICE &&
+                            it.platformPage !is btm.m.auraplayer.data.PlatformPage.Feed },
                         show = playlistDownloadSheetOpen,
                         dismiss = { playlistDownloadSheetOpen = false },
                         onDismissFinished = { if (!playlistDownloadSheetOpen) playlistDownloadSheetMounted = false },
-                        onComplete = { succeeded, failed ->
-                            val message = when {
-                                succeeded > 0 && failed == 0 -> tr("batch_download_started", "已开始下载 %d 首歌曲").format(succeeded)
-                                succeeded > 0 && failed > 0 -> tr("batch_download_partial", "已开始下载 %d 首，%d 首失败").format(succeeded, failed)
-                                else -> tr("download_unavailable", "下载失败，此音质可能需要会员或购买，请选择其他音质重试")
-                            }
-                            Toast.makeText(detailContext, message, Toast.LENGTH_SHORT).show()
-                            if (succeeded > 0) closePlaylistSelection()
-                        },
+                        onQueued = closePlaylistSelection,
                     )
                 }
                 if (playlistAddSheetMounted) {
@@ -2153,6 +2169,8 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
                     appleMusicRecordLabel = catalogAlbumRecordLabel,
                 )
                 else CollectionPage(
+                    standalone = false,
+                    recommendationDestination = destination.takeIf { it.recommendationSource != null || it.cloud?.platformPage is btm.m.auraplayer.data.PlatformPage.Feed },
                     mixed = mixedLikes?.view,
                     model = model,
                     padding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),

@@ -15,6 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import btm.m.auraplayer.AuraViewModel
 import btm.m.auraplayer.data.CommentsClient
+import btm.m.auraplayer.data.voteFor
 import btm.m.auraplayer.data.isCatalog
 import btm.m.auraplayer.data.canBrowseRelease
 import btm.m.auraplayer.data.albumCaption
@@ -51,10 +52,9 @@ import kotlin.math.roundToInt
 @Composable
 internal fun InterestAction(model: AuraViewModel, song: btm.m.auraplayer.data.Song, colors: PlayerExpressiveColors?) {
     val store = model.interests
-    val id = remember(song) { btm.m.auraplayer.data.interestId(song) }
-    val vote = store.marks[id] ?: 0
+    val vote = remember(song, store.marks) { store.marks.voteFor(song) }
     val choices = listOf(1 to "感兴趣", -1 to "不感兴趣", 0 to "未标记")
-    val hint = if (model.settings.value.localTaste) "仅用于本机推荐" else "开启本机个性化后生效"
+    val hint = if (vote < 0) "已从推荐中隐藏" else if (model.settings.value.localTaste) "仅用于本机推荐" else "不感兴趣仍会隐藏"
     SheetDropdown(MiuixIcons.Symbol.Merge.toImageVector(), "推荐偏好",
         choices.first { it.first == vote }.second + " · " + hint,
         DropdownEntry(choices.map { (value, label) ->

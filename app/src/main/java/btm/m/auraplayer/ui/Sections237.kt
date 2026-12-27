@@ -85,7 +85,7 @@ internal object SectionRoutes {
         "audio_blacklist" -> "audio_scan"
         "prefer_lyric_library","lyric_library","prefer_embedded_lyrics" -> "lyrics_source_library"
         "llm_translation","lyric_copy_mode" -> "lyrics_translation_interaction"
-        "floating_lyrics","bluetooth_lyrics","island_lyrics" -> "lyrics_external_display"
+        "floating_lyrics","bluetooth_lyrics","bluetooth_lyrics_stable","island_lyrics" -> "lyrics_external_display"
         "taste_order","local_taste" -> "cloud_taste"
         else -> id.takeIf{it in names}
     }

@@ -146,7 +146,14 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
     }
     val pools = listOf(local.filter { MixRank.source(it) in chosen }, results["netease"].orEmpty().ifEmpty { model.cloudDailySongs },
         results["qq"].orEmpty().ifEmpty { model.qqDailySongs + model.qqNewSongs }, results[KG].orEmpty(), results[QS].orEmpty(),results[BD].orEmpty(),results[KW].orEmpty(), results[KG_APP].orEmpty()).mapIndexed { i, tracks -> if ((listOf("local")+nativeSources)[i] in chosen) tracks else emptyList() }
-    val mix = singles.tracks
+    val marks = model.interests.marks
+    val eligiblePools = remember(pools, marks) { pools.map { it.recommended(marks) } }
+    val mix = remember(singles.tracks, marks, eligiblePools) {
+        val kept = singles.tracks.recommended(marks)
+        if (kept.size == singles.tracks.size) kept else
+            (kept + HomeSingles.mixed(HomeSingles.available(eligiblePools, kept), null, emptyList(), emptyList())).take(25)
+    }
+    val orderedMix = homeOrder(model, mix, retainBatch = true)
     val mixSource = model.singlesSource((listOf("local") + nativeSources).filter { it in chosen }, round,
         mixed = true, reserve = remember(pools) { pools.flatten() })
     val margin = LocalAuraLayout.current.pageMargin
@@ -173,8 +180,8 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
     LaunchedEffect(scope,round,loading,pools.any { it.isNotEmpty() }) {
         singles.loading=loading && !published
         if(!loading && !published) {
-            singles.tracks=if(round==0)model.mixEdition.publish(scope,HomeSingles.mixed(pools,null,emptyList(),emptyList()))
-                else model.mixEdition.refresh(scope,pools,pending)
+            singles.tracks=if(round==0)model.mixEdition.publish(scope,HomeSingles.mixed(eligiblePools,null,emptyList(),emptyList()))
+                else model.mixEdition.refresh(scope,eligiblePools,pending.mapValues { it.value.recommended(marks) })
             published=singles.tracks.isNotEmpty()
             singles.loading=false
         }
@@ -186,7 +193,7 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
         val covers = mutableSetOf<String>()
         fun cover(songs:List<Song>) = songs.firstOrNull { it.artwork.isNotBlank() && covers.add(it.artwork.substringBefore('?')) }?.artwork
             ?: songs.firstOrNull { it.artwork.isNotBlank() }?.artwork.orEmpty()
-        val combined=mix.ifEmpty { HomeSingles.mixed(pools,null,emptyList(),emptyList()) }
+        val combined=orderedMix.ifEmpty { mix.ifEmpty { HomeSingles.mixed(eligiblePools,null,emptyList(),emptyList()) } }
         if(combined.isNotEmpty()) add(CloudSpotlightCard("mix", "为你合选", "推荐合集", cover(combined),
             { model.openRecommendations(MusicCollection("mix:batch:推荐合集", "推荐合集", "", combined,
                 pickerCover("", combined)), mixSource) }, { model.playRecommendations(combined, -1, mixSource) }))
@@ -196,7 +203,7 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
                 "qq" -> model.qqDailySongs
                 QS -> sodaToday?.songs.orEmpty()
                 else -> dailyRows[id].orEmpty()
-            }
+            }.recommended(marks)
             val title=dailyCardTitle(id)
             val name=sourceLabel(id)
             val loggedIn=when(id) {
@@ -250,7 +257,7 @@ internal fun MixHome(model: AuraViewModel, padding: PaddingValues, top: Dp, open
                     }
                 }
                 "singles" -> item(section) {
-                    CloudSinglesSection(model, singles, source = mixSource, horizontalPadding = inset, accentOverride = theme?.takeIf { it.isCustom }?.accent,
+                    CloudSinglesSection(model, singles, source = mixSource, displayTracks = mix, horizontalPadding = inset, accentOverride = theme?.takeIf { it.isCustom }?.accent,
                         sectionTitle = "跨平台精选", showSources = true)
                     if (personalized && mix.isNotEmpty()) LocalEditionSection(model,
                         (listOf("local") + nativeSources).filter { it in chosen }, pools.flatten() + mix + radios.flatMap { it.songs },

@@ -90,6 +90,8 @@ import com.kyant.shapes.RoundedCornerStyle
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Download
+import top.yukonga.miuix.kmp.icon.symbol.SelectAll
 import top.yukonga.miuix.kmp.icon.symbol.Search
 import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
@@ -1646,6 +1648,8 @@ internal fun CollectionPage(
     onEnterSelection: (Song) -> Unit = {},
     onToggleSelect: (Song) -> Unit = {},
     onResetSortToDefault: () -> Unit = {},
+    standalone: Boolean = true,
+    recommendationDestination: CollectionDestination? = null,
 ) {
     val revision = model.history.revision
     val isHistory = btm.m.auraplayer.data.isPlayHistory(collection.key)
@@ -1664,7 +1668,7 @@ internal fun CollectionPage(
     val workshopState by model.app.workshop.state.collectAsState()
     val visibleByKey = remember(model.songs) { model.songs.associateBy { it.key } }
     val accountList = cloud?.let { model.playlistRef(it) }
-    val rawTracks = remember(accountList, accountList?.let { model.isLikes(it) }, collection.key, localPlaylist, revision, model.songs, cloud?.songs, cloud?.trackScope, collection.songs, visibleByKey, workshopState.installed) {
+    val rawTracks = remember(accountList, accountList?.let { model.isLikes(it) }, collection.key, localPlaylist, revision, model.songs, cloud?.songs, cloud?.trackScope, collection.songs, visibleByKey, workshopState.installed, model.interests.marks) {
         if (collection.key == "favorites") model.deviceFavorites()
         else if (localPlaylist != null) {
             model.localPlaylistTracks(localPlaylist)
@@ -1884,6 +1888,11 @@ internal fun CollectionPage(
     val bottomExtra = if (selectionMode) 76.dp else 0.dp
     val isDraggingOrSettling = canReorder && (draggingKey != null || settlingKey != null)
     val displayTracks = if (isDraggingOrSettling) orderedTracks else filteredTracks
+    var batchOpen by remember(collection.key) { mutableStateOf(false) }
+    var batchMounted by remember(collection.key) { mutableStateOf(false) }
+    if (batchMounted) BatchDownloadQualitySheet(model, displayTracks, batchOpen,
+        dismiss = { batchOpen = false }, onDismissFinished = { if (!batchOpen) batchMounted = false },
+        scopeLabel = "当前歌单")
     val pullToRefreshState = rememberPullToRefreshState()
     var isRefreshing by remember(collection.key) { mutableStateOf(false) }
     // Window-space anchors for the pull-to-refresh stretch effect. Written during layout and
@@ -1899,6 +1908,9 @@ internal fun CollectionPage(
         try {
             when {
                 mixed != null -> mixed.refresh()
+                recommendationDestination != null -> {
+                    if (model.refreshRecommendationPage(recommendationDestination)) listState.scrollToItem(0)
+                }
                 cloud != null -> {
                     model.refreshCloudSongs()
                     snapshotFlow { model.cloudCollection?.loading == true }.first { !it }
@@ -1976,6 +1988,17 @@ internal fun CollectionPage(
                     onPlay = { model.playCollection(displayTracks, content = if (filtering) null else cloud) },
                     onShuffle = { model.playCollection(displayTracks, content = if (filtering) null else cloud, shuffle = true) },
                 )
+                if (standalone) Box(Modifier.align(Alignment.TopEnd).padding(top = activeTopPadding + 6.dp, end = pageMargin)) {
+                    MochiToolbarMenu(actions = buildList {
+                        add(ToolbarMenuItem("批量管理", MiuixIcons.Symbol.SelectAll.toImageVector()) {
+                            model.openBatchManagement(collection.copy(songs = displayTracks))
+                        })
+                        if (displayTracks.any { it.cloud }) add(ToolbarMenuItem("批量下载", MiuixIcons.Symbol.Download.toImageVector()) {
+                            batchMounted = true
+                            batchOpen = true
+                        })
+                    })
+                }
                 }
             }
             if (extraActions != null) item("collection_tools") { extraActions() }
@@ -2033,7 +2056,7 @@ internal fun CollectionPage(
                                 if (selectionMode) onToggleSelect(song)
                                 else model.playCollection(displayTracks, index, if (filtering) null else cloud)
                             },
-                            onLongPress = { onEnterSelection(song) },
+                            onLongPress = { if (standalone) model.openBatchManagement(collection.copy(songs = displayTracks), song) else onEnterSelection(song) },
                         )
                     }
                 }
@@ -2199,7 +2222,7 @@ internal fun CollectionPage(
                             selectionMode = selectionMode,
                             selected = song.key in selectedKeys,
                             showDragHandle = true,
-                            onLongPress = { onEnterSelection(song) },
+                            onLongPress = { if (standalone) model.openBatchManagement(collection.copy(songs = displayTracks), song) else onEnterSelection(song) },
                             dragHandleModifier = handleDragModifier,
                             originLabel = playlistOrigin(song,cloudKeys,localKeys),
                         )
@@ -2223,7 +2246,7 @@ internal fun CollectionPage(
                     selectionMode = selectionMode,
                     selectedKeys = selectedKeys,
                     onToggleSelect = onToggleSelect,
-                    onLongPress = onEnterSelection,
+                    onLongPress = { if (standalone) model.openBatchManagement(collection.copy(songs = displayTracks), it) else onEnterSelection(it) },
                 )
             }
             if (cloud != null && cloud.platformPage is PlatformPage.Feed && !filtering && !cloud.hasMore && !cloud.loading) {

@@ -1722,7 +1722,7 @@ internal fun DiscoverySettingsPage(model:AuraViewModel, padding:PaddingValues, o
             Group(tr("cloud_taste", "本机推荐与排序")) {
                 SettingRows("DiscoverySettingsPage.cloud_taste") {
                     field("label_149cec5e8", "本机个性化推荐") { rowTitle ->
-                        SwitchPreference(rowTitle, "根据收听记录、本地与已同步的云端收藏、兴趣标记推荐歌曲。未开启首页排序时，单独显示「本机推荐」。", value.localTaste, true) { enabled ->
+                        SwitchPreference(rowTitle, "根据完整收听、重复播放和收藏推荐。标为不感兴趣的歌曲会从推荐中隐藏，普通歌单和搜索仍可找到。", value.localTaste, true) { enabled ->
                             model.updateSettings { it.copy(localTaste = enabled, localReorder = enabled && it.localReorder) }
                         }
                     }

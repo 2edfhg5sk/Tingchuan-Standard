@@ -693,6 +693,10 @@ internal fun buildSettingsSearchEntries(
                 title = "调度策略", path = listOf(workshopTitle, "匹配与高级设置"),
                 keywords = listOf("仅音源", "音源调度策略", "音源优先", "平台优先", "智能调度", "跨平台同曲匹配"),
                 target = SettingsSearchTarget.Route("aura_workshop")))
+            add(SettingsSearchEntry(id = "show_playback_hints", category = SettingsSearchCategory.FEATURES,
+                title = "播放提示", path = listOf(workshopTitle, "本地", "播放偏好"),
+                keywords = listOf("正在尝试同版本录音", "同版本录音提示", "播放时的所有提示", "同曲匹配", "匹配提示", "关闭提示", "音质提示", "试听提示", "跳过提示", "播放失败"),
+                target = SettingsSearchTarget.Route("aura_workshop")))
             add(SettingsSearchEntry(id = "ask_source_quality", category = SettingsSearchCategory.FEATURES,
                 title = "切换音源前询问", path = listOf(workshopTitle), keywords = listOf("音质", "提示", "不再询问", "音源", "跨平台同曲匹配", "歌词匹配"),
                 target = SettingsSearchTarget.Route("aura_workshop")))
@@ -1072,9 +1076,9 @@ internal fun buildSettingsSearchEntries(
                 id = "bluetooth_lyrics",
                 category = SettingsSearchCategory.PLAYBACK,
                 title = tr("bluetooth_lyrics", "蓝牙歌词"),
-                summary = tr("bluetooth_lyrics_summary", "在支持的蓝牙车机或音响上，通过歌曲标题栏同步显示当前歌词"),
+                summary = "蓝牙歌词网页、车机标题同步与蓝牙歌词防跳动",
                 path = listOf(lyricsTitle, tr("lyrics_group_external_lyrics", "桌面与系统歌词")),
-                keywords = listOf(playback, lyricsTitle, "bluetooth", "avrcp", "蓝牙", "车机"),
+                keywords = listOf(playback, lyricsTitle, "bluetooth", "avrcp", "蓝牙", "车机", "蓝牙歌词防跳动", "灵动岛闪烁", "保持歌名"),
                 target = SettingsSearchTarget.Route("lyrics_settings"),
             ),
         )
