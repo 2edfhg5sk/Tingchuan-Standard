@@ -72,7 +72,6 @@ import androidx.compose.ui.unit.*
 import btm.m.auraplayer.AuraViewModel
 import btm.m.auraplayer.R
 import btm.m.auraplayer.data.*
-import btm.m.auraplayer.download.downloadResults
 import btm.m.auraplayer.ui.navigation.InteractiveHighlight
 import btm.m.auraplayer.ui.player.findCachedArtworkMemoryEntry
 import coil3.SingletonImageLoader
@@ -885,18 +884,22 @@ fun SongsPage(
 }
 
 @Composable
-internal fun DownloadedMusicPage(model: AuraViewModel, padding: PaddingValues) {
+internal fun DownloadedMusicPage(model: AuraViewModel, padding: PaddingValues, selection: DeviceSongSelection,
+                                 songs: List<Song>, query: String, onQuery: (String) -> Unit,
+                                 byTitle: Boolean, toggleOrder: () -> Unit) {
     val all = model.downloadedSongs
-    var query by rememberSaveable { mutableStateOf("") }
     var expanded by rememberSaveable { mutableStateOf(false) }
-    var byTitle by rememberSaveable { mutableStateOf(false) }
-    val songs = remember(all, query, byTitle) { downloadResults(all, query, byTitle) }
     val columns = LocalAuraLayout.current.listColumns
     val state = rememberLazyListState()
     LaunchedEffect(model) { model.refreshDownloadedSongs() }
     LaunchedEffect(query, byTitle) { if (state.firstVisibleItemIndex > 0) state.scrollToItem(0) }
     val layoutStudio1=rememberStudio()
-    StudioColumn(pageContentModifier(), state = state, contentPadding = padding) {
+    val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
+    val listPadding = if (!selection.active) padding else PaddingValues(
+        start = padding.calculateStartPadding(direction), top = padding.calculateTopPadding(),
+        end = padding.calculateEndPadding(direction), bottom = padding.calculateBottomPadding() + 76.dp,
+    )
+    StudioColumn(pageContentModifier(), state = state, contentPadding = listPadding) {
         studioList(layoutStudio1,"downloads"){
         item("transfers") { Column { TransferPanel(model) } }
         item("downloadOrder") {
@@ -904,7 +907,7 @@ internal fun DownloadedMusicPage(model: AuraViewModel, padding: PaddingValues) {
             val order = if (byTitle) "歌名排序" else "最近下载优先"
             SeamlessCard(Modifier.fillMaxWidth().padding(vertical = 10.dp), cornerRadius = 26.dp, insideMargin = PaddingValues(0.dp)) {
                 Preference("已下载 · $count 首", if (all.size <= 1) "本机已保存的音乐" else "$order · 点击切换排序", all.size > 1) {
-                    byTitle = !byTitle
+                    toggleOrder()
                 }
             }
         }
@@ -912,7 +915,7 @@ internal fun DownloadedMusicPage(model: AuraViewModel, padding: PaddingValues) {
             // Inline search is part of the layer captured for the toolbar. Sampling it here
             // creates a RenderNode cycle, including on the expanded cancel button.
             CompositionLocalProvider(LocalToolbarBackdrop provides null) {
-                PlaylistHeaderSearchBar(query, expanded, { query = it }, { expanded = it }, { expanded = false },
+                PlaylistHeaderSearchBar(query, expanded, onQuery, { expanded = it }, { expanded = false },
                     placeholder = "搜索已下载的歌曲、歌手、专辑或文件名")
             }
         }
@@ -921,7 +924,9 @@ internal fun DownloadedMusicPage(model: AuraViewModel, padding: PaddingValues) {
         } else if (all.isNotEmpty() && songs.isEmpty()) {
             item { EmptyState("没有匹配的下载", "请更换关键词或清空搜索") }
         }
-        songRows(songs, model, columns, savedDetails = model.savedAudioDetails)
+        songRows(songs, model, columns, savedDetails = model.savedAudioDetails,
+            selectionMode = selection.active, selectedKeys = selection.keys,
+            onToggleSelect = selection::toggle, onLongPress = selection::startWith)
         }
     }
 }

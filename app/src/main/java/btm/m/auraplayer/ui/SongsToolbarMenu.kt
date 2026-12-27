@@ -33,13 +33,13 @@ internal fun SongsToolbarMenu(
 ) {
     SongSortToolbarMenu(
         actions = listOf(
+            ToolbarMenuItem("批量管理", MiuixIcons.Symbol.SelectAll.toImageVector(), onClick = onEnterMultiSelect),
             ToolbarMenuItem(tr("refresh", "刷新"), MiuixIcons.Symbol.Refresh.toImageVector(), onClick = model::refreshLibrary),
             ToolbarMenuItem(tr("shuffle", "随机播放"), MiuixIcons.Symbol.ConvertFile.toImageVector()) {
                 val songs = model.sortedSongs
                 if (songs.isNotEmpty()) model.play(songs, shuffle = true)
             },
             ToolbarMenuItem("扫描与排除目录", MiuixIcons.Symbol.Sort1.toImageVector(), onClick = onFolders),
-            ToolbarMenuItem(tr("multi_select", "多选"), MiuixIcons.Symbol.SelectAll.toImageVector(), onClick = onEnterMultiSelect),
         ),
         sortOrder = model.songSort.order,
         onSelectSort = model::sortSongs,

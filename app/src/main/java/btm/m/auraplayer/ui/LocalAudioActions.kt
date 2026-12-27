@@ -11,7 +11,6 @@ import androidx.compose.runtime.*
 import androidx.lifecycle.viewModelScope
 import btm.m.auraplayer.AuraViewModel
 import btm.m.auraplayer.data.*
-import btm.m.auraplayer.download.MusicDownloads
 import kotlinx.coroutines.*
 
 @Composable internal fun AudioFileActions(model:AuraViewModel,song:Song,dismiss:()->Unit) {
@@ -22,10 +21,8 @@ import kotlinx.coroutines.*
         if(uri.scheme!="content" || uri.authority!=MediaStore.AUTHORITY) return
         val trash=rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
             if(result.resultCode==Activity.RESULT_OK) {
-                val prefs=MusicDownloads.completedPreferences(app)
-                val edit=prefs.edit()
-                prefs.all.forEach { (key,v) -> if(runCatching { org.json.JSONObject(v.toString()).optString("uri") }.getOrNull()==song.uri) edit.remove(key) }
-                edit.apply();model.refreshDownloadedSongs();model.refreshLibrary();dismiss()
+                model.deviceFilesTrashed(setOf(song.uri))
+                dismiss()
             }
         }
         Preference("移到系统回收站",song.fileName.ifBlank { song.title }) {

@@ -97,6 +97,7 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop as rememberMiuixLayerBac
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.SelectAll
 import top.yukonga.miuix.kmp.icon.symbol.Settings
 import top.yukonga.miuix.kmp.icon.symbol.UploadCloud
 import top.yukonga.miuix.kmp.icon.symbol.CloudFill
@@ -447,25 +448,18 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
     var homeSidebarDragProgress by remember { mutableStateOf<Float?>(null) }
     var bannerOverviewRequest by remember { mutableStateOf<BannerOverviewRequest?>(null) }
     var bannerOverviewProgress by remember { mutableFloatStateOf(0f) }
-    var localSelectionMode by remember { mutableStateOf(false) }
-    var localSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var localConfirmDelete by remember { mutableStateOf(false) }
-    var localPlaylistSheetOpen by remember { mutableStateOf(false) }
-    var localPlaylistSheetMounted by remember { mutableStateOf(false) }
+    val localSelection = remember { DeviceSongSelection() }
     LaunchedEffect(selected) {
         snapshotFlow { selected.intValue }.collect { tab ->
             AppJournal.activity("TAB", tab.toString())
             if (tab != 0 && homeSidebarOpen) homeSidebarOpen = false
-            if (tab != 2 && localSelectionMode) {
-                localSelectionMode = false
-                localSelectedKeys = emptySet()
-            }
+            if (tab != 2 && localSelection.active) localSelection.close()
         }
     }
     LaunchedEffect(settings.homeSidebar.enabled) {
         if (!settings.homeSidebar.enabled) homeSidebarOpen = false
     }
-    val localSelectionActive by remember { derivedStateOf { localSelectionMode && selected.intValue == 2 } }
+    val localSelectionActive by remember { derivedStateOf { localSelection.active && selected.intValue == 2 } }
     val page = pages.lastOrNull()
     // Every page can fold. A credential page uses the same motion with a tinted silhouette.
     SideEffect { mainActivity.capsulePage = CapsuleMotion.allowPageImage(page) }
@@ -473,8 +467,7 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
     // The live button samples the shell backdrop, which already contains the destination.
     val searchButtonSource = remember { SeamlessSource(bounds = { searchButtonBounds }) }
     BackHandler(enabled = page == null && localSelectionActive && !playerOpen) {
-        localSelectionMode = false
-        localSelectedKeys = emptySet()
+        localSelection.close()
     }
     val open: (String) -> Unit = { requested ->
         val catalog = btm.m.auraplayer.data.canonicalCatalogRoute(requested)
@@ -880,8 +873,7 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
                                 } else null
                                 if (showSongsMenu) {
                                     SongsToolbarMenu(model, companion = settingsAction, onFolders = { open("scan_settings") }) {
-                                        localSelectionMode = true
-                                        localSelectedKeys = emptySet()
+                                        localSelection.start()
                                     }
                                 } else if (tab in 0..1 && !settings.cloudDisabled) {
                                     val ws by model.app.workshop.state.collectAsState()
@@ -903,51 +895,7 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
                             floatingToolbarPosition = ToolbarPosition.BottomCenter,
                             floatingToolbar = {
                                 if (tab == 2) {
-                                    val localSongs = model.sortedSongs
-                                    val selectedLocalSongs = remember(localSongs, localSelectedKeys) {
-                                        if (localSelectedKeys.isEmpty()) emptyList()
-                                        else localSongs.filter { it.key in localSelectedKeys }
-                                    }
-                                    SongMultiSelectFloatingToolbar(
-                                        visible = localSelectionMode,
-                                        hasTracks = localSongs.isNotEmpty(),
-                                        selectedCount = selectedLocalSongs.size,
-                                        showDownload = false,
-                                        downloadEnabled = false,
-                                        showDelete = true,
-                                        deleteAsHide = true,
-                                        busy = false,
-                                        bottomPadding = localToolbarBottomPadding,
-                                        onSelectAll = {
-                                            val allKeys = localSongs.mapTo(linkedSetOf()) { it.key }
-                                            val allSelected = allKeys.isNotEmpty() && allKeys.all { it in localSelectedKeys }
-                                            localSelectedKeys = if (allSelected) emptySet() else allKeys
-                                        },
-                                        onDownload = {},
-                                        onDelete = { localConfirmDelete = true },
-                                        onAddToQueue = {
-                                            if (model.enqueueAll(selectedLocalSongs)) {
-                                                model.playbackHint(tr("added_to_queue_count", "已添加 %d 首歌曲到播放队列").format(selectedLocalSongs.size))
-                                                localSelectionMode = false
-                                                localSelectedKeys = emptySet()
-                                            }
-                                        },
-                                        onAddToPlaylist = {
-                                            localPlaylistSheetMounted = true
-                                            localPlaylistSheetOpen = true
-                                        },
-                                        onUpload = if (model.showLocalCloudUpload) ({
-                                            if (model.uploadLocalSongsToNetease(selectedLocalSongs)) {
-                                                localSelectionMode = false
-                                                localSelectedKeys = emptySet()
-                                            }
-                                        }) else null,
-                                        uploadEnabled = selectedLocalSongs.isNotEmpty() && model.neteaseCloudUploadProgress == null,
-                                        onClose = {
-                                            localSelectionMode = false
-                                            localSelectedKeys = emptySet()
-                                        },
-                                    )
+                                    DeviceSongToolbar(model, localSelection, model.sortedSongs, localToolbarBottomPadding, allowHide = true)
                                 }
                             },
                         ) { padding, _ ->
@@ -1023,19 +971,10 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
                                     onLocated = { localReturnKey = null },
                                     padding = contentPadding,
                                     requestPermission = requestPermission,
-                                    selectionMode = localSelectionMode,
-                                    selectedKeys = localSelectedKeys,
-                                    onEnterSelection = { song ->
-                                        localSelectionMode = true
-                                        localSelectedKeys = localSelectedKeys + song.key
-                                    },
-                                    onToggleSelect = { song ->
-                                        localSelectedKeys = if (song.key in localSelectedKeys) {
-                                            localSelectedKeys - song.key
-                                        } else {
-                                            localSelectedKeys + song.key
-                                        }
-                                    },
+                                    selectionMode = localSelection.active,
+                                    selectedKeys = localSelection.keys,
+                                    onEnterSelection = localSelection::startWith,
+                                    onToggleSelect = localSelection::toggle,
                                 ) { secondary ->
                                     open(
                                         when (secondary) {
@@ -1211,40 +1150,7 @@ private fun AuraShell(model: AuraViewModel, onEnterOobe: () -> Unit = {}) {
                             openPage = open)
                     }
                 } }
-                val activeLocalSelectedSongs = remember(model.sortedSongs, localSelectedKeys) {
-                    model.sortedSongs.filter { it.key in localSelectedKeys }
-                }
-                BatchDeleteConfirmDialog(
-                    show = localConfirmDelete && activeLocalSelectedSongs.isNotEmpty(),
-                    title = tr("batch_block_songs_title", "屏蔽选中的 %d 首歌曲？").format(activeLocalSelectedSongs.size),
-                    summary = tr(
-                        "batch_block_songs_summary",
-                        "屏蔽后这些歌曲将不会在本地音乐库中显示，你可以在“设置 - 音频 - 扫描 - 已屏蔽的歌曲”中随时取消屏蔽。",
-                    ),
-                    confirmLabel = tr("block_song_confirm_action", "屏蔽"),
-                    onDismiss = { localConfirmDelete = false },
-                    onConfirm = {
-                        model.blockSongs(activeLocalSelectedSongs)
-                        localConfirmDelete = false
-                        localSelectionMode = false
-                        localSelectedKeys = emptySet()
-                    },
-                )
-                if (localPlaylistSheetMounted) {
-                    CompositionLocalProvider(LocalDialogBackdrop provides backdrop) {
-                        BatchPlaylistPickerSheet(
-                            model = model,
-                            songs = activeLocalSelectedSongs,
-                            show = localPlaylistSheetOpen,
-                            dismiss = { localPlaylistSheetOpen = false },
-                            onDismissFinished = { if (!localPlaylistSheetOpen) localPlaylistSheetMounted = false },
-                            onCompleted = {
-                                localSelectionMode = false
-                                localSelectedKeys = emptySet()
-                            },
-                        )
-                    }
-                }
+                DeviceSongDialogs(model, localSelection, model.sortedSongs)
                 }
                 IosUsbVolumeHud(
                     effects = model.app.effects,
@@ -1596,6 +1502,13 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
         return
     }
     val detailContext = LocalContext.current
+    val downloadSelection = if (page == "downloads") remember { DeviceSongSelection() } else null
+    var downloadQuery by rememberSaveable { mutableStateOf("") }
+    var downloadsByTitle by rememberSaveable { mutableStateOf(false) }
+    val downloadRows = if (downloadSelection != null) remember(model.downloadedSongs, downloadQuery, downloadsByTitle) {
+        btm.m.auraplayer.download.downloadResults(model.downloadedSongs, downloadQuery, downloadsByTitle)
+    } else emptyList()
+    BackHandler(enabled = isActive && downloadSelection?.active == true) { downloadSelection?.close() }
     val playlistPage = page == "collection" && !catalog && effectiveCollection != null
     val playHistoryPage = playlistPage && effectiveCollection?.key?.let { btm.m.auraplayer.data.isPlayHistory(it) } == true
     val playlistSearchSupported = playlistPage
@@ -1718,7 +1631,7 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
             selectCloudUploadFiles.launch(arrayOf("audio/*"))
         }
     } else null
-    AppPage(title, back, showLargeTitle = page != "about" && page != "collection" && page != "platform_explore" && (!catalog || page in setOf("artistSongs", "artistAlbums", "artistSingles")),
+    AppPage(title, if (downloadSelection?.active == true) ({ downloadSelection.close() }) else back, showLargeTitle = page != "about" && page != "collection" && page != "platform_explore" && (!catalog || page in setOf("artistSongs", "artistAlbums", "artistSingles")),
         largeTitleEnd = if(page=="directory" && model.directory?.artists==true) { { ArtistSplitControl(model) } } else null,
         actions = {
             if (page == "cloud_report") {
@@ -1759,6 +1672,16 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
                         ) { workshopRefreshNonce++ }
                     },
                 )
+            } else if (downloadSelection != null) {
+                MochiToolbarMenu(actions = listOf(
+                    ToolbarMenuItem("批量管理", MiuixIcons.Symbol.SelectAll.toImageVector()) {
+                        keyboard?.hide()
+                        downloadSelection.start()
+                    },
+                    ToolbarMenuItem(tr("refresh", "刷新"), MiuixIcons.Symbol.Refresh.toImageVector()) {
+                        model.refreshDownloadedSongs()
+                    },
+                ))
             } else if (playlistPage && effectiveCollection != null) {
                 PlaylistToolbarMenu(
                     model = model,
@@ -1788,7 +1711,9 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
         toolbarActionsInset = if (cloudUploadAction != null || page == "aura_workshop") MochiToolbarGroupTitleInset else 64.dp,
         floatingToolbarPosition = ToolbarPosition.BottomCenter,
         floatingToolbar = {
-            if (playlistPage && effectiveCollection != null) {
+            if (downloadSelection != null) {
+                DeviceSongToolbar(model, downloadSelection, downloadRows, playlistToolbarBottomPadding)
+            } else if (playlistPage && effectiveCollection != null) {
                 val showDownload = remember(playlistDisplayedTracks) { playlistDisplayedTracks.any { it.cloud } }
                 val downloadEnabled = selectedPlaylistSongs.any { it.cloud }
                 val showDelete = playHistoryPage || isLocalUserPlaylist || isOwnedCloudPlaylist
@@ -1930,7 +1855,9 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
         useLegacyTopBarBackdrop = page == "about",
         topBarTint = catalogTopBarTint ?: playlistHeroTheme?.topBarTint,
         overlay = {
-            if (playlistPage && effectiveCollection != null) {
+            if (downloadSelection != null) {
+                DeviceSongDialogs(model, downloadSelection, downloadRows)
+            } else if (playlistPage && effectiveCollection != null) {
                 val backdrop = LocalDialogBackdrop.current
                 BatchDeleteConfirmDialog(
                     show = playlistConfirmDelete && selectedPlaylistSongs.isNotEmpty(),
@@ -2071,7 +1998,14 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
             "cloud_report" -> NeteaseListenReportPage(model, contentPadding, reportTab, reportRefreshNonce) { open("login") }
             "cloud_purchased" -> CloudPurchasedPage(model, contentPadding, purchasedTab, isQq = false)
             "qq_purchased" -> CloudPurchasedPage(model, contentPadding, qqPurchasedTab, isQq = true)
-            "downloads" -> DownloadedMusicPage(model, contentPadding)
+            "downloads" -> if (downloadSelection != null) DownloadedMusicPage(
+                model, contentPadding, downloadSelection, downloadRows, downloadQuery,
+                onQuery = { value ->
+                    if (value != downloadQuery) downloadSelection.resetKeys()
+                    downloadQuery = value
+                },
+                byTitle = downloadsByTitle, toggleOrder = { downloadsByTitle = !downloadsByTitle },
+            )
             "audio_effects" -> AudioEffectsPage(contentPadding, isActive, open)
             "effect_library" -> PresetLibraryPage(contentPadding, presetTab, open)
             "effect_custom" -> CustomEffectsPage(contentPadding)

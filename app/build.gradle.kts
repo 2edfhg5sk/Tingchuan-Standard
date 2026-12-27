@@ -57,8 +57,8 @@ android {
         applicationId = "app.tingchuan.player"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1021050
-        versionName = "1.4.78"
+        versionCode = 1021051
+        versionName = "1.4.79"
         buildConfigField("String", "BUILD_DATE", "\"$buildDate\"")
         val updateChannelOverride = (project.findProperty("updateChannel") as String?).orEmpty().trim()
         buildConfigField("String", "UPDATE_CHANNEL", "\"$updateChannelOverride\"")

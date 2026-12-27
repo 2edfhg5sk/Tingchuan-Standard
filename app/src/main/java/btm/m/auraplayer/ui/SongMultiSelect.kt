@@ -94,7 +94,7 @@ internal fun SongMultiSelectFloatingToolbar(
     showDownload: Boolean,
     downloadEnabled: Boolean,
     showDelete: Boolean,
-    deleteAsHide: Boolean = false,
+    onHide: (() -> Unit)? = null,
     busy: Boolean,
     bottomPadding: Dp,
     onSelectAll: () -> Unit,
@@ -142,6 +142,15 @@ internal fun SongMultiSelectFloatingToolbar(
                             )
                         }
                     }
+                    if (onHide != null) {
+                        IconButton(
+                            enabled = selectedCount > 0 && !busy,
+                            onClick = onHide,
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Icon(MiuixIcons.Symbol.Hide.toImageVector(), "仅在本地隐藏", Modifier.size(24.dp))
+                        }
+                    }
                     if (showDelete) {
                         IconButton(
                             enabled = selectedCount > 0 && !busy,
@@ -149,8 +158,8 @@ internal fun SongMultiSelectFloatingToolbar(
                             modifier = Modifier.size(44.dp),
                         ) {
                             Icon(
-                                if (deleteAsHide) MiuixIcons.Symbol.Hide.toImageVector() else MiuixIcons.Symbol.Delete.toImageVector(),
-                                if (deleteAsHide) tr("block_song", "屏蔽该歌曲") else tr("delete", "删除"),
+                                MiuixIcons.Symbol.Delete.toImageVector(),
+                                tr("delete", "删除"),
                                 Modifier.size(24.dp),
                                 tint = if (selectedCount > 0 && !busy) {
                                     Color(0xFFD32F2F)

@@ -3384,11 +3384,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         blockSongs(listOf(song))
     }
 
-    fun blockSongs(tracks: List<Song>) {
-        val targets = tracks.filter { !it.cloud && it.uri.isNotBlank() }.distinctBy { it.uri }
-        if (targets.isEmpty()) return
-        val targetUris = targets.mapTo(hashSetOf()) { it.uri }
-        val targetKeys = targets.mapTo(hashSetOf()) { it.key }
+    internal fun removeDeviceAudioFromLists(targetUris: Set<String>) {
+        val targetKeys = targetUris.mapTo(hashSetOf()) { "local:$it" }
         songs = songs.filterNot { it.uri in targetUris }
         updateSortedSongs()
         searchResults = searchResults.filterNot { !it.cloud && it.uri in targetUris }
@@ -3399,6 +3396,12 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                 if (player.getMediaItemAt(index).mediaId in targetKeys) player.removeMediaItem(index)
             }
         }
+    }
+
+    fun blockSongs(tracks: List<Song>) {
+        val targets = tracks.filter { !it.cloud && it.uri.isNotBlank() }.distinctBy { it.uri }
+        if (targets.isEmpty()) return
+        removeDeviceAudioFromLists(targets.mapTo(hashSetOf()) { it.uri })
         viewModelScope.launch {
             val updated = withContext(Dispatchers.IO) {
                 var latest: List<BlockedSong>? = null
