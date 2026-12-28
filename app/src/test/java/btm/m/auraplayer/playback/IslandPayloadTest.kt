@@ -23,7 +23,7 @@ class IslandPayloadTest {
     )
 
     @Test
-    fun eachLineUsesTheCompletePreLyriconNotificationAndKeepsThePicker() {
+    fun firstPostUsesTheCompletePreLyriconNotificationAndKeepsThePicker() {
         val config = HyperIslandLyricsConfig(expandedStyle = HyperIslandExpandedStyle.MEDIA_ACTIONS, firstFloat = true)
         val initial = JSONObject(buildHyperIslandLyricsPayload(config, input)).getJSONObject("param_v2")
         assertTrue(initial.getBoolean("islandFirstFloat"))
@@ -55,6 +55,23 @@ class IslandPayloadTest {
             assertFalse(p.getBoolean("islandFirstFloat"))
             assertEquals(input.summaryText, p.getString("ticker"))
             assertEquals(720, p.getInt("timeout"))
+        }
+    }
+
+    @Test
+    fun updatesNeverRequestRepeatedEntranceAndStillCarryCurrentLyrics() {
+        for (style in HyperIslandExpandedStyle.entries) {
+            val config = HyperIslandLyricsConfig(expandedStyle = style, firstFloat = true)
+            repeat(12) { index ->
+                val text = "第"+index+"行"
+                val update = JSONObject(buildHyperIslandLyricsPayload(config,
+                    input.copy(summaryText = text, progressPercent = index), continuing = true)).getJSONObject("param_v2")
+                assertTrue(update.getBoolean("updatable"))
+                assertFalse(update.getBoolean("islandFirstFloat"))
+                for (key in listOf("reopen", "ticker", "tickerPic")) assertFalse(update.has(key))
+                assertEquals(text, update.getString("aodTitle"))
+                assertTrue(update.getJSONObject("param_island").toString().contains(text))
+            }
         }
     }
 

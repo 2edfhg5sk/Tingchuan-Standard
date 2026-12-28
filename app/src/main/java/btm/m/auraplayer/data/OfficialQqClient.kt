@@ -282,11 +282,16 @@ internal class OfficialQqClient(
         return data
     }
 
-    /** Desktop song lists use type 3, not the custom endpoint's type 2. */
+    /** Mobile song lists use type 3, not the custom endpoint's type 2. */
     internal fun playlistSearch(query: String, page: Int, size: Int): CloudPage<MusicSearchHit> {
-        val data = catalogRequest("music.search.SearchCgiService", "DoSearchForQQMusicDesktop",
-            mapOf("grp" to 0, "num_per_page" to size, "page_num" to page, "query" to query, "search_type" to 3))
-        val rows = data.optJSONObject("body")?.optJSONObject("songlist")?.optJSONArray("list")
+        val data = musicu(mapOf("req_0" to JSONObject().apply {
+            put("module","music.search.SearchCgiService")
+            put("method","DoSearchForQQMusicMobile")
+            put("param",JSONObject().put("grp",1).put("num_per_page",size).put("page_num",page)
+                .put("query",query).put("search_type",3))
+        }),authenticated=false).optJSONObject("req_0")?.optJSONObject("data") ?: throw IOException("INVALID_RESPONSE")
+        val body = data.optJSONObject("body")
+        val rows = body?.optJSONArray("item_songlist") ?: body?.optJSONObject("songlist")?.optJSONArray("list")
             ?: throw IOException("INVALID_RESPONSE")
         val meta = data.optJSONObject("meta")
         val total = meta?.optInt("sum")?.takeIf { it > 0 }
@@ -302,6 +307,22 @@ internal class OfficialQqClient(
     }
 
     internal fun catalogSearch(query: String, category: String, type: Int, page: Int, pageSize: Int): JSONObject {
+        // Desktop and legacy search use different type numbers for albums and artists.
+        val directoryType = when (category) { "singer" -> 1; "album" -> 2; else -> null }
+        if (directoryType != null) {
+            try {
+                val data = catalogRequest("music.search.SearchCgiService", "DoSearchForQQMusicDesktop",
+                    mapOf("grp" to 0, "num_per_page" to pageSize, "page_num" to page,
+                        "query" to query, "search_type" to directoryType))
+                val section = data.optJSONObject("body")?.optJSONObject(category)
+                if (section != null && (section.optJSONArray("list")?.length() ?: 0) > 0) {
+                    val count = data.optJSONObject("meta")?.optInt("sum") ?: 0
+                    if (count > 0) section.put("total", count)
+                    return section
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: IOException) { /* Older servers expose only the legacy directory. */ }
+        }
         val url = "$cOrigin/soso/fcgi-bin/client_search_cp".toHttpUrl().newBuilder()
             .addQueryParameter("format", "json")
             .addQueryParameter("w", query)
@@ -638,9 +659,9 @@ internal class OfficialQqClient(
         val page = offset + 1
         val resp = musicu(mapOf("req_1" to JSONObject().apply {
             put("module", "music.search.SearchCgiService")
-            put("method", "DoSearchForQQMusicDesktop")
+            put("method", if (lyrics) "DoSearchForQQMusicMobile" else "DoSearchForQQMusicDesktop")
             put("param", JSONObject().apply {
-                put("grp", 0)
+                put("grp", if (lyrics) 1 else 0)
                 put("num_per_page", pageSize)
                 put("page_num", page)
                 put("query", query)
@@ -653,14 +674,15 @@ internal class OfficialQqClient(
         val data = result?.optJSONObject("data") ?: JSONObject()
         val body = data.optJSONObject("body")
         val rawSongs = body?.optJSONObject("song")?.optJSONArray("list")
-        val rawLyrics = if (lyrics) body?.optJSONObject("lyric")?.optJSONArray("list") else null
+        val rawLyrics = if (lyrics) body?.optJSONArray("item_song") ?: body?.optJSONObject("lyric")?.optJSONArray("list") else null
         val rows = rawLyrics?.takeIf { it.length() > 0 } ?: rawSongs ?: JSONArray()
         val matches = if (lyrics) JSONArray().apply {
             for (index in 0 until rows.length()) {
                 val row = rows.optJSONObject(index) ?: continue
-                // The service also returns title-only hits, with the lyric excerpt left empty.
                 val nested = row.optJSONObject("song") ?: row.optJSONObject("songInfo")
-                val excerpt = sequenceOf(row.opt("lyric"), row.opt("lyricText"), nested?.opt("lyric"))
+                // QQ's current mobile response stores the lyric excerpt in content.
+                val excerpt = sequenceOf(row.opt("lyric"), row.opt("lyricText"), row.opt("content"),
+                    row.opt("lyric_hilight"), nested?.opt("lyric"), nested?.opt("content"))
                     .filterIsInstance<String>().any { it.isNotBlank() && it != "null" }
                 if (!excerpt) continue
                 put(nested ?: row)

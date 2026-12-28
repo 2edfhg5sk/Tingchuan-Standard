@@ -205,7 +205,7 @@ internal fun MusicSearchPage(
         cloud && builtInCloudVisible -> scopeTabs.indexOfFirst { it.first == "cloud" }.coerceAtLeast(0)
         else -> 0
     }
-    val categories = if (!workshopTabActive && config.showCategoryTabs) config.categories(scope, model.searchSource) else emptyList()
+    val categories = if (!workshopTabActive && config.showCategoryTabs) config.categories(scope, model.searchSource, settings.activePlatforms) else emptyList()
     val history = if (config.historyEnabled) model.searchHistory else emptyList()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -276,6 +276,7 @@ internal fun MusicSearchPage(
                         enabled = isActive,
                         onSearch = {
                             if (isActive) {
+                                if (!workshopTabActive && query.isNotBlank() && !model.searching) model.changeSearchCategory(category)
                                 model.recordSearchHistory()
                                 focus.clearFocus()
                                 keyboard?.hide()
@@ -414,7 +415,7 @@ internal fun MusicSearchPage(
             }
         }
 
-        key(query, cloud, category, workshopTabActive, activeWorkshopSource?.manifest?.id) {
+        key(query, cloud, category, model.searchSource, workshopTabActive, activeWorkshopSource?.manifest?.id) {
             SearchContent(
                 model = model,
                 listState = resultsScroll,
@@ -451,7 +452,14 @@ internal fun MusicSearchPage(
                 category = if (workshopTabActive) SearchCategory.SONG else category,
                 active = isActive,
                 history = history,
-                emptyDetailOverride = if (workshopTabActive) workshopError else null,
+                emptyDetailOverride = when {
+                    workshopTabActive -> workshopError
+                    cloud && category == SearchCategory.PLAYLIST && model.searchSource == btm.m.auraplayer.data.QS ->
+                        "汽水音乐可搜索当前账号的歌单和收藏，也可以在单曲分类粘贴歌单链接。"
+                    cloud && model.searchSource == btm.m.auraplayer.data.QS ->
+                        "汽水公开目录可能不完整，请登录后重试，或粘贴分享链接。"
+                    else -> null
+                },
                 onSelectHistory = { term ->
                     model.search(term)
                     model.recordSearchHistory(term)
@@ -663,16 +671,15 @@ private fun SearchContent(
     val loadMoreNow by rememberUpdatedState(onLoadMore)
     // A busy -> idle transition must not retry an error or an all-duplicate page in a loop.
     val loadingNow by rememberUpdatedState(searching)
-    LaunchedEffect(active, query, category, results.size, loadMoreFailed, onLoadMore != null) {
+    LaunchedEffect(listState, active, query, category, results.size, loadMoreFailed, onLoadMore != null) {
         if (!active || query.isBlank() || loadMoreFailed || results.isEmpty() || onLoadMore == null) return@LaunchedEffect
         snapshotFlow {
             val info = listState.layoutInfo
             val total = info.totalItemsCount
             val last = info.visibleItemsInfo.lastOrNull { it.key != SearchRefreshSpacerKey }?.index ?: -1
-            total > 0 && last >= total - 2
-        }.distinctUntilChanged().collect { atEnd ->
-            if (atEnd && !loadingNow) loadMoreNow?.invoke()
-        }
+            !loadingNow && total > 0 && last >= total - 2 && info.visibleItemsInfo.any { it.key == "loadMore" }
+        }.first { it }
+        if (!loadingNow) loadMoreNow?.invoke()
     }
     Box(modifier.clipToBounds()) {
         LazyColumn(
@@ -726,8 +733,9 @@ private fun SearchContent(
                         if (category == SearchCategory.ALL) {
                             item("heading:${kind.name}") {
                                 Text(
-                                    searchCategoryLabel(kind),
+                                    searchCategoryLabel(kind) + "  ›",
                                     modifier = Modifier.padding(start = 4.dp, bottom = 8.dp, top = if (groupIndex == 0) 0.dp else 16.dp)
+                                        .clickable(enabled = active) { model.changeSearchCategory(kind) }
                                         .semantics { heading() },
                                     style = MiuixTheme.textStyles.title4,
                                     fontWeight = FontWeight.SemiBold,

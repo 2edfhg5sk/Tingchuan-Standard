@@ -208,6 +208,8 @@ class HyperIslandLyricsController(
 
     private var lastSignature: PostedSignature? = null
     private var lastPostedSongKey: String? = null
+    private var deliveredCardKey: String? = null
+    private var deliveredCardTime = 0L
     private var lastPostElapsedMs: Long = 0L
 
     private val systemReceiver = object : BroadcastReceiver() {
@@ -405,6 +407,8 @@ class HyperIslandLyricsController(
         postJob = null
         lastSignature = null
         lastPostedSongKey = null
+        deliveredCardKey = null
+        deliveredCardTime = 0L
         mutableIslandPosted.value = false
         deliveryVersion++
         checkJob?.cancel()
@@ -793,11 +797,11 @@ class HyperIslandLyricsController(
             postJob?.cancel()
             postJob = scope.launch(Dispatchers.IO) {
                 HyperIslandXmsfBypass.executeWithBypassWindow(app, bypassDuration) {
-                    postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, ticket)
+                    postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, ticket, songKey = song.key)
                 }
             }
         } else {
-            val posted = postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, ticket)
+            val posted = postIslandNotificationSync(nm, config, input, coverIcon, isPlaying, ticket, songKey = song.key)
             if(!posted) {
                 lastSignature=null
                 lastPostFailure=nowElapsed
@@ -822,6 +826,7 @@ class HyperIslandLyricsController(
         isPlaying: Boolean,
         ticket: Long,
         preview: Boolean = false,
+        songKey: String? = null,
     ): Boolean = runCatching {
         if (!visibility.accepts(ticket)) return false
         val provider = config.effectiveProvider
@@ -835,6 +840,9 @@ class HyperIslandLyricsController(
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val cardKey = songKey?.takeIf { !preview && provider == HyperIslandLyricsProvider.AURA_PLAYER }
+        val continuing = cardKey != null && cardKey == deliveredCardKey
+        val cardTime = if (continuing) deliveredCardTime else System.currentTimeMillis()
         val builder = Notification.Builder(app, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sonora_status)
             .setContentTitle(input.expandedTitle)
@@ -868,12 +876,15 @@ class HyperIslandLyricsController(
             }
         } else {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-            builder.addExtras(buildHyperOsExtras(config, input, coverIcon, isPlaying))
+            builder.setWhen(cardTime)
+            builder.addExtras(buildHyperOsExtras(config, input, coverIcon, isPlaying, continuing))
             if (config.expandedStyle == HyperIslandExpandedStyle.PROGRESS_CARD) {
                 builder.setProgress(100, input.progressPercent, false)
             }
         }
         nm.notify(NOTIFICATION_ID, builder.build())
+        deliveredCardKey = cardKey
+        deliveredCardTime = cardTime
         visibility.posted()
         if(preview) {
             checkJob?.cancel()
@@ -890,13 +901,14 @@ class HyperIslandLyricsController(
         input: HyperIslandLyricsRenderInput,
         coverIcon: Icon?,
         isPlaying: Boolean,
+        continuing: Boolean,
     ): Bundle {
         val appIcon = getOrCreateAppIcon()
         val summaryIcon = when (config.leftIconMode) {
             HyperIslandLeftIconMode.SONG_COVER -> coverIcon ?: appIcon
             HyperIslandLeftIconMode.APP_ICON -> appIcon
         }
-        val payload = buildHyperIslandLyricsPayload(config, input)
+        val payload = buildHyperIslandLyricsPayload(config, input, continuing)
 
         val pics = Bundle().apply {
             putParcelable(HYPER_ISLAND_PIC_APP, appIcon)

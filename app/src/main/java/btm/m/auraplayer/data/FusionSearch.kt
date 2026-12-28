@@ -271,7 +271,7 @@ internal object FusionSearch {
     private fun guestAllowed(m:AuraViewModel,song:Song,target:String):Boolean {
         val guest=when(MixRank.source(song)){
             KG -> !m.conceptAccount.saved
-            KG_APP -> !m.regularKugouAccount.saved
+            KG_APP -> !m.conceptPlaybackAvailable && !m.regularKugouAccount.saved
             "qq" -> m.qqAccount==null
             QS -> !m.sodaAccount.saved
             else -> false
@@ -700,7 +700,7 @@ internal object FusionSearch {
                     candidate.isQq -> m.qqAccount != null && m.qqVipInfo.active
                     candidate.netease -> m.account != null && m.cloudVipInfo.active
                     candidate.provider==KG -> m.conceptAccount.profile?.member==true || m.conceptAccount.receipt==Receipt.ACTIVE
-                    candidate.provider==KG_APP -> m.regularKugouAccount.profile?.member==true
+                    candidate.provider==KG_APP -> m.hasPlaybackMembership(candidate)
                     candidate.provider in catalogSources -> m.catalogAccount(candidate.provider).profile?.member==true
                     else -> false
                 })

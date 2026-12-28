@@ -103,7 +103,7 @@ internal fun SearchSettingsPage(model: AuraViewModel, padding: PaddingValues) {
         idx.takeIf { scope in activeScopes }
     }.toSet()
     val effectiveDefaultScope = search.effectiveDefaultScope(cloudDisabled)
-    val defaultCategories = search.categories(effectiveDefaultScope, settings.cloudSearchSource)
+    val defaultCategories = search.categories(effectiveDefaultScope, settings.cloudSearchSource, settings.activePlatforms)
 
     val layoutEditor=rememberStudio()
     SettingsSections(layoutEditor,"settings.Search",padding) {

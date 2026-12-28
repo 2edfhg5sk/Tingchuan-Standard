@@ -5,6 +5,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaylistSearchTest {
+    @Test fun publicDirectoryRowsKeepProviderAndOpaqueIds() {
+        val kuwo = parsePublicPlaylists(KW, "{\"TOTAL\":1,\"abslist\":[{\"playlistid\":\"3685929957\",\"name\":\"Beyond\",\"songnum\":24}]}",0)
+        assertEquals("3685929957", kuwo.items.single().playlist?.id)
+        assertEquals(KW, kuwo.items.single().playlist?.provider)
+        val kugou = parsePublicPlaylists(KG, "{\"data\":{\"total\":1,\"info\":[{\"gid\":\"collection_3_1085322503_322_0\",\"specialname\":\"Beyond\",\"songcount\":64}]}}",0)
+        assertEquals("collection_3_1085322503_322_0", kugou.items.single().playlist?.id)
+    }
     @Test fun interleavesUnevenPagesWithoutCollapsingPlatforms() {
         val a = PlaylistSearchTarget(PROVIDER_QQ,"1","喜欢").hit()
         val b = PlaylistSearchTarget("netease","1","喜欢").hit()

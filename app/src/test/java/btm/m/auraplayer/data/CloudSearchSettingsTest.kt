@@ -39,7 +39,7 @@ class CloudSearchSettingsTest {
                 .alignPlatforms(null)
             val shortcut = cfg.catalogSearchOverride(platform)
             assertEquals(platform, shortcut)
-            assertEquals(SearchCategory.SONG, cfg.searchCategoryFor(SearchCategory.ALL, true, shortcut!!))
+            assertEquals(SearchCategory.ALL, cfg.searchCategoryFor(SearchCategory.ALL, true, shortcut!!))
             assertEquals(SearchCategory.ALBUM, cfg.searchCategoryFor(SearchCategory.ALBUM, true, shortcut))
             assertEquals(saved, cfg.catalogSearchOverride(null) ?: cfg.cloudSearchSource)
             assertEquals(saved, cfg.cloudSearchSource)

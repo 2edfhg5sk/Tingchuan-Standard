@@ -369,6 +369,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     var searchHasMore by mutableStateOf(false); private set
     var searchLoadingMore by mutableStateOf(false); private set
     var searchLoadMoreFailed by mutableStateOf(false); private set
+    private var overviewOffsets:OverviewOffsets = emptyMap()
     private var mixCursors = emptyMap<String,Int>()
     private var mixRetrying = emptySet<String>()
     private var cloudSearchOffset = 0
@@ -1823,9 +1824,13 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             player.seekTo(slot,position)
         }
     }
-    private fun hasPlaybackMembership(song: Song) = when {
+    internal val conceptPlaybackAvailable: Boolean
+        get() = cloudEnabled && KG in settings.value.activePlatforms && conceptAccount.saved
+
+    internal fun hasPlaybackMembership(song: Song) = when {
         song.provider == KG -> conceptAccount.profile?.member == true || conceptAccount.receipt == Receipt.ACTIVE
-        song.provider == KG_APP -> regularKugouAccount.profile?.member == true
+        song.provider == KG_APP -> regularKugouAccount.profile?.member == true ||
+            (conceptPlaybackAvailable && (conceptAccount.profile?.member == true || conceptAccount.receipt == Receipt.ACTIVE))
         song.isCatalog -> catalogAccount(song.provider).profile?.member == true
         song.isQq -> qqAccount != null && qqVipInfo.active
         song.netease -> account != null && cloudVipInfo.active
@@ -2019,7 +2024,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val policy=RoutePolicy.get(app)
             // Guest Kugou cannot open a direct stream. Prepare a public
             // recording in parallel with (not after) the bounded script pass.
-            val guest=((id==KG && !conceptAccount.saved) || (id==KG_APP && !regularKugouAccount.saved)) && policy==RoutePolicy.SMART
+            val guest=((id==KG && !conceptAccount.saved) || (id==KG_APP && !conceptPlaybackAvailable && !regularKugouAccount.saved)) && policy==RoutePolicy.SMART
             val qqGuest=id=="qq" && qqAccount==null && policy==RoutePolicy.SMART
             suspend fun warmGuest(): Boolean {
                 val slot=player.nextMediaItemIndex
@@ -2758,7 +2763,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
                         if (request != queries.value) return@collectLatest
                         searchHits = combineSearchHits(emptyList(), page.items)
                         searchHasMore = page.hasMore; cloudSearchOffset = page.nextOffset
-                        searchResults = searchHits.filter { it.kind == SearchCategory.SONG || it.kind == SearchCategory.LYRICS }.mapNotNull { it.song }
+                        searchResults = searchHits.filter { it.kind == SearchCategory.SONG || it.kind == SearchCategory.LYRICS }.mapNotNull { it.song }.distinctBy(Song::key)
                         knownSongs.putAll(searchResults.associateBy { it.key })
                     }
                 } catch (e: CancellationException) { throw e }
@@ -4334,7 +4339,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             controller?.currentMediaItem?.takeIf { it.mediaId==candidate.key }
                 ?.mediaMetadata?.extras?.containsKey("restartUri") == true ->
                 "当前正在使用其他来源的同版录音。"
-            else -> ManualQuality.warning(candidate, value, member, false, conceptAccount.profile != null, regularKugouAccount.profile != null)
+            else -> ManualQuality.warning(candidate, value, member, false, conceptAccount.profile != null, conceptPlaybackAvailable || regularKugouAccount.profile != null)
         }
         if (reason!=null) {
             offerManualSource(candidate,value,reason)
@@ -6259,6 +6264,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun cloudSearch(query: String, category: SearchCategory, offset: Int, source: String): CloudPage<MusicSearchHit> {
         if (!cloudEnabled || query.isBlank() || source in settings.value.disabledPlatforms) return CloudPage(emptyList(), offset, false)
         val token = queries.value
+        val searchConfig = settings.value.search
         suspend fun fetch(id: String, kind: SearchCategory, start: Int, aggregate: Boolean): CloudPage<MusicSearchHit> {
             val page = advanceSearchPage(start) { cursor ->
                 currentCoroutineContext().ensureActive()
@@ -6279,19 +6285,41 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             return page
         }
         val grouped = category == SearchCategory.ARTIST || category == SearchCategory.ALBUM
-        if (source != MIX && !(source in catalogSources && grouped)) return fetch(source, category, offset, false)
         val providers = settings.value.activePlatforms.filter { id ->
-            (source == MIX || source == id) && (category != SearchCategory.MV || id != QS && id != BD)
+            (source == MIX || source == id) && category in searchConfig.categories(SearchContentScope.CLOUD, id)
+        }
+        if (category == SearchCategory.ALL) {
+            // Overview requests must not mutate the paging cursors of a dedicated tab.
+            return pagedOverview(providers, searchConfig, query, offset,
+                if(offset==0) null else overviewOffsets, { if(token==queries.value) overviewOffsets=it }) {
+                id, type, cursor -> fetch(id, type, cursor, source == MIX)
+            }
+        }
+        if (source != MIX && !(source in catalogSources && grouped)) {
+            if (grouped && offset == 0) {
+                val page = cloudSection { fetch(source, category, 0, false) }
+                if (page != null && (page.items.isNotEmpty() || page.hasMore)) return page
+                val fallback = cloudSection { fetch(source, SearchCategory.SONG, 0, false) }
+                val matches = fallback?.items.orEmpty().mapNotNull { it.song }
+                if (matches.isNotEmpty()) return mergedHits(listOf(source), listOf(matches), category, query)
+                return page ?: throw java.io.IOException("SEARCH_UNAVAILABLE")
+            }
+            return fetch(source, category, offset, false)
         }
         val cursors = if (offset == 0) providers.associateWith { 0 } else mixCursors
         val retrying = if (offset == 0) emptySet() else mixRetrying
         val active = providers.filter { it in cursors }
         if (active.isEmpty()) return CloudPage(emptyList(), offset, false)
-        val kind = if (category == SearchCategory.MV || category == SearchCategory.PLAYLIST) category else SearchCategory.SONG
         val pages = supervisorScope {
             active.map { id -> async {
                 val start = cursors.getValue(id)
-                val page = cloudSection { withTimeoutOrNull(9_000L) { fetch(id, kind, start, true) } }
+                val kind = if (grouped && id in catalogSources) SearchCategory.SONG else category
+                val direct = cloudSection { withTimeoutOrNull(9_000L) { fetch(id, kind, start, true) } }
+                val page = if (grouped && kind != SearchCategory.SONG && start == 0 &&
+                    direct?.items.isNullOrEmpty() && direct?.hasMore != true) {
+                    cloudSection { withTimeoutOrNull(6_000L) { fetch(id, SearchCategory.SONG, 0, true) } }
+                        ?.takeIf { it.items.isNotEmpty() }?.copy(hasMore = false) ?: direct
+                } else direct
                 if (page == null) AppJournal.activity("SEARCH_MISS", "provider=$id category=$kind offset=$start retry=${id in retrying}")
                 page
             } }.awaitAll()
@@ -6301,8 +6329,8 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
             val groups = pages.map { it?.items.orEmpty() }
             when (category) {
                 SearchCategory.MV -> mergedMvHits(active, groups, query).items
-                SearchCategory.PLAYLIST -> weavePlaylists(groups)
-                else -> mergedHits(active, groups.map { hits -> hits.mapNotNull { it.song } }, category, query).items
+                SearchCategory.SONG -> mergedHits(active, groups.map { hits -> hits.mapNotNull { it.song } }, category, query).items
+                else -> mergeCategoryRows(active, groups, category, query)
             }
         }
         val next = nextMixOffsets(active, cursors, pages, retrying)
@@ -6316,12 +6344,15 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         if (request.category == SearchCategory.PLAYLIST) return searchLists(request.query, "local", 0)
         val library = songs
         val config = settings.value.search
-        return withContext(Dispatchers.IO) {
+        val page = withContext(Dispatchers.IO) {
             localMusicSearch(library, request, config) { song, matches ->
                 ensureActive()
                 lyricRepository.matchLocalLyrics(song, matches)
             }
         }
+        if (request.category != SearchCategory.ALL) return page
+        val lists = searchLists(request.query, "local", 0)
+        return page.copy(items = page.items + lists.items)
     }
 
     fun search(query: String) {
@@ -6387,7 +6418,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         catalogSearchOverride = settings.value.catalogSearchOverride(provider)
         if (catalogSearchOverride != null) {
             searchCloud = true
-            searchCategory = availableSearchCategory(SearchCategory.SONG, true)
+            searchCategory = availableSearchCategory(if (cfg.rememberFilters) searchCategory else cfg.defaultCategory, true)
             submitSearch()
             return
         }
@@ -6491,11 +6522,21 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         searchJob = viewModelScope.launch {
             searching = true
             try {
-                val page = cloudSearch(request.query, request.category, cloudSearchOffset, request.source)
+                var page = cloudSearch(request.query, request.category, cloudSearchOffset, request.source)
+                // A page may extend an existing artist without adding a visible row.
+                var skipped = 0
+                while (request == queries.value && page.hasMore && skipped < 2 &&
+                    combineSearchHits(searchHits, page.items).size == searchHits.size) {
+                    val extra = try { cloudSearch(request.query, request.category, page.nextOffset, request.source) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { break }
+                    page = extra.copy(items = combineSearchHits(page.items, extra.items))
+                    skipped++
+                }
                 if (request == queries.value) {
                     cloudSearchOffset = page.nextOffset; searchHasMore = page.hasMore
                     searchHits = combineSearchHits(searchHits, page.items)
-                    searchResults = searchHits.filter { it.kind == SearchCategory.SONG || it.kind == SearchCategory.LYRICS }.mapNotNull { it.song }
+                    searchResults = searchHits.filter { it.kind == SearchCategory.SONG || it.kind == SearchCategory.LYRICS }.mapNotNull { it.song }.distinctBy(Song::key)
                     knownSongs.putAll(searchResults.associateBy { it.key })
                     AppJournal.activity("SEARCH_MORE", "done | hits=${searchHits.size} | hasMore=$searchHasMore")
                 }
@@ -6657,7 +6698,7 @@ class AuraViewModel(application: Application) : AndroidViewModel(application) {
         if (!cloudEnabled) return false
         return when (provider) {
             KG -> conceptAccount.saved && conceptAccount.profile != null
-            KG_APP -> regularKugouAccount.saved && regularKugouAccount.profile != null
+            KG_APP -> conceptPlaybackAvailable || (regularKugouAccount.saved && regularKugouAccount.profile != null)
             QS -> sodaAccount.saved
             BD -> catalogAccount(BD).saved
             KW -> catalogAccount(KW).saved

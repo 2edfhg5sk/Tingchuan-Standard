@@ -63,7 +63,9 @@ class CatalogClientTest {
     @Test fun savedSourcesAndSearchCategory() {
         for (id in listOf(KG,QS)) {
             assertEquals(id, normalizeHomeContent(id)); assertEquals(id,AuraSettings.normalizeCloudSearchSource(id))
-            assertEquals(listOf(SearchCategory.SONG,SearchCategory.ARTIST,SearchCategory.ALBUM,SearchCategory.PLAYLIST,SearchCategory.MV),SearchSettingsConfig().categories(SearchContentScope.CLOUD,id))
+            val kinds = SearchSettingsConfig().categories(SearchContentScope.CLOUD,id)
+            assertTrue(kinds.containsAll(listOf(SearchCategory.ALL,SearchCategory.SONG,SearchCategory.ARTIST,SearchCategory.ALBUM,SearchCategory.PLAYLIST)))
+            assertEquals(id == KG, SearchCategory.MV in kinds)
         }
         assertEquals("netease",AuraSettings.normalizeCloudSearchSource("invalid"));assertEquals("local",normalizeHomeContent("invalid"))
     }

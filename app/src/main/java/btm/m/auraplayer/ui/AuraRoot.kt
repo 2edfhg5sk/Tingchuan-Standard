@@ -1512,6 +1512,7 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
     val playlistPage = page == "collection" && !catalog && effectiveCollection != null
     val playHistoryPage = playlistPage && effectiveCollection?.key?.let { btm.m.auraplayer.data.isPlayHistory(it) } == true
     val playlistSearchSupported = playlistPage
+    val playingTarget = remember(destination, effectiveCollection?.key) { mutableStateOf<String?>(null) }
     val playlistRevision = model.history.revision
     val playlistSortRevision = model.playlistSort.revision
     val playlistCloud = destination?.cloud
@@ -1838,16 +1839,23 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
                                 onSelected = { model.changeListeningRankPeriod(it == 0) },
                             )
                         }
-                        PlaylistHeaderSearchBar(
-                            query = playlistSearchQuery,
-                            expanded = playlistSearchExpanded,
-                            onQueryChange = { playlistSearchQuery = it },
-                            onExpandedChange = { expanded ->
-                                playlistSearchExpanded = expanded
-                                if (!expanded) playlistSearchQuery = ""
-                            },
-                            onSearch = { keyboard?.hide() },
-                        )
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                                PlaylistHeaderSearchBar(
+                                    query = playlistSearchQuery,
+                                    expanded = playlistSearchExpanded,
+                                    onQueryChange = { playlistSearchQuery = it },
+                                    onExpandedChange = { expanded ->
+                                        playlistSearchExpanded = expanded
+                                        if (!expanded) playlistSearchQuery = ""
+                                    },
+                                    onSearch = { keyboard?.hide() },
+                                )
+                            }
+                            if (!playlistSelectionMode) Box(Modifier.padding(end = LocalAuraLayout.current.pageMargin, bottom = 6.dp)) {
+                                PlaylistLocateButton(model, playingTarget)
+                            }
+                        }
                     }
                 }
             }
@@ -2112,6 +2120,8 @@ private fun DetailPage(route: String, model: AuraViewModel, back: () -> Unit, op
                     cloud = destination.cloud,
                     searchQuery = playlistSearchQuery,
                     searchExpanded = playlistSearchExpanded,
+                    clearSearchForLocate = closePlaylistSearch,
+                    playingTarget = playingTarget,
                     immersiveTopPadding = padding.calculateTopPadding(),
                     bannerTheme = playlistHeroTheme,
                     addToPlaylist = playlistAddSongs,

@@ -254,7 +254,7 @@ internal fun BatchDeleteConfirmDialog(
                 enabled = !busy,
                 style = MochiButtonStyle.Filled,
             ) {
-                MochiText(if (busy) tr("saving", "正在保存…") else confirmLabel)
+                MochiText(if (busy) tr("saving", "正在保存…") else confirmLabel, maxLines = 1)
             }
         }
     }

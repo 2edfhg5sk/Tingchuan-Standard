@@ -464,7 +464,23 @@ internal object BodianClient {
             "keyword" to query.ifBlank { "热门" }, "pn" to page.toString(),
             "rn" to CatalogClient.SIZE.toString(), "correct" to "1"))
         val rows = data.optJSONArray("resultList") ?: return CloudPage(emptyList(), offset, false)
-        return trackPage(data, rows, offset, CatalogClient.SIZE)
+        // Search returns the current window length as total, even on later pages.
+        return trackPage(data,rows,offset,CatalogClient.SIZE).copy(
+            hasMore=rows.length()>=CatalogClient.SIZE || data.optInt("total")>offset+CatalogClient.SIZE && rows.length()>0,
+            total=data.optInt("total").takeIf { it>CatalogClient.SIZE })
+    }
+
+    internal fun searchLists(c:Context, query:String, page:Int):CloudPage<MusicSearchHit> {
+        val data=call(c,"search/playlist/list",listOf("keyword" to query,"pn" to page.toString(),"rn" to "24"))
+        val rows=data.optJSONArray("resultList") ?: throw IOException("BD_LIST_FORMAT")
+        val hits=(0 until rows.length()).mapNotNull { i ->
+            val row=rows.optJSONObject(i) ?: return@mapNotNull null
+            val id=row.optLong("id").takeIf { it>0 } ?: return@mapNotNull null
+            val name=row.optString("name").replace(Regex("<[^>]*>"),"").trim().ifEmpty { return@mapNotNull null }
+            PlaylistSearchTarget(BD,id.toString(),name,catalogArt(row.optString("pic")),
+                row.optString("musicnum").toIntOrNull(),kind="directory").hit()
+        }.distinctBy { it.key }
+        return CloudPage(hits,page+1,rows.length()>=24)
     }
 
     /** [own] playlists need source 5; other people's public playlists use 4. */

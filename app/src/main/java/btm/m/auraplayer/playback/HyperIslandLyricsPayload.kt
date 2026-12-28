@@ -44,6 +44,7 @@ internal data class HyperIslandLyricsRenderInput(
 internal fun buildHyperIslandLyricsPayload(
     config: HyperIslandLyricsConfig,
     input: HyperIslandLyricsRenderInput,
+    continuing: Boolean = false,
 ): String {
     var summaryCap = config.maxSummaryChars.coerceIn(6, 24)
     var titleCap = 48
@@ -53,6 +54,7 @@ internal fun buildHyperIslandLyricsPayload(
     repeat(3) {
         val candidate = buildRawPayload(
             config = config,
+            continuing = continuing,
             summaryText = ellipsizeForIsland(input.summaryText, summaryCap),
             expandedTitle = ellipsizeForIsland(input.expandedTitle, titleCap),
             expandedContent = ellipsizeForIsland(input.expandedContent, contentCap),
@@ -73,6 +75,7 @@ internal fun buildHyperIslandLyricsPayload(
 
     return buildRawPayload(
         config = config,
+        continuing = continuing,
         summaryText = ellipsizeForIsland(input.summaryText, 6),
         expandedTitle = ellipsizeForIsland(input.expandedTitle, 20),
         expandedContent = ellipsizeForIsland(input.expandedContent, 20),
@@ -87,6 +90,7 @@ internal fun buildHyperIslandLyricsPayload(
 
 private fun buildRawPayload(
     config: HyperIslandLyricsConfig,
+    continuing: Boolean,
     summaryText: String,
     expandedTitle: String,
     expandedContent: String,
@@ -130,15 +134,17 @@ private fun buildRawPayload(
         .put("isShowNotification", true)
         // Never drop the regular notification silently when focus permission is not granted.
         .put("filterWhenNoPermission", false)
-        .put("islandFirstFloat", config.firstFloat)
+        .put("islandFirstFloat", config.firstFloat && !continuing)
         .put("enableFloat", false)
         .put("updatable", true)
-        .put("reopen", "reopen")
         .put("timeout", 720)
         .put("aodTitle", summaryText)
         .put("aodPic", summaryPic)
-        .put("ticker", summaryText)
-        .put("tickerPic", summaryPic)
+
+    // Updating the text, cover or progress of a live card must not request another entrance.
+    if (!continuing) {
+        param.put("reopen", "reopen").put("ticker", summaryText).put("tickerPic", summaryPic)
+    }
 
     if (config.outerGlow) {
         param.put("outEffectSrc", HYPER_ISLAND_OUTER_GLOW_EFFECT)

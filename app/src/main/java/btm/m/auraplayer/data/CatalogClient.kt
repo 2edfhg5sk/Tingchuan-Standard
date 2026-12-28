@@ -16,6 +16,26 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 internal const val KG_APP = "kugou_music"
+
+// Resolve the same track without changing its library identity or sharing account data.
+internal fun kugouAudioRoute(
+    provider: String, conceptEnabled: Boolean,
+    concept: () -> String?, regular: () -> String?
+): String? {
+    if (provider == KG) return concept()
+    require(provider == KG_APP)
+    if (conceptEnabled) {
+        val url = try { concept() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (Thread.currentThread().isInterrupted || e is InterruptedException) throw e
+            null
+        }
+        if (!url.isNullOrBlank()) return url
+    }
+    return regular()
+}
+
 internal fun Song.forKugou(id: String): Song =
     if (id == KG_APP && provider == KG) copy(provider = KG_APP, uri = uri.replaceFirst("aura://catalog/kugou/", "aura://catalog/$KG_APP/")) else this
 internal const val KG = "kugou"
@@ -374,8 +394,10 @@ internal object CatalogClient {
         val featured = try { playlist(FEATURED) } catch(e:Exception) { if (extras.isEmpty()) throw e else emptyList() }
         val directory = SodaModes.expand(featured,extras)
         val matches=filterSoda(directory,q)
-        if (matches.isNotEmpty() || q.isBlank() || q.contains("://")) return matches
-        return filterSoda(expandPublicDirectory(featured),q)
+        if (matches.size >= SIZE || q.isBlank() || q.contains("://")) return matches
+        // For a sparse guest directory, expand from matching public tracks before filtering again.
+        val extra = expandPublicDirectory(matches.ifEmpty { featured })
+        return (matches + filterSoda(extra,q)).distinctBy { it.key }
     }
     internal fun filterSoda(directory:List<Song>, q:String):List<Song>{
         val words=Recording.caption(q).split(' ').map(Recording::canonical).filter(String::isNotBlank)
@@ -637,14 +659,21 @@ internal object CatalogClient {
                 // A public full track is preferable to a configured third-party resolver.
                 publicAudio(track(key))?.let { return it }
             } else if (id == KG || id == KG_APP) {
-                val session = if(prefs(app).getBoolean("$id.saved",false)) catalogVault(app,id).read() else ""
-                if (session.isBlank()) app.concept.publicTrackAudio(key)?.let { return it }
-                if (session.isNotBlank()) {
-                    val levels = serviceLevels(target)
-                    val audio = if (id == KG_APP) app.concept.regularAudio(session,key,parts[1],levels)
-                        else app.concept.audio(session,key,parts[1],levels.first())
-                    if (audio != null) return audio
-                }
+                val levels = serviceLevels(target)
+                fun session(provider: String) = if (prefs(app).getBoolean("$provider.saved", false))
+                    catalogVault(app, provider).read() else ""
+                kugouAudioRoute(id, KG in app.settings.value.activePlatforms, concept = {
+                    val account = session(KG)
+                    when {
+                        account.isNotBlank() -> app.concept.audio(account, key, parts[1], levels.first())
+                        id == KG -> app.concept.publicTrackAudio(key)
+                        else -> null // Both editions share guest audio. Try it only once below.
+                    }
+                }, regular = {
+                    val account = session(KG_APP)
+                    if (account.isBlank()) app.concept.publicTrackAudio(key)
+                    else app.concept.regularAudio(account, key, parts[1], levels)
+                })?.let { return it }
             }
         } catch (e: CatalogNoStream) { throw e }
         catch(e:Exception) { throw IOException("CATALOG_UNAVAILABLE",e) }

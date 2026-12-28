@@ -170,6 +170,26 @@ internal object PersonalIcons {
             IconReport(t,next,present,t==IconTarget.SHORTCUT && present==true && EntryGuard.shortcutVerified(c))
         }
     }
+    /** Remove the app-published shortcut from launcher menus when supported.
+     * A shortcut already pinned to the home screen remains under launcher control.
+     */
+    fun hideShortcut(c: Context): String {
+        if (android.os.Build.VERSION.SDK_INT < 25) return "当前系统不支持隐藏应用快捷方式"
+        val manager = c.getSystemService(ShortcutManager::class.java)
+            ?: return "当前桌面不支持快捷方式管理"
+        return runCatching {
+            val dynamic = manager.dynamicShortcuts.any { it.id == EntryGuard.ID }
+            if (dynamic) manager.removeDynamicShortcuts(listOf(EntryGuard.ID))
+            AppJournal.activity("SHORTCUT", "phase=hide_menu dynamic=$dynamic pinned=${manager.pinnedShortcuts.any { it.id == EntryGuard.ID }}")
+            if (manager.pinnedShortcuts.any { it.id == EntryGuard.ID && it.isEnabled })
+                ""
+            else if (dynamic) "已隐藏应用快捷方式"
+            else "当前没有可隐藏的应用快捷方式"
+        }.getOrElse {
+            AppJournal.activity("SHORTCUT", "phase=hide_menu_failed cause=${it.javaClass.simpleName}")
+            "当前桌面拒绝隐藏快捷方式"
+        }
+    }
     /** Preserve the user's bitmap and label when an upgrade or style switch changes the real alias. */
     fun rebindShortcut(c:Context) {
         val app=c.applicationContext

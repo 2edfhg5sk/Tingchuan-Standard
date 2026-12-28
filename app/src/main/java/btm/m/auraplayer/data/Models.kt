@@ -125,18 +125,21 @@ data class MusicSearchRequest(val query: String = "", val cloud: Boolean = false
 data class MusicSearchHit(val id: Long, val kind: SearchCategory, val title: String, val subtitle: String,
                           val artwork: String = "", val song: Song? = null, val artistId: Long = 0, val cloud: Boolean = true, val group:List<Song> = emptyList(), val origin:String = "", val playlist: PlaylistSearchTarget? = null,
                           val mvId: String = "", val mvProvider: String = "", val mvDurationMs: Long = 0L) {
-    val key: String get() = if (playlist != null) "playlist:${playlist.key}" else if (kind == SearchCategory.MV) "mv:${mvProvider.ifBlank { "any" }}:${mvId.ifBlank { title }}:${origin.ifBlank { mvProvider }}" else if(origin.isNotBlank()) "$origin:$kind:${song?.key ?: title}" else if (song?.isCatalog == true) "${kind.name}:${song.key}" else "${if (cloud) "cloud" else "local:${song?.volume.orEmpty()}"}:${kind.name}:$id"
+    val key: String get() = when {
+        playlist != null -> "playlist:${playlist.key}"
+        kind == SearchCategory.MV -> "mv:${mvProvider.ifBlank { "any" }}:${mvId.ifBlank { title }}"
+        origin.startsWith("group:") -> "$kind:$origin"
+        !cloud && (kind == SearchCategory.SONG || kind == SearchCategory.LYRICS) && song != null -> "$kind:${song.key}"
+        !cloud -> "local:${song?.volume.orEmpty()}:$kind:$id:$title"
+        origin.isNotBlank() -> "$origin:$kind:${song?.key ?: title}"
+        song?.isCatalog == true -> "$kind:${song.key}"
+        else -> "cloud:${song?.provider?.takeIf { it.isNotBlank() } ?: "netease"}:$kind:$id"
+    }
 }
 
 internal fun searchPreviews(pages: List<CloudPage<MusicSearchHit>>): CloudPage<MusicSearchHit> {
-    val songKeys = mutableSetOf<String>()
-    val hits = pages.flatMap { page ->
-        page.items.asSequence().filter { hit ->
-            when (hit.kind) {
-                SearchCategory.SONG, SearchCategory.LYRICS -> hit.song?.key?.let(songKeys::add) ?: true
-                else -> true
-            }
-        }.take(6).toList()
+    val hits = pages.flatMap { it.items }.groupBy { it.kind }.values.flatMap { rows ->
+        combineSearchHits(emptyList(), rows).take(30)
     }
-    return CloudPage(hits, 0, false)
+    return CloudPage(hits, 0, pages.any { it.hasMore })
 }

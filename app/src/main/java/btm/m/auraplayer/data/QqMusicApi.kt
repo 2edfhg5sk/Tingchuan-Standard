@@ -375,14 +375,9 @@ class QqMusicApi(
         withContext(Dispatchers.IO) {
             when (category) {
                 SearchCategory.ALL -> {
-                    val pages = coroutineScope {
-                        val types = listOf(SearchCategory.SONG, SearchCategory.ALBUM, SearchCategory.ARTIST)
-                        (if (searchLyrics) types + SearchCategory.LYRICS else types).map { type ->
-                            async { cloudSection { searchCategory(query, type) } }
-                        }.awaitAll()
+                    searchOverview(listOf(PROVIDER_QQ), SearchSettingsConfig(searchLyrics = searchLyrics), query) { _, type ->
+                        searchCategory(query, type, 0, searchLyrics)
                     }
-                    if (pages.all { it == null }) throw IOException("QQ_SEARCH_FAILED")
-                    searchPreviews(pages.filterNotNull())
                 }
                 SearchCategory.SONG -> search(query, offset).let { page ->
                     CloudPage(page.items.map { it.toSearchHit(category) }, page.nextOffset, page.hasMore, page.total)
@@ -819,9 +814,9 @@ class QqMusicApi(
         val album = items.optJSONObject(i) ?: return@mapNotNull null
         val mid = album.optString("albumMid", album.optString("albumMID",
             album.optString("albummid", album.optString("album_mid", album.optString("mid")))))
-        val rawId = album.optLong("albumID", album.optLong("albumid", album.optLong("albumId", album.optLong("id"))))
+        val rawId = album.optLong("albumID", album.optLong("albumid", album.optLong("albumId", album.optLong("id", album.optLong("album_id")))))
         val id = qqCatalogId(rawId, mid)
-        val title = album.optString("albumName", album.optString("albumname", album.optString("album_name", album.optString("name"))))
+        val title = album.optString("albumName", album.optString("albumname", album.optString("album_name", album.optString("name", album.optString("title")))))
         if (id <= 0L || title.isBlank()) return@mapNotNull null
         val singers = jsonObjects(album.optJSONArray("singer") ?: album.optJSONArray("singers") ?: album.optJSONArray("singer_list"))
             .ifEmpty { listOfNotNull(album.optJSONObject("singer")) }.mapNotNull(::parseArtist)
@@ -863,10 +858,10 @@ class QqMusicApi(
         if (mid.isBlank()) "" else "https://y.qq.com/music/photo_new/T002R500x500M000$mid.jpg"
 
     private fun parseArtist(singer: JSONObject): SongArtist? {
-        val mid = singer.optString("mid", singer.optString("singerMID", singer.optString("singer_mid")))
-        val name = singer.optString("name", singer.optString("singerName", singer.optString("singer_name")))
+        val mid = singer.optString("mid", singer.optString("singerMID", singer.optString("singer_mid", singer.optString("singermid", singer.optString("singerMid")))))
+        val name = singer.optString("name", singer.optString("singerName", singer.optString("singer_name", singer.optString("singername"))))
         if (name.isBlank()) return null
-        val id = qqCatalogId(singer.optLong("id", singer.optLong("singerID", singer.optLong("singer_id"))), mid)
+        val id = qqCatalogId(singer.optLong("id", singer.optLong("singerID", singer.optLong("singer_id", singer.optLong("singerid", singer.optLong("singerId"))))), mid)
         val artwork = singer.optString("singerPic").https().ifBlank {
             if (mid.isBlank()) "" else "https://y.gtimg.cn/music/photo_new/T001R500x500M000$mid.jpg"
         }

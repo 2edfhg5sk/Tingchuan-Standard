@@ -24,6 +24,17 @@ class SearchPaging64Test {
         assertEquals(3,advanceSearchPage(0) { CloudPage(emptyList(),it+1,true) }.nextOffset)
         assertFalse(advanceSearchPage(2) { CloudPage(emptyList(),it,true) }.hasMore)
     }
+    @Test fun transientEmptyTerminalPageIsRetriedBeforeNoResults() = runBlocking {
+        var calls = 0
+        val page = advanceSearchPage(0) {
+            calls++
+            if (calls == 1) CloudPage(emptyList(), 0, false)
+            else CloudPage(listOf(MusicSearchHit(song.id,SearchCategory.SONG,"recovered","Artist",song=song)), 1, false)
+        }
+        assertEquals(2, calls)
+        assertEquals("recovered", page.items.single().title)
+        assertFalse(page.hasMore)
+    }
     @Test fun groupRowsAreExtendedWithoutLosingLaterTracksOrDuplicatingResults() {
         val another = song.copy(id=2,title="Test 2", uri="aura://netease/2")
         for (category in listOf(SearchCategory.ALBUM,SearchCategory.ARTIST)) {

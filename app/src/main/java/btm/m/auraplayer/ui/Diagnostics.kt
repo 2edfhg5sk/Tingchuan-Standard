@@ -103,6 +103,8 @@ internal object DiagnosticArchive {
                 val appearance=(app as btm.m.auraplayer.AuraApplication).nowPlaying.state.value
                 appendLine("theme="+appearance.theme+" cover="+appearance.coverTheme+" lyric="+appearance.lyricTheme+" scene="+appearance.listeningScene+" reduced="+app.settings.value.disableAdvancedMaterial)
                 val options = app.getSharedPreferences("fusion.tools",0)
+                val island = app.hyperIslandLyrics.state.value
+                appendLine("island enabled=${island.enabled} provider=${island.effectiveProvider} posted=${app.hyperIslandLyricsController.islandPosted.value} lyricon=${island.lyricon.enabled} connected=${app.lyriconProviderController.connection.value} seekGuard=${DeviceProfile.isHyperOs}")
                 val skip=SkipOptions.read(options)
                 appendLine("route=${RoutePolicy.get(app)} goal=${ListeningGoal.get(app)} match=${options.getBoolean("match",true)} metered=${NetworkTrafficPolicy.isMetered(app)}")
                 appendLine("skip=${skip.enabled} skipLimit=${skip.limit} allowPick=${skip.allowPick} cast=${skip.onCast}")

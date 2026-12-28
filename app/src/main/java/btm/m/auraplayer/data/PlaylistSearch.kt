@@ -89,31 +89,24 @@ internal suspend fun AuraViewModel.searchLists(query:String, source:String, offs
             val account = if (id in catalogSources) catalogAccount(id) else null
             val owner = account?.profile?.id
             val epoch = account?.loginEpoch
-            if (owner != null) checkNotNull(account).profile?.lists.orEmpty().forEach {
+            if (offset == 0 && owner != null) checkNotNull(account).profile?.lists.orEmpty().forEach {
                 own += PlaylistSearchTarget(id,it.key,it.name,it.cover,it.count,owner,"account")
             }
             val remote = try {
                 withTimeoutOrNull(7500) {
                     when (id) {
-                        "netease" -> app.api.searchCategory(q, SearchCategory.PLAYLIST, offset * 50)
+                        "netease" -> app.api.searchCategory(q, SearchCategory.PLAYLIST, offset)
                         PROVIDER_QQ -> app.qq.searchCategory(q, SearchCategory.PLAYLIST, offset)
                         else -> {
-                            if (offset == 0) when (id) {
-                                KG, KG_APP -> app.concept.discovery(ConceptShelf.CHANNELS)?.let { data ->
-                                    conceptCollections(data,ConceptShelf.CHANNELS).forEach {
-                                        own += PlaylistSearchTarget(id,it.id,it.title,it.cover,kind="shelf")
-                                    }
-                                }
-                                QS -> if (owner != null) checkNotNull(account).sodaCollections().filter { it.type == "playlist" }.forEach {
+                            if (offset == 0 && id == QS && owner != null) {
+                                checkNotNull(account).sodaCollections().filter { it.type == "playlist" }.forEach {
                                     own += PlaylistSearchTarget(QS,it.id,it.title,it.cover,it.count,owner,"soda")
                                 }
-                                KW, BD -> withContext(Dispatchers.IO) {
-                                    if (id == BD) BodianClient.plaza(app,0)
-                                    else KuwoClient.editorialLists() + KuwoClient.hotShelves(0).items
-                                }.forEach { own += PlaylistSearchTarget(id,it.id,it.title,it.cover,it.count,
-                                    kind=if(it.editorial) "editorial" else "shelf") }
                             }
-                            CloudPage<MusicSearchHit>(emptyList(),0,false)
+                            if (id == BD) withContext(Dispatchers.IO) { BodianClient.searchLists(app,q,offset) }
+                            else if ((id == KW || id == KG || id == KG_APP) && q.isNotBlank()) {
+                                publicPlaylistPage(id, q, offset)
+                            } else CloudPage<MusicSearchHit>(emptyList(),0,false)
                         }
                     }
                 }
@@ -127,14 +120,14 @@ internal suspend fun AuraViewModel.searchLists(query:String, source:String, offs
             }
             val local = if (offset == 0) matchLists(q,own) else emptyList()
             if (remote == null && local.isEmpty()) null else
-                CloudPage((local + remote?.items.orEmpty()).distinctBy { it.key },if (id == PROVIDER_QQ && remote != null) remote.nextOffset else offset + 1,remote?.hasMore==true)
+                CloudPage((local + remote?.items.orEmpty()).distinctBy { it.key },remote?.nextOffset ?: offset,remote?.hasMore==true)
         } }.awaitAll().filterNotNull()
     }
     if (pages.isEmpty() && providers.isNotEmpty()) throw java.io.IOException("PLAYLIST_SEARCH_UNAVAILABLE")
     if ((PROVIDER_QQ in providers && qqOwner != qqAccount?.userId) ||
         ("netease" in providers && netOwner != account?.userId)) throw java.io.IOException("ACCOUNT_CHANGED")
     return CloudPage(weavePlaylists(pages.map { it.items }),
-        if (source == PROVIDER_QQ) pages.singleOrNull()?.nextOffset ?: (offset + 1) else offset + 1,
+        pages.singleOrNull()?.nextOffset ?: (offset + 1),
         pages.any { it.hasMore })
 }
 

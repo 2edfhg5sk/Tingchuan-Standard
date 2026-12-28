@@ -26,6 +26,26 @@ class QqMusicApiTest {
         official = OfficialQqClient({ "uin=o10086; qqmusic_key=secret; pgv_pvid=987654" }, { "" }, OkHttpClient(), base, base)
     }
 
+    @Test fun desktopDirectoryDistinguishesSingersAndAlbums() {
+        for ((category,type) in listOf("singer" to 1,"album" to 2)) {
+            reply("""{"req_0":{"code":0,"data":{"body":{"$category":{"list":[{"id":42,"name":"测试"}]}},"meta":{"sum":63}}}}""")
+            val page=official.catalogSearch("测试",category,if(type==1) 9 else 8,2,30)
+            assertEquals(63,page.getInt("total"))
+            assertEquals(1,page.getJSONArray("list").length())
+            val param=JSONObject(server.takeRequest().body.readUtf8()).getJSONObject("req_0").getJSONObject("param")
+            assertEquals(type,param.getInt("search_type"))
+            assertEquals(2,param.getInt("page_num"))
+        }
+    }
+
+    @Test fun mobileDirectoryAndContentMatches() {
+        reply("""{"req_0":{"code":0,"data":{"body":{"item_songlist":[{"dissid":"12345","dissname":"beyond"}]},"meta":{"nextpage":2}}}}""")
+        val lists=official.playlistSearch("beyond",1,30)
+        assertTrue(lists.hasMore)
+        assertEquals("12345",lists.items.single().playlist?.id)
+        reply("""{"req_1":{"code":0,"data":{"body":{"item_song":[{"id":8,"mid":"001ABC","name":"Test","content":"beyond"}]}}}}""")
+        assertEquals(8L,official.search("beyond",0,30,customApi::parseSongs,true).items.single().id)
+    }
     @Test fun desktopPlaylistSearchKeepsShortPagesAndUsesNativeType() {
         reply("""{"req_0":{"code":0,"data":{"body":{"songlist":{"list":[{"dissid":"7576037559","dissname":"喜欢","imgurl":"http://qpic.y.qq.com/music_cover/a"}]}},"meta":{"nextpage":2,"sum":495}}}}""")
         val page = official.playlistSearch("喜欢",1,30)

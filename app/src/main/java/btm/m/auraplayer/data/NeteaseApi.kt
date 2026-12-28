@@ -1106,15 +1106,9 @@ class NeteaseApi(
     ): CloudPage<MusicSearchHit> {
         if (category == SearchCategory.LYRICS && !searchLyrics) return CloudPage(emptyList(), offset, false)
         if (category == SearchCategory.ALL) {
-            val pages = kotlinx.coroutines.coroutineScope {
-                val metadata = listOf(SearchCategory.SONG, SearchCategory.ALBUM, SearchCategory.ARTIST).map { type ->
-                    async { cloudSection { searchCategory(query, type) } }
-                }
-                val lyrics = if (searchLyrics) async { cloudSection { searchCategory(query, SearchCategory.LYRICS) } } else null
-                metadata.map { it.await() } + listOfNotNull(lyrics?.await())
+            return searchOverview(listOf("netease"), SearchSettingsConfig(searchLyrics = searchLyrics), query) { _, type ->
+                searchCategory(query, type, 0, searchLyrics)
             }
-            if (pages.all { it == null }) throw IOException("NETEASE_SEARCH_FAILED")
-            return searchPreviews(pages.filterNotNull())
         }
         val response = request(if (category == SearchCategory.VOICE) "search" else "cloudsearch",
             mapOf("keywords" to query, "type" to "${category.apiType}", "limit" to "50", "offset" to "$offset"))

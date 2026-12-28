@@ -141,13 +141,13 @@ internal fun DeviceSongDialogs(model: AuraViewModel, state: DeviceSongSelection,
     }
     BatchDeleteConfirmDialog(
         show = snapshot.isNotEmpty() && !state.awaitingSystem,
-        title = if (request.isEmpty()) "无法移到系统回收站" else "删除选中的 "+request.size+" 首歌曲？",
+        title = if (request.isEmpty()) "无法移到系统回收站" else "将选中的 "+request.size+" 首歌曲移到回收站？",
         summary = buildString {
             if (request.isNotEmpty()) append("音频文件将移到系统回收站，并从本地音乐库和下载记录中移除。")
             if (eligible.size < snapshot.size) append("其中有 "+(snapshot.size - eligible.size)+" 首不支持系统回收站，将保留原文件。")
             if (eligible.size > TRASH_LIMIT) append("本次仅处理前 2000 首，其余歌曲保留勾选，可再次操作。")
         },
-        confirmLabel = if (request.isEmpty()) "知道了" else "移到回收站",
+        confirmLabel = if (request.isEmpty()) "好的" else "移入",
         onDismiss = { if (!state.awaitingSystem) state.trash = emptyList() },
         onConfirm = {
             if (request.isEmpty()) state.trash = emptyList()

@@ -64,6 +64,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -1634,6 +1636,32 @@ internal class MixedLibraryView(val scope: TrackScope, val remote: Set<String>, 
     val tools: @Composable () -> Unit)
 
 @Composable
+internal fun PlaylistLocateButton(model: AuraViewModel, target: MutableState<String?>) {
+    val locating = target.value != null
+    val focus = LocalFocusManager.current
+    val label = if (locating) "取消定位" else tr("queue_locate", "定位当前歌曲")
+    val ink = MiuixTheme.colorScheme.primary
+    Box(Modifier.size(44.dp).clip(CircleShape).background(ink.copy(alpha = .10f))
+        .clickable(onClickLabel = label) {
+            focus.clearFocus()
+            target.value = if (locating) null else model.current?.key
+            if (!locating && target.value == null)
+                android.widget.Toast.makeText(model.app, "当前没有正在播放的歌曲", android.widget.Toast.LENGTH_SHORT).show()
+        }.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+        if (locating) Text("取消", fontSize = 12.sp, color = ink, maxLines = 1)
+        else Canvas(Modifier.size(22.dp)) {
+            val width = 1.8.dp.toPx()
+            val r = size.minDimension * .34f
+            drawCircle(ink, r, style = Stroke(width))
+            drawCircle(ink, r * .38f)
+            for (v in listOf(Offset(1f,0f),Offset(-1f,0f),Offset(0f,1f),Offset(0f,-1f))) {
+                drawLine(ink, center + v * r, center + v * (r * 1.36f), width)
+            }
+        }
+    }
+}
+
+@Composable
 internal fun CollectionPage(
     extraActions: (@Composable () -> Unit)? = null,
     mixed: MixedLibraryView? = null,
@@ -1655,6 +1683,8 @@ internal fun CollectionPage(
     onResetSortToDefault: () -> Unit = {},
     standalone: Boolean = true,
     recommendationDestination: CollectionDestination? = null,
+    clearSearchForLocate: (() -> Unit)? = null,
+    playingTarget: MutableState<String?>? = null,
 ) {
     val revision = model.history.revision
     val isHistory = btm.m.auraplayer.data.isPlayHistory(collection.key)
@@ -1716,7 +1746,9 @@ internal fun CollectionPage(
     val pageMargin = layout.pageMargin
     val columns = layout.listColumns
     val listState = rememberLazyListState()
-    LaunchedEffect(searchQuery) { listState.scrollToItem(0) }
+    val locateTarget = playingTarget ?: remember(collection.key, cloud) { mutableStateOf<String?>(null) }
+    var locateKey by locateTarget
+    LaunchedEffect(searchQuery) { if (locateKey == null) listState.scrollToItem(0) }
     val activeTopPadding = if (immersiveTopPadding > 0.dp) immersiveTopPadding else padding.calculateTopPadding()
     val countText = if (filtering) "${filteredTracks.size} / ${cloud?.total ?: tracks.size} ${tr("song_count", "首歌曲")}"
         else "${cloud?.total ?: tracks.size} ${tr("song_count", "首歌曲")}"
@@ -1893,6 +1925,45 @@ internal fun CollectionPage(
     val bottomExtra = if (selectionMode) 76.dp else 0.dp
     val isDraggingOrSettling = canReorder && (draggingKey != null || settlingKey != null)
     val displayTracks = if (isDraggingOrSettling) orderedTracks else filteredTracks
+    val uploadProgress = model.neteaseCloudUploadProgress.takeIf { cloud?.source == NETEASE_CLOUD_DRIVE_SOURCE }
+    val rowColumns = if (listeningRank || (canReorder && selectionMode)) 1 else columns
+    val leadingItems = 1 + listOf(extraActions != null, isHistory && displayTracks.isNotEmpty() && !selectionMode,
+        mixed != null, cloud != null && accountList != null, uploadProgress != null).count { it }
+    fun locateNotice(message: String) = android.widget.Toast.makeText(model.app, message, android.widget.Toast.LENGTH_SHORT).show()
+    LaunchedEffect(locateKey, searchQuery, displayTracks, cloud?.loading, cloud?.hasMore, cloud?.failed,
+        cloud?.offset, leadingItems, rowColumns, model.current?.key, selectionMode) {
+        val key = locateKey ?: return@LaunchedEffect
+        if (selectionMode || model.current?.key != key) {
+            locateKey = null
+            return@LaunchedEffect
+        }
+        val row = playlistPlayingRow(displayTracks, key, rowColumns, leadingItems)
+        if (row != null) {
+            withFrameNanos { }
+            val viewport = listState.layoutInfo
+            val space = (viewport.viewportEndOffset - viewport.afterContentPadding).coerceAtLeast(0)
+            try { listState.scrollToItem(row, -space / 3) }
+            finally { if (locateKey == key) locateKey = null }
+        } else if (filtering && clearSearchForLocate != null) {
+            clearSearchForLocate()
+        } else if (cloud?.loading == true) {
+            // The next state change resumes this request, including the final page.
+        } else if (cloud != null && cloud.hasMore && !cloud.failed && cloud.trackScope != TrackScope.DEVICE &&
+            cloud.platformPage !is PlatformPage.Feed && cloud.platformPage !is PlatformPage.Discover && model.cloudEnabled) {
+            model.loadMoreCloudSongsFor(cloud)
+            if (!cloud.loading && cloud.job?.isActive != true && cloud.songs.none { it.key == key }) {
+                locateKey = null
+                locateNotice("暂时无法继续加载歌单")
+            }
+        } else {
+            locateKey = null
+            locateNotice(when {
+                cloud?.failed == true -> "歌单加载失败，请重试"
+                cloud?.hasMore == true -> "已加载的歌曲中没有当前歌曲"
+                else -> "当前歌曲不在此列表中"
+            })
+        }
+    }
     var batchOpen by remember(collection.key) { mutableStateOf(false) }
     var batchMounted by remember(collection.key) { mutableStateOf(false) }
     if (batchMounted) BatchDownloadQualitySheet(model, displayTracks, batchOpen,
@@ -1993,7 +2064,9 @@ internal fun CollectionPage(
                     onPlay = { model.playCollection(displayTracks, content = if (filtering) null else cloud) },
                     onShuffle = { model.playCollection(displayTracks, content = if (filtering) null else cloud, shuffle = true) },
                 )
-                if (standalone) Box(Modifier.align(Alignment.TopEnd).padding(top = activeTopPadding + 6.dp, end = pageMargin)) {
+                if (standalone) Row(Modifier.align(Alignment.TopEnd).padding(top = activeTopPadding + 6.dp, end = pageMargin),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PlaylistLocateButton(model, locateTarget)
                     MochiToolbarMenu(actions = buildList {
                         add(ToolbarMenuItem("批量管理", MiuixIcons.Symbol.SelectAll.toImageVector()) {
                             model.openBatchManagement(collection.copy(songs = displayTracks))
@@ -2035,7 +2108,6 @@ internal fun CollectionPage(
                     Preference("恢复默认顺序", "仅清除本机排序") { model.history.setLocalOrder(accountList, emptyList()) }
                 }
             }
-            val uploadProgress = model.neteaseCloudUploadProgress.takeIf { cloud?.source == NETEASE_CLOUD_DRIVE_SOURCE }
             if (uploadProgress != null) item("cloud_upload_progress") {
                 Text(
                     tr("netease_cloud_upload_progress", "正在上传第 %1\$d 首，共 %2\$d 首")

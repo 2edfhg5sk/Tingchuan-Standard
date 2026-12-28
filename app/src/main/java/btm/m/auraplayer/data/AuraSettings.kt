@@ -31,7 +31,7 @@ internal fun Appearance.catalogSearchOverride(provider: String?): String? =
 
 internal fun Appearance.searchCategoryFor(category: SearchCategory, cloud: Boolean, source: String): SearchCategory {
     val scope = if (cloud) SearchContentScope.CLOUD else SearchContentScope.LOCAL
-    val offered = search.categories(scope, source)
+    val offered = search.categories(scope, source, activePlatforms)
     return category.takeIf { it in offered } ?: offered.firstOrNull() ?: SearchCategory.ALL
 }
 
@@ -126,8 +126,19 @@ data class SearchSettingsConfig(
     val searchLyrics: Boolean = true,
 ) {
 
-    internal fun categories(scope: SearchContentScope, cloudSource: String): List<SearchCategory> {
-        if (scope == SearchContentScope.CLOUD && cloudSource in catalogSources + MIX) return listOf(SearchCategory.SONG, SearchCategory.ARTIST, SearchCategory.ALBUM, SearchCategory.PLAYLIST, SearchCategory.MV)
+    internal fun categories(scope: SearchContentScope, cloudSource: String, active: List<String> = nativeSources): List<SearchCategory> {
+        if (scope == SearchContentScope.CLOUD && cloudSource == MIX) {
+            val supported = active.filter { it in nativeSources }.flatMap { categories(scope, it) }.toSet()
+            return SearchCategory.entries.filter { it == SearchCategory.ALL || it in supported }
+        }
+        if (scope == SearchContentScope.CLOUD && cloudSource in catalogSources) return buildList {
+            add(SearchCategory.ALL)
+            add(SearchCategory.SONG)
+            add(SearchCategory.ARTIST)
+            add(SearchCategory.ALBUM)
+            add(SearchCategory.PLAYLIST)
+            if (cloudSource != QS && cloudSource != BD) add(SearchCategory.MV)
+        }
         val netease = scope == SearchContentScope.CLOUD && cloudSource == "netease"
         return SearchCategory.entries.filter { category ->
             when (category) {

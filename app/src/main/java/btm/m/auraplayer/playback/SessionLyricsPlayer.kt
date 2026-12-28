@@ -6,6 +6,10 @@ import android.media.MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE
 import android.media.MediaMetadata.METADATA_KEY_DISPLAY_TITLE
 import android.media.MediaMetadata.METADATA_KEY_TITLE
 import android.os.Bundle
+import android.os.Handler
+import android.os.SystemClock
+import btm.m.auraplayer.data.DeviceProfile
+import btm.m.auraplayer.data.AppJournal
 import androidx.media3.common.ForwardingSimpleBasePlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -13,6 +17,36 @@ import org.json.JSONObject
 
 @UnstableApi
 internal class SessionLyricsPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
+    private val stabilizeIsland = DeviceProfile.isHyperOs
+    private val seekContinuity = SessionSeekContinuity()
+    private val seekHandler = Handler(player.applicationLooper)
+    private val expireSeek = Runnable { invalidateState() }
+
+    private fun sessionState(raw: State): State {
+        if (!stabilizeIsland) return raw
+        val now = SystemClock.uptimeMillis()
+        val previousDeadline = seekContinuity.expiresAt
+        val allowed = raw.playWhenReady && raw.playerError == null && !raw.timeline.isEmpty &&
+            raw.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
+            raw.currentAdGroupIndex < 0 && dlna?.remoteActive != true && dlna?.clock == null
+        val seek = raw.hasPositionDiscontinuity && raw.positionDiscontinuityReason == Player.DISCONTINUITY_REASON_SEEK
+        val hold = seekContinuity.hold(now, getPlayer().currentMediaItem?.mediaId, raw.currentMediaItemIndex,
+            allowed, raw.playbackState == Player.STATE_READY, raw.playbackState == Player.STATE_BUFFERING, seek)
+        if (previousDeadline != seekContinuity.expiresAt) {
+            seekHandler.removeCallbacks(expireSeek)
+            if (hold) seekHandler.postAtTime(expireSeek, seekContinuity.expiresAt)
+            AppJournal.activity("ISLAND_SEEK", "hold=$hold raw=${raw.playbackState} shuffle=${raw.shuffleModeEnabled} expired=${previousDeadline > 0 && now >= previousDeadline}")
+        }
+        // Retain the new position and its discontinuity for lyric consumers, including seeks to zero.
+        return if (hold) raw.buildUpon().setPlaybackState(Player.STATE_READY).build() else raw
+    }
+
+    override fun handleRelease(): com.google.common.util.concurrent.ListenableFuture<*> {
+        seekHandler.removeCallbacks(expireSeek)
+        seekContinuity.clear()
+        return super.handleRelease()
+    }
+
     private data class PublishedLyrics(val mediaId: String, val text: String)
 
     private var colorOsLyrics: PublishedLyrics? = null
@@ -94,7 +128,7 @@ internal class SessionLyricsPlayer(player: Player) : ForwardingSimpleBasePlayer(
     }
 
     override fun getState(): State {
-        val local = super.getState()
+        val local = sessionState(super.getState())
         val clock = dlna?.clock
         val state = if (clock == null || local.playerError != null || local.timeline.isEmpty) local else {
             val duration = getPlayer().duration

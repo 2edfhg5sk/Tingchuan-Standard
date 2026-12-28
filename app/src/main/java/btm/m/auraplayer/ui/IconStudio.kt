@@ -397,6 +397,20 @@ internal fun IconStudio(model:AuraViewModel,close:()->Unit) {
                         if(shortcut?.stage?.waiting!=true)StudioButton(
                             if(shortcut?.present==true)"更新普通快捷方式" else "添加普通快捷方式",false,Modifier.fillMaxWidth()
                         ){applyDesign(IconTarget.SHORTCUT)}
+                        StudioButton("隐藏快捷方式",false,Modifier.fillMaxWidth()) {
+                            scope.launch {
+                                val message=withContext(Dispatchers.IO) { PersonalIcons.hideShortcut(app) }
+                                if(message.isEmpty()) {
+                                    android.app.AlertDialog.Builder(c).setTitle("移除桌面快捷方式")
+                                        .setMessage("已固定的图标需要在桌面长按，选择「移除」或拖到移除区。请保留听川原图标，勿选择卸载。")
+                                        .setPositiveButton("前往桌面") { _,_ ->
+                                            runCatching { c.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)) }
+                                                .onFailure { say("请返回桌面操作") }
+                                        }.setNegativeButton("取消",null).show()
+                                } else say(message)
+                                recheck++
+                            }
+                        }
                         Text("普通快捷方式的角标由系统桌面添加，应用无法去掉。确认新入口能打开听川后，可以长按旧快捷方式选择移除。",fontSize=13.sp)
                         shortcut?.label()?.takeIf { it.isNotEmpty() }?.let { Text(it,fontSize=13.sp) }
                         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
@@ -413,7 +427,7 @@ internal fun IconStudio(model:AuraViewModel,close:()->Unit) {
                     Text("此桌面可能将隐藏的应用替换为“应用信息”。听川会保留可正常打开的入口。如只想在主屏保留自选图标，可使用抽屉模式，在主屏长按原图标选择移除。没有移除选项时请勿卸载。",fontSize=13.sp)
                     StudioButton("去图标库替换原图标",false,Modifier.fillMaxWidth()){personal=false}
                 }
-                if(!hidden && restricted==false)StudioButton(if(advanced)"收起原入口设置" else "更多 · 原入口设置",false,Modifier.fillMaxWidth()) {
+                if(!hidden && restricted==false)StudioButton(if(advanced)"收起原入口设置" else "保留快捷方式，隐藏原图标",false,Modifier.fillMaxWidth()) {
                     advanced=!advanced
                     confirm=false
                 }

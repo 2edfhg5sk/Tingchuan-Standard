@@ -869,6 +869,10 @@ class PlaybackService : MediaLibraryService() {
         }
         sessionLyricsPlayer = sessionPlayer
         session = MediaLibrarySession.Builder(this, sessionPlayer, sessionCallback)
+            // The default three-second heartbeat also republishes an unchanged framework
+            // PlaybackState to external lyric observers. On HyperOS let them advance the
+            // timestamped position locally. Seeks, speed and real state changes still dispatch.
+            .setPeriodicPositionUpdateEnabled(!btm.m.auraplayer.data.DeviceProfile.isHyperOs)
             .setSessionActivity(activity)
             .setBitmapLoader(bitmapLoader)
             // 只设 mediaButtonPreferences：media3 内部会派生含预定义自定义命令的 customLayout，

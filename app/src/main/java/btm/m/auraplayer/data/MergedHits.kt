@@ -99,9 +99,11 @@ internal suspend fun advanceSearchPage(offset: Int, fetch: suspend (Int) -> Clou
     var cursor = offset
     repeat(3) { step ->
         val page = fetch(cursor)
-        if (!page.hasMore || page.nextOffset <= cursor) return page.copy(hasMore = false)
-        if (page.items.isNotEmpty() || step == 2) return page
-        cursor = page.nextOffset
+        val more = page.hasMore && page.nextOffset > cursor
+        if (page.items.isNotEmpty() || step == 2) return page.copy(hasMore = more)
+        if (more) cursor = page.nextOffset
+        else if (step == 0 && cursor == 0) kotlinx.coroutines.delay(250)
+        else return page.copy(hasMore = false)
     }
-    error("No page requested")
+    error("Missing search page")
 }
